@@ -859,25 +859,36 @@ def fit(lad, state_pages, free, pool_blocks=None, margin=1024 * MIB, what="pack"
     rs = [b.get("resident") for b in lad]
     if free is None or not all(rs):
         return pool_blocks, None
-    i = max((j for j, r in enumerate(rs) if r["block"]), default=len(rs) - 1)   # the pool's owner: the last paged bucket (a prefill bucket after it pages nothing)
-    top = rs[i]
+    roles = [b.get("role") for b in lad]
+    if "drafter" in roles and "target" in roles:
+        ti = max((j for j, r in enumerate(rs) if roles[j] == "target" and r["block"]), default=roles.index("target"))
+        di = roles.index("drafter")
+        tr, dr = rs[ti], rs[di]
+        slots = tr["slots"]
+        slot_b = tr["slot"] + dr["slot"]
+        blk = tr["block"] + dr["block"]
+        rows = tr["block_rows"] or dr["block_rows"]
+        maxctx = lad[ti]["maxctx"]
+    else:
+        i = max((j for j, r in enumerate(rs) if r["block"]), default=len(rs) - 1)   # the pool's owner: the last paged bucket (a prefill bucket after it pages nothing)
+        top = rs[i]
+        slots, slot_b, blk, rows, maxctx = top["slots"], top["slot"], top["block"], top["block_rows"], lad[i]["maxctx"]
     # a handle relays each weight part once across its buckets: the union of the buckets' parts (resident.wparts), else per weight set
     weights = sum({k: v for r in rs for k, v in (r.get("wparts") or {r["wset"]: r["weights"]}).items()}.values())
     # scratch: a bucket's launch workspace when the manifest declares it (runtime.overhead covers it otherwise)
-    base = weights + sum(r["fixed"] + r.get("scratch", 0) for r in rs) + top["slot"] * (top["slots"] + state_pages)
-    blk, rows = top["block"], top["block_rows"]
-    per_seq = lad[i]["maxctx"] // rows if rows else 0
-    full = top["slots"] * per_seq
+    base = weights + sum(r["fixed"] + r.get("scratch", 0) for r in rs) + slot_b * (slots + state_pages)
+    per_seq = maxctx // rows if rows else 0
+    full = slots * per_seq
     budget = free - margin
 
     def gb(x):
         return f"{x / 1e9:.2f} GB"
     if blk == 0:
-        need(base <= budget, f"{what}: needs {gb(base)} on the device (weights {gb(weights)}, {top['slots']} sequence slots), "
+        need(base <= budget, f"{what}: needs {gb(base)} on the device (weights {gb(weights)}, {slots} sequence slots), "
                              f"{gb(max(free, 0))} free with a {gb(margin)} margin kept; fewer columns or a smaller context")
         return pool_blocks, base
     least = base + blk * per_seq
-    need(least <= budget, f"{what}: needs {gb(least)} on the device (weights {gb(weights)}, {top['slots']} sequence slots {gb(top['slot'] * (top['slots'] + state_pages))}, "
+    need(least <= budget, f"{what}: needs {gb(least)} on the device (weights {gb(weights)}, {slots} sequence slots {gb(slot_b * (slots + state_pages))}, "
                           f"one full context of KV {gb(blk * per_seq)}), {gb(max(free, 0))} free with a {gb(margin)} margin kept; "
                           f"open a ladder with fewer columns or a smaller maxctx")
     if pool_blocks:

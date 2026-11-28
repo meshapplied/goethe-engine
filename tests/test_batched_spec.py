@@ -193,3 +193,23 @@ def test_pack_check_verifies_batched_spec_pass_and_fail(monkeypatch):
     monkeypatch.setattr(api_mod, "Model", make_fake_model(corrupt_batch=True))
     res_bad = B.check("toy.gcpack", "w", "d", n=8)
     assert any("batched sample differs" in f for f in res_bad["failures"])
+
+
+def test_pack_fit_batched_spec_counts_target_slots_and_combined_kv():
+    t = dict(id="target.8", role="target", maxctx=256, resident=dict(
+        wset="t", weights=1000, fixed=100, scratch=50, slot=200, slots=8, block=64, block_rows=16))
+    d = dict(id="drafter.1", role="drafter", maxctx=256, resident=dict(
+        wset="d", weights=300, fixed=20, scratch=10, slot=40, slots=1, block=16, block_rows=16))
+    # base = (1000+300) + (100+50+20+10) + (200+40)*(8+2) = 1300 + 180 + 2400 = 3880
+    # full pool = 8 * (256//16) = 128 blocks * (64+16) = 10240 -> total = 14120
+    pb, res = P.fit([t, d], state_pages=2, free=20000, margin=0, what="pair")
+    assert pb is None
+    assert res == 3880 + 128 * 80
+    # tighter budget fits 20 blocks (1600 bytes) -> returns pool_blocks=20
+    pb2, res2 = P.fit([t, d], state_pages=2, free=3880 + 20 * 80, margin=0, what="pair")
+    assert pb2 == 20
+    assert res2 == 3880 + 20 * 80
+    # below one full context (16 blocks = 1280 bytes) refuses loudly
+    with pytest.raises(P.PackError):
+        P.fit([t, d], state_pages=2, free=3880 + 15 * 80, margin=0, what="pair")
+
