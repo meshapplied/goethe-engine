@@ -142,8 +142,9 @@ def validate(m, loader_abi=ABI):
              "the target's SKU")
         need(all(isinstance(pol.get(k), str) for k in POLICIES[pol["kind"]]),
              f"spec {s}: policy {pol['kind']} needs string fields {POLICIES[pol['kind']]}")
-        need(pol["kind"] not in ("ar", "mtp") or 1 <= int(pol.get("K", 0)) < t["ncol"],
-             f"spec {s}: {pol['kind']} K outside 1 .. ncol - 1")
+        vw = max((t.get("spec_caps") or {}).get("verify_widths") or [t["ncol"]])
+        need(pol["kind"] not in ("ar", "mtp") or 1 <= int(pol.get("K", 0)) < vw,
+             f"spec {s}: {pol['kind']} K outside 1 .. {vw - 1}")
     return m
 
 
