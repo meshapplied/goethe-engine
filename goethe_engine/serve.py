@@ -1,6 +1,7 @@
 """goethe-engine serve: the OpenAI-compatible upstream goethed proxies to (stdlib http.server, one engine thread).
 
-Routes: POST /v1/chat/completions, POST /v1/completions (JSON or SSE) for a text model; POST /v1/embeddings for an embedding model;
+Routes: POST /v1/chat/completions, POST /v1/completions, POST /v1/messages (Anthropic) and /v1/messages/count_tokens, POST /v1/responses
+(OpenAI Responses, stateless) (JSON or SSE) for a text model; the last two are chat requests in another shape, translated at this door; POST /v1/embeddings for an embedding model;
 POST /v1/audio/transcriptions for an encoder-decoder (JSON {frames: [[f32] * F] * T, prompt: decoder ids, max_tokens}: the features the
 model's encoder takes); GET /v1/models, GET /health.
 Requests from many handler threads join one Engine; the engine thread steps it (continuous batching) and fans the
@@ -231,8 +232,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
 
-    def _sse(self, obj):
-        raw = b"data: " + (obj if isinstance(obj, bytes) else json.dumps(obj).encode()) + b"\n\n"
+    def _sse(self, obj, event=None):
+        raw = (f"event: {event}\n".encode() if event else b"") + b"data: " + (obj if isinstance(obj, bytes) else json.dumps(obj).encode()) + b"\n\n"
         self.wfile.write(b"%x\r\n%s\r\n" % (len(raw), raw))
         self.wfile.flush()
 
@@ -265,7 +266,8 @@ class Handler(BaseHTTPRequestHandler):
             raw = self.rfile.read(n)             # read before any refusal, else a kept-alive connection parses it as the next request
             if not self._authed():
                 raise ApiError(401, "invalid api key", "authentication_error")
-            if path not in ("/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/audio/transcriptions"):
+            if path not in ("/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/audio/transcriptions", "/v1/messages",
+                            "/v1/messages/count_tokens", "/v1/responses"):
                 raise ApiError(404, f"no route {path}", "not_found_error")
             kind = "embedding" if self.srv.embedding else "encoder-decoder" if self.srv.seq2seq else "media" if self.srv.media else "decoder"
             want = {"/v1/embeddings": ("embedding",), "/v1/audio/transcriptions": ("encoder-decoder", "media")}.get(path, ("decoder",))
@@ -288,6 +290,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._embeddings(body)
             if self.srv.seq2seq:
                 return self._transcribe(body)
+            if path.startswith("/v1/messages"):
+                return self._messages(body)
+            if path == "/v1/responses":
+                return self._responses(body)
             self._complete(body, path.endswith("chat/completions"))
         except ApiError as e:
             self._error(e)
@@ -439,36 +445,18 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, str(e), code="invalid_parameter", param="prompt")
         raise ApiError(400, "prompt must be a string, a one-element list of one, or a list of token ids", code="invalid_parameter", param="prompt")
 
-    def _complete(self, body, chat):
+    def _complete(self, body, chat, fmt=None):
         s = self.srv
         prompt = self._prompt(body, chat)
         params, stops = sampling(body, s, len(prompt)), parse_stop(body.get("stop"))
         stream = bool(body.get("stream"))
-        usage_on = bool((body.get("stream_options") or {}).get("include_usage"))
-        cid = ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex[:24]
         rid, q = s.submit(prompt, params)
-        obj = "text_completion" if not chat else "chat.completion.chunk" if stream else "chat.completion"
-        mk = lambda ch, **kw: dict(id=cid, object=obj, created=int(time.time()), model=s.name, choices=ch, **kw)
-
-        def delta(i, k, v):
-            if not chat:
-                return dict(index=i, text=v, finish_reason=None)
-            return dict(index=i, finish_reason=None, delta={"tool_calls": [v]} if k == "tool" else {"reasoning_content" if k == "reasoning" else "content": v})
-
-        def final(i, c):
-            if not chat:
-                return dict(index=i, text=c.text, finish_reason=c.finish)
-            msg = dict(role="assistant", content=c.text if c.text or not c.calls else None)
-            msg.update({k: v for k, v in (("reasoning_content", c.reasoning), ("tool_calls", c.calls)) if v})
-            return dict(index=i, finish_reason=c.finish, message=msg)
-
+        w = (fmt or ChatOut)(self, body, chat, len(prompt))
         chs, closed, engine_done = {}, set(), set()
         try:
             if stream:
                 self._sse_start()
-                if chat:
-                    for i in range(params.n):
-                        self._sse(mk([dict(index=i, delta={"role": "assistant", "content": ""}, finish_reason=None)]))
+                w.start(params.n)
             while len(closed) < params.n:
                 try:
                     o = q.get(timeout=1)
@@ -492,35 +480,302 @@ class Handler(BaseHTTPRequestHandler):
                     closed.add(o.index)
                 if stream:
                     for k, v in parts:
-                        self._sse(mk([delta(o.index, k, v)]))
+                        w.part(o.index, k, v)
                     if c.finish:
-                        self._sse(mk([dict(delta(o.index, "content", ""), finish_reason=c.finish)]))
+                        w.finish(o.index, c)
             if len(engine_done) < params.n:
                 s.cancel(rid)   # a stop string ended the choices early: free the engine's work
             u = dict(prompt_tokens=len(prompt), completion_tokens=sum(c.ntok for c in chs.values()))
             u["total_tokens"] = u["prompt_tokens"] + u["completion_tokens"]
             if stream:
-                if usage_on:
-                    self._sse(mk([], usage=u))
-                self._sse(b"[DONE]")
+                w.done(u)
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
             else:
-                self._json(200, mk([final(i, chs[i]) for i in sorted(chs)], usage=u))
+                self._json(200, w.body([chs[i] for i in sorted(chs)], u))
         except (BrokenPipeError, ConnectionResetError):
             s.cancel(rid)
             self.close_connection = True
         except ApiError as e:
             s.cancel(rid)
             if stream:   # headers are out: an error event, then end the stream
-                self._sse(e.body())
-                self._sse(b"[DONE]")
+                w.error(e)
                 self.wfile.write(b"0\r\n\r\n")
                 self.close_connection = True
             else:
                 raise
         finally:
             s.pending.pop(rid, None)
+
+    def _messages(self, body):
+        """POST /v1/messages (Anthropic Messages) and /v1/messages/count_tokens: the request as a chat request, the answer in Anthropic's shape."""
+        chat = from_anthropic(body)
+        if self.path.split("?")[0].endswith("/count_tokens"):
+            return self._json(200, dict(input_tokens=len(self._prompt(chat, True))))
+        self._complete(chat, True, MessagesOut)
+
+    def _responses(self, body):
+        """POST /v1/responses (OpenAI Responses, stateless: store and previous_response_id are not kept): the request as a chat request."""
+        if body.get("previous_response_id"):
+            raise ApiError(400, "previous_response_id is not supported: send the whole conversation as input", code="unsupported_parameter",
+                           param="previous_response_id")
+        self._complete(from_responses(body), True, ResponsesOut)
+
+
+def _text(c, kinds=("text", "input_text", "output_text")):
+    """The text of a content value: a string, or the text parts of a list of parts."""
+    if isinstance(c, str) or c is None:
+        return c or ""
+    return "".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") in kinds)
+
+
+def _call(cid, name, args):
+    return dict(id=cid, type="function", function=dict(name=name, arguments=args if isinstance(args, str) else json.dumps(args or {})))
+
+
+def _common(b, max_key):
+    """The sampling fields both front doors share, under their chat names; anything else they carry (metadata, thinking, store...) is not
+    a generation parameter and is dropped here, the only place it could be."""
+    out = {k: b[k] for k in ("temperature", "top_p", "top_k", "stream", "parallel_tool_calls") if b.get(k) is not None}
+    if b.get(max_key) is not None:
+        out["max_tokens"] = b[max_key]
+    if b.get("n") not in (None, 1):
+        raise ApiError(400, "n must be 1 on this endpoint", code="unsupported_parameter", param="n")
+    return out
+
+
+def from_anthropic(b):
+    """An Anthropic Messages request as a chat request: system, text, thinking, tool_use and tool_result blocks, custom tools; tool_choice
+    any or tool asks for a call, which the engine cannot force, so it is auto."""
+    ms = [dict(role="system", content=_text(b["system"]))] if b.get("system") else []
+    for m in b.get("messages") or []:
+        if not isinstance(m, dict):
+            raise ApiError(400, "each message must be an object", code="invalid_parameter", param="messages")
+        c = m.get("content")
+        if not isinstance(c, list):
+            ms.append(dict(role=m.get("role"), content=c))
+            continue
+        text, think, calls = "", "", []
+        for p in (p for p in c if isinstance(p, dict)):
+            t = p.get("type")
+            if t == "text":
+                text += p.get("text", "")
+            elif t == "thinking":
+                think += p.get("thinking", "")
+            elif t == "tool_use":
+                calls.append(_call(p.get("id"), p.get("name"), p.get("input")))
+            elif t == "tool_result":
+                ms.append(dict(role="tool", tool_call_id=p.get("tool_use_id"), content=_text(p.get("content"))))
+        if text or think or calls:
+            ms.append(dict(role=m.get("role"), content=text, **({"reasoning_content": think} if think else {}), **({"tool_calls": calls} if calls else {})))
+    out = dict(_common(b, "max_tokens"), messages=ms)
+    tools = [dict(type="function", function=dict(name=t["name"], description=t.get("description", ""), parameters=t.get("input_schema") or {}))
+             for t in b.get("tools") or [] if isinstance(t, dict) and t.get("name") and t.get("type") in (None, "custom")]
+    if tools:
+        out["tools"] = tools
+    if b.get("tool_choice"):
+        out["tool_choice"] = "none" if (b["tool_choice"] or {}).get("type") == "none" else "auto"
+    if b.get("stop_sequences"):
+        out["stop"] = b["stop_sequences"]
+    return out
+
+
+def from_responses(b):
+    """An OpenAI Responses request as a chat request: instructions, input messages (developer as system), function_call and
+    function_call_output items, function tools; reasoning items are the model's own past thinking and are not replayed."""
+    ms = [dict(role="system", content=b["instructions"])] if b.get("instructions") else []
+    items = b.get("input")
+    for it in [dict(role="user", content=items)] if isinstance(items, str) else items or []:
+        if not isinstance(it, dict):
+            raise ApiError(400, "each input item must be an object", code="invalid_parameter", param="input")
+        t = it.get("type", "message")
+        if t == "message":
+            ms.append(dict(role="system" if it.get("role") == "developer" else it.get("role"), content=_text(it.get("content"))))
+        elif t == "function_call":
+            call = _call(it.get("call_id"), it.get("name"), it.get("arguments"))
+            if ms and ms[-1]["role"] == "assistant":
+                ms[-1].setdefault("tool_calls", []).append(call)
+            else:
+                ms.append(dict(role="assistant", content="", tool_calls=[call]))
+        elif t == "function_call_output":
+            ms.append(dict(role="tool", tool_call_id=it.get("call_id"), content=_text(it.get("output"))))
+    out = dict(_common(b, "max_output_tokens"), messages=ms)
+    tools = [dict(type="function", function=dict(name=t["name"], description=t.get("description", ""), parameters=t.get("parameters") or {}))
+             for t in b.get("tools") or [] if isinstance(t, dict) and t.get("type") == "function" and t.get("name")]
+    if tools:
+        out["tools"] = tools
+    if b.get("tool_choice") is not None:
+        out["tool_choice"] = "none" if b["tool_choice"] == "none" else "auto"
+    return out
+
+
+class ChatOut:
+    """The OpenAI chat and text completion shapes, streamed (chunks, then [DONE]) or whole."""
+
+    def __init__(self, h, body, chat, plen):
+        self.h, self.chat = h, chat
+        self.usage_on = bool((body.get("stream_options") or {}).get("include_usage"))
+        self.cid = ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex[:24]
+        self.obj = "text_completion" if not chat else "chat.completion.chunk" if body.get("stream") else "chat.completion"
+
+    def mk(self, ch, **kw):
+        return dict(id=self.cid, object=self.obj, created=int(time.time()), model=self.h.srv.name, choices=ch, **kw)
+
+    def delta(self, i, k, v):
+        if not self.chat:
+            return dict(index=i, text=v, finish_reason=None)
+        return dict(index=i, finish_reason=None, delta={"tool_calls": [v]} if k == "tool" else {"reasoning_content" if k == "reasoning" else "content": v})
+
+    def start(self, n):
+        if self.chat:
+            for i in range(n):
+                self.h._sse(self.mk([dict(index=i, delta={"role": "assistant", "content": ""}, finish_reason=None)]))
+
+    def part(self, i, k, v):
+        self.h._sse(self.mk([self.delta(i, k, v)]))
+
+    def finish(self, i, c):
+        self.h._sse(self.mk([dict(self.delta(i, "content", ""), finish_reason=c.finish)]))
+
+    def done(self, u):
+        if self.usage_on:
+            self.h._sse(self.mk([], usage=u))
+        self.h._sse(b"[DONE]")
+
+    def error(self, e):
+        self.h._sse(e.body())
+        self.h._sse(b"[DONE]")
+
+    def body(self, chs, u):
+        def final(i, c):
+            if not self.chat:
+                return dict(index=i, text=c.text, finish_reason=c.finish)
+            msg = dict(role="assistant", content=c.text if c.text or not c.calls else None)
+            msg.update({k: v for k, v in (("reasoning_content", c.reasoning), ("tool_calls", c.calls)) if v})
+            return dict(index=i, finish_reason=c.finish, message=msg)
+        return self.mk([final(i, c) for i, c in enumerate(chs)], usage=u)
+
+
+class MessagesOut:
+    """Anthropic's Messages shape: thinking, text and tool_use content blocks; streamed as message_start, one start/delta/stop run per
+    block, message_delta (stop_reason, output tokens) and message_stop."""
+    STOP = {"stop": "end_turn", "length": "max_tokens", "tool_calls": "tool_use"}
+
+    def __init__(self, h, body, chat, plen):
+        self.h, self.plen, self.id, self.open, self.n = h, plen, "msg_" + uuid.uuid4().hex[:24], None, 0
+
+    def ev(self, kind, **kw):
+        self.h._sse(dict(type=kind, **kw), event=kind)
+
+    def start(self, n):
+        self.ev("message_start", message=dict(id=self.id, type="message", role="assistant", content=[], model=self.h.srv.name, stop_reason=None,
+                                              stop_sequence=None, usage=dict(input_tokens=self.plen, output_tokens=0)))
+
+    def close(self):
+        if self.open:
+            self.ev("content_block_stop", index=self.n)
+            self.n, self.open = self.n + 1, None
+
+    def part(self, i, k, v):
+        if k == "tool":
+            self.close()
+            f = v["function"]
+            self.ev("content_block_start", index=self.n, content_block=dict(type="tool_use", id=v["id"], name=f["name"], input={}))
+            self.ev("content_block_delta", index=self.n, delta=dict(type="input_json_delta", partial_json=f["arguments"]))
+            self.open = "tool"
+            return self.close()
+        kind = "thinking" if k == "reasoning" else "text"
+        if self.open != kind:
+            self.close()
+            self.ev("content_block_start", index=self.n, content_block={"type": kind, kind: ""})
+            self.open = kind
+        self.ev("content_block_delta", index=self.n, delta={"type": f"{kind}_delta", kind: v})
+
+    def finish(self, i, c):
+        self.close()
+        self.ev("message_delta", delta=dict(stop_reason=self.STOP[c.finish], stop_sequence=None), usage=dict(output_tokens=c.ntok))
+
+    def done(self, u):
+        self.ev("message_stop")
+
+    def error(self, e):
+        self.ev("error", error=dict(type=e.kind, message=str(e)))
+
+    def body(self, chs, u):
+        c = chs[0]
+        blocks = ([dict(type="thinking", thinking=c.reasoning, signature="")] if c.reasoning else []) + ([dict(type="text", text=c.text)] if c.text else [])
+        blocks += [dict(type="tool_use", id=t["id"], name=t["function"]["name"], input=json.loads(t["function"]["arguments"] or "{}")) for t in c.calls]
+        return dict(id=self.id, type="message", role="assistant", model=self.h.srv.name, content=blocks, stop_reason=self.STOP[c.finish],
+                    stop_sequence=None, usage=dict(input_tokens=u["prompt_tokens"], output_tokens=u["completion_tokens"]))
+
+
+class ResponsesOut:
+    """OpenAI's Responses shape: reasoning, message and function_call output items; streamed as response.created, output_item.added,
+    text deltas and output_item.done per item, then response.completed with the usage."""
+
+    def __init__(self, h, body, chat, plen):
+        self.h, self.id, self.items, self.open, self.created, self.finish_reason = h, "resp_" + uuid.uuid4().hex[:24], [], None, int(time.time()), None
+
+    def ev(self, kind, **kw):
+        self.h._sse(dict(type=kind, **kw), event=kind)
+
+    def response(self, status, u=None, finish=None):
+        r = dict(id=self.id, object="response", created_at=self.created, status=status, model=self.h.srv.name, output=self.items)
+        if u is not None:
+            r["usage"] = dict(input_tokens=u["prompt_tokens"], output_tokens=u["completion_tokens"], total_tokens=u["total_tokens"],
+                              input_tokens_details=dict(cached_tokens=0), output_tokens_details=dict(reasoning_tokens=0))
+        if finish == "length":
+            r["status"], r["incomplete_details"] = "incomplete", dict(reason="max_output_tokens")
+        return r
+
+    @staticmethod
+    def item(kind, text="", call=None):
+        uid = uuid.uuid4().hex[:24]
+        if kind == "tool":
+            f = call["function"]
+            return dict(type="function_call", id="fc_" + uid, call_id=call["id"], name=f["name"], arguments=f["arguments"], status="completed")
+        if kind == "reasoning":
+            return dict(type="reasoning", id="rs_" + uid, summary=[], content=[dict(type="reasoning_text", text=text)])
+        return dict(type="message", id="msg_" + uid, role="assistant", status="completed", content=[dict(type="output_text", text=text, annotations=[])])
+
+    def start(self, n):
+        self.ev("response.created", response=self.response("in_progress"))
+
+    def close(self):
+        if self.open:
+            self.ev("response.output_item.done", output_index=len(self.items) - 1, item=self.items[-1])
+            self.open = None
+
+    def part(self, i, k, v):
+        kind = "reasoning" if k == "reasoning" else "tool" if k == "tool" else "message"
+        if self.open != kind or kind == "tool":
+            self.close()
+            self.items.append(self.item(kind, call=v if kind == "tool" else None))
+            self.ev("response.output_item.added", output_index=len(self.items) - 1, item=self.items[-1])
+            self.open = kind
+        it, at = self.items[-1], len(self.items) - 1
+        if kind == "message":
+            it["content"][0]["text"] += v
+            self.ev("response.output_text.delta", item_id=it["id"], output_index=at, content_index=0, delta=v)
+        elif kind == "reasoning":
+            it["content"][0]["text"] += v
+            self.ev("response.reasoning_text.delta", item_id=it["id"], output_index=at, content_index=0, delta=v)
+
+    def finish(self, i, c):
+        self.close()
+        self.finish_reason = c.finish
+
+    def done(self, u):
+        self.ev("response.completed", response=self.response("completed", u, self.finish_reason))
+
+    def error(self, e):
+        self.ev("response.failed", response=dict(self.response("failed"), error=dict(code=e.code or e.kind, message=str(e))))
+
+    def body(self, chs, u):
+        c = chs[0]
+        self.items = ([self.item("reasoning", c.reasoning)] if c.reasoning else []) + ([self.item("message", c.text)] if c.text else [])
+        self.items += [self.item("tool", call=t) for t in c.calls]
+        return self.response("completed", u, c.finish)
 
 
 def decode_audio(data, rate):
