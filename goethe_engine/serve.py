@@ -534,8 +534,8 @@ def _call(cid, name, args):
 
 
 def _common(b, max_key):
-    """The sampling fields both front doors share, under their chat names; anything else they carry (metadata, thinking, store...) is not
-    a generation parameter and is dropped here, the only place it could be."""
+    """The sampling fields both front doors share, under their chat names; the rest of what harnesses send (metadata, thinking, store...)
+    is not a generation parameter and is dropped."""
     out = {k: b[k] for k in ("temperature", "top_p", "top_k", "stream", "parallel_tool_calls") if b.get(k) is not None}
     if b.get(max_key) is not None:
         out["max_tokens"] = b[max_key]
