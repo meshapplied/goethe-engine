@@ -196,7 +196,8 @@ pack built and signed with one key is re-signed with another without a rebuild. 
 
 Runs, on the visible device, each speculative pair of a signed pack the loader serves (per numerics tier) at temperature 1 with seeds 1, 2
 and 3: a pair passes when each seed samples what its target alone samples and the seeds differ (a tolerance pair that declares
-`spec_caps.default_accept` `rejection`: greedy equals its target alone and sampling stays in the vocabulary and live). It also proves, at invariant numerics,
+`spec_caps.default_accept` `rejection`: greedy equals its target alone, sampling stays in the vocabulary and live, and its sampled tokens 2-3
+over 4096 seeds are distributed as the target alone's by a two-sample chi-square at p 0.01, recorded with N and p as `chi2`). It also proves, at invariant numerics,
 that a prompt continues the same prefilled whole and in 16-token chunks, and, for an invariant pair whose bucket declares `spec_caps.state_restore`,
 that a turn restored from its snapshot (after the turn before ran on past it) continues as a cold one. A pair whose bucket declares
 `spec_caps.round_step` has its sampled rounds chained, so the seed check proves those too. Records the result per arch in

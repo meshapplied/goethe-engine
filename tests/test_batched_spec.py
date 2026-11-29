@@ -2,6 +2,7 @@
 import json
 import os
 import shutil
+from types import SimpleNamespace
 
 import pytest
 
@@ -284,9 +285,25 @@ def test_pack_check_tolerance_rejection_verifies_greedy_and_sampling(monkeypatch
                     return [[(p[0] + j + off) % 60 for j in range(n)]]
                 if self.spec and ignore_sampling:
                     return [[(p[0] + j) % 60 for j in range(n)]]
-                # Rejection spec differs from target-alone at T=1.0, yet stays in vocab and varies by seed
-                shift = 17 if self.spec else 0
+                # Rejection spec differs from target-alone at T=1.0 seed by seed, yet keeps its distribution, stays in vocab and varies by seed
+                shift = 18 if self.spec else 0   # another transcript, the same distribution
                 return [[(p[0] + (seed or 0) * 3 + j + shift) % 60 for j in range(n)]]
+
+            def sampling(self, **kw):
+                return kw
+
+            @property
+            def runner(self):   # each request answered at once by generate
+                mo, queue = self, []
+                class Runner:
+                    add_request = staticmethod(lambda rid, p, kw: queue.append((rid, p, kw)))
+                    has_work = staticmethod(lambda: bool(queue))
+                    def step(self):
+                        out = [SimpleNamespace(rid=rid, finish_reason="length", token_ids=mo.generate([p], kw["max_tokens"], kw["temperature"], kw["seed"])[0])
+                               for rid, p, kw in queue]
+                        queue.clear()
+                        return out
+                return Runner()
 
             def __enter__(self):
                 return self
@@ -330,3 +347,30 @@ def test_default_accept_rejection_reaches_the_runtime_policy(tmp_path, key, mock
         pack, w, dw = toy_pack(str(tmp_path / sub), key, mocklib, spec=True, mutate=mut)
         GcBackend(pack, w, drafter_weights=dw, sku="mock", trusted=(key.kid,), numerics=numerics).close()
     assert seen == [b"ar:3,accept=rejection", b"ar:3"]
+
+
+@pytest.mark.parametrize("mode,ok", [("reject", True), ("reject_p", False)])
+def test_pack_check_refuses_a_rejection_sampler_that_changes_the_distribution(tmp_path, key, mocklib, monkeypatch, mode, ok):
+    """A rejection pair's sampled tokens follow its target alone's distribution (chi-square); a residual drawn from p instead of
+    max(0, p - q) passes greedy and liveness but fails the test."""
+    from toypack import toy_pack
+    monkeypatch.setenv("GCK_MOCK_SPEC", mode)
+    def rej(m):
+        for b in m["buckets"]:
+            b["determinism"] = "tolerance"
+        t = m["buckets"][0]
+        t["spec_caps"] = dict(t["spec_caps"], accept=["exact", "rejection"], default_accept="rejection")
+        m["buckets"].append(dict(t, id="target.mock.K1.2.256", ncol=2, batch=True, io=None))
+    p, w, dw = toy_pack(str(tmp_path), key, mocklib, spec=True, mutate=rej)
+    r = B.check(p, w, dw, trusted=(key.kid,), sku="mock")
+    assert r["pairs"] == ["target.mock.K1.4v.256"] and r["chi2"]["target.mock.K1.4v.256"]["n"] == B.DRAWS, r
+    assert (not r["failures"]) if ok else any("chi-square" in f for f in r["failures"]), r
+
+
+def test_chi2_matches_known_quantiles_and_merges_rare_paths():
+    for x, k in ((6.635, 1), (9.210, 2), (11.345, 3), (23.209, 10), (135.807, 100)):
+        assert abs(B.chi2_sf(x, k) - 0.01) < 2e-4, (x, k)
+    same = [(i % 7, i % 3) for i in range(3000)]
+    assert B.chi2_two_sample(same, same) == 1.0
+    assert B.chi2_two_sample(same, [(i % 6, i % 3) for i in range(3000)]) < 1e-6
+    assert B.chi2_two_sample([(1, i) for i in range(500)], [(1, i + 500) for i in range(500)]) == 1.0, "rare paths merge to their first token"
