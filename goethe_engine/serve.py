@@ -509,7 +509,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _messages(self, body):
         """POST /v1/messages (Anthropic Messages) and /v1/messages/count_tokens: the request as a chat request, the answer in Anthropic's shape."""
-        chat = from_anthropic(body)
+        chat = converted(from_anthropic, body)
         if self.path.split("?")[0].endswith("/count_tokens"):
             return self._json(200, dict(input_tokens=len(self._prompt(chat, True))))
         self._complete(chat, True, MessagesOut)
@@ -519,7 +519,15 @@ class Handler(BaseHTTPRequestHandler):
         if body.get("previous_response_id"):
             raise ApiError(400, "previous_response_id is not supported: send the whole conversation as input", code="unsupported_parameter",
                            param="previous_response_id")
-        self._complete(from_responses(body), True, ResponsesOut)
+        self._complete(converted(from_responses, body), True, ResponsesOut)
+
+
+def converted(conv, body):
+    """conv(body): a request of the wrong shape is refused with a 400, as _prompt refuses a chat one."""
+    try:
+        return conv(body)
+    except (KeyError, AttributeError, TypeError) as e:
+        raise ApiError(400, f"bad request: {e}", code="invalid_request")
 
 
 def _text(c, kinds=("text", "input_text", "output_text")):

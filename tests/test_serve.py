@@ -366,3 +366,16 @@ def test_thinking_text_and_calls_stream_as_blocks_and_items():
             done = [d["item"]["type"] for e, d in h.out if e == "response.output_item.done"]
             assert done == ["reasoning", "message", "function_call"] == [i["type"] for i in whole["output"]]
             assert whole["output"][2]["call_id"] == "c1" and h.out[-1][1]["response"]["usage"]["total_tokens"] == 5
+
+
+@pytest.mark.parametrize("conv,body", [
+    (serve.from_anthropic, dict(system=5, messages=[])),
+    (serve.from_anthropic, dict(tool_choice="auto", messages=[])),
+    (serve.from_anthropic, dict(messages=[{"role": "user", "content": [{"type": "tool_result", "content": 3}]}])),
+    (serve.from_responses, dict(input=5)),
+    (serve.from_responses, dict(input=[{"type": "message", "role": "user", "content": 7}])),
+])
+def test_a_malformed_messages_or_responses_request_is_a_400(conv, body):
+    with pytest.raises(serve.ApiError) as e:
+        serve.converted(conv, body)
+    assert e.value.status == 400
