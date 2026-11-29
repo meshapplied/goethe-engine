@@ -30,15 +30,40 @@ def test_other_majors_refused_newer_minor_read():
         P.validate(dict(schema=P.SCHEMA, abi="3.7.0"))  # a newer minor parses; this one lacks its fields
 
 
-@pytest.mark.parametrize("abi", ["3.0.0", "3.1.0", "3.2.0"])
+def minor_fields(m):
+    """The fields every published minor requires (model.name from 1, desc.quant and source from 2, requires from 3)."""
+    m["model"]["name"] = "toy"
+    for v in m["variants"].values():
+        v.update(desc=dict(quant="q4_0"), source=dict(hf_repo="org/toy", revision="0" * 40))
+    m["requires"] = []
+
+
+@pytest.mark.parametrize("abi", ["3.0.0", "3.1.0", "3.2.0", "3.3.0"])
 def test_every_published_abi_minor_still_loads(tmp_path, key, mocklib, abi):
     """Each ABI 3 minor a published pack uses (a new published minor is added here); a reader that stops loading one fails."""
-    def fields(m):
-        m["model"]["name"] = "toy"
-        for v in m["variants"].values():
-            v.update(desc=dict(quant="q4_0"), source=dict(hf_repo="org/toy", revision="0" * 40))
-    pack, _, _ = toy_pack(str(tmp_path), key, mocklib, abi=abi, mutate=fields)
+    pack, _, _ = toy_pack(str(tmp_path), key, mocklib, abi=abi, mutate=minor_fields)
     assert P.verify(pack, trusted=(key.kid,))["abi"] == abi
+
+
+@pytest.mark.parametrize("abi,requires,refused", [
+    ("3.3.0", ["no_such_feature"], "no_such_feature"),     # a feature this engine lacks: refused, named
+    ("3.3.0", sorted(P.FEATURES), None),                   # every feature it implements: loads
+    ("3.3.0", [], None),                                   # [] declares none
+    ("3.3.0", None, "required from minor 3"),              # absent from minor 3: refused
+    ("3.3.0", "round_step", "list of engine features"),    # not a list
+    ("3.2.0", None, None),                                 # absent before minor 3: no requirement
+    ("3.2.0", ["no_such_feature"], "no_such_feature"),     # listed at an older minor: still honoured
+])
+def test_requires_refuses_a_feature_this_engine_lacks(tmp_path, key, mocklib, abi, requires, refused):
+    def fields(m):
+        minor_fields(m)
+        m.pop("requires") if requires is None else m.update(requires=requires)
+    pack, _, _ = toy_pack(str(tmp_path), key, mocklib, abi=abi, mutate=fields)
+    if refused is None:
+        P.verify(pack, trusted=(key.kid,))
+    else:
+        with pytest.raises(P.PackError, match=refused):
+            P.verify(pack, trusted=(key.kid,))
 
 
 # --- fail-closed load: signature, key, hashes, ABI, arch, runtime

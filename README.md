@@ -105,7 +105,7 @@ only when its sources pin a revision; what is left out is named in the output (`
 formats in one variant, a current index that does not verify, a serial not above it.
 
 - `--pack F` (repeatable), `--serial N`, `--expires YYYY-MM-DDTHH:MM:SSZ`, `--key PEM`, `--out DIR` (all required), `--index F --sig F`
-  (the current index), `--drop F` (repeatable, with `--index`), `--untested` (an arch built but never checked is listed at tier `untested`; one whose check failed never is), `--tier T` (default base), `--min-engine V` (default this engine's version)
+  (the current index), `--drop F` (repeatable, with `--index`), `--untested` (an arch built but never checked is listed at tier `untested`; one whose check failed never is), `--tier T` (default base), `--min-engine V` (default this engine's version; raised to the first engine that implements every feature the pack `requires`)
 
     goethe-engine index build --pack model.gcpack --serial 9 --expires 2027-03-01T00:00:00Z --key index_key.pem --out site/
 ### `pack match`
@@ -123,7 +123,7 @@ Without `--partial`, extracts and hash-checks every blob. With `--partial`, chec
 chosen by `--model-dir` needs, and adds `"weights"` (the model files to pass to `serve` as weights) and, when the folder holds the
 pack's drafter (an MTP file beside the checkpoint, for example), `"drafter"`. Prints
 `{"ok", "manifest_sha256", "keyid", "abi", "arch", "runtime", "buckets", "variants"}`. Exit 1: signature missing or bad, key not pinned,
-container malformed, blob missing or not hashing to its name, ABI major not 3 or 4, runtime not run here, `--arch` differs, no variant has the model's structure.
+container malformed, blob missing or not hashing to its name, ABI major not 3 or 4, runtime not run here, a feature the manifest `requires` this engine lacks, `--arch` differs, no variant has the model's structure.
 
 - `FILE`, `--sig F` (default `FILE.sig`), `--overlay F` (repeatable), `--store DIR`, `--arch sm_XX`
 - `--partial`, `--model-dir DIR`, `--sku S`, `--numerics TIER`, `--act A`, `--kv K` (branch selection for `--partial`)

@@ -73,6 +73,17 @@ def test_restrict_keeps_one_platform_and_mesh():
         P.restrict(m, platform="vulkan")
 
 
+def test_an_overlay_adds_the_features_its_buckets_require(tmp_path, key, mocklib):
+    pack, _, _ = toy_pack(str(tmp_path), key, mocklib)
+    raw = base_raw(pack)
+    o = json.loads(base_raw(overlay(str(tmp_path), key, pack, mocklib)))
+    f = sorted(P.FEATURES)[0]
+    assert P.merge(json.loads(raw), raw, [dict(o, requires=[f])])["requires"] == [f]
+    for bad, why in ((["no_such_feature"], "no_such_feature"), ([{}], "list of feature names")):
+        with pytest.raises(P.PackError, match=why):
+            P.merge(json.loads(raw), raw, [dict(o, requires=bad)])
+
+
 def test_overlay_adds_an_arch_without_resigning_the_base(tmp_path, key, mocklib):
     pack, w, _ = toy_pack(str(tmp_path), key, mocklib)
     sig0 = open(pack + ".sig", "rb").read()
