@@ -270,3 +270,112 @@ def test_turn_reports_the_parts_of_the_models_turn_format(monkeypatch):
     for fmt, want in ((FMT, dict(reasoning=True, tools=True)), (dict(parts={1004: ("content", 1002)}, args="args"), dict(reasoning=False, tools=False)), (None, dict(reasoning=False, tools=False))):
         monkeypatch.setattr(tokenizer, "HFTokenizer", lambda d, fmt=fmt: type("T", (), dict(turn=fmt))())
         assert cli.turn("x") == want
+
+
+def events(base, path, body):
+    """(event, data) pairs of a stream that names its events (Anthropic, Responses)."""
+    st, data = call(base, path, dict(body, stream=True), raw=True)
+    assert st == 200
+    out = []
+    for ev in data.decode().split("\n\n"):
+        lines = dict(ln.split(": ", 1) for ln in ev.split("\n") if ": " in ln)
+        if "data" in lines:
+            out.append((lines.get("event"), json.loads(lines["data"])))
+    return out
+
+
+def test_anthropic_messages_answer_in_their_own_shape_streamed_or_not(srv):
+    base, _ = srv
+    body = dict(model="ref", system="be brief", max_tokens=5, temperature=0, messages=[{"role": "user", "content": [{"type": "text", "text": "hi"}]}])
+    st, j = call(base, "/v1/messages", body)
+    assert st == 200 and j["type"] == "message" and j["stop_reason"] == "max_tokens" and j["usage"]["output_tokens"] == 5
+    evs = events(base, "/v1/messages", body)
+    kinds = [k for k, _ in evs]
+    assert kinds[0] == "message_start" and kinds[-2:] == ["message_delta", "message_stop"] and all(k == d["type"] for k, d in evs)
+    assert "".join(d["delta"]["text"] for k, d in evs if k == "content_block_delta") == j["content"][0]["text"]
+    st, n = call(base, "/v1/messages/count_tokens", body)
+    assert st == 200 and n["input_tokens"] == evs[0][1]["message"]["usage"]["input_tokens"] > 0
+
+
+def test_responses_answer_in_their_own_shape_streamed_or_not(srv):
+    base, _ = srv
+    body = dict(model="ref", instructions="be brief", input="hi", max_output_tokens=5, temperature=0)
+    st, j = call(base, "/v1/responses", body)
+    assert st == 200 and j["object"] == "response" and j["status"] == "incomplete" and j["usage"]["output_tokens"] == 5
+    evs = events(base, "/v1/responses", body)
+    kinds = [k for k, _ in evs]
+    assert kinds[0] == "response.created" and kinds[-1] == "response.completed" and "response.output_item.done" in kinds
+    text = "".join(d["delta"] for k, d in evs if k == "response.output_text.delta")
+    assert text == j["output"][0]["content"][0]["text"] == evs[-1][1]["response"]["output"][0]["content"][0]["text"]
+    assert call(base, "/v1/responses", dict(body, previous_response_id="resp_x"))[1]["error"]["code"] == "unsupported_parameter"
+
+
+def test_anthropic_and_responses_requests_become_the_same_chat_request():
+    a = serve.from_anthropic(dict(system=[{"type": "text", "text": "sys"}], max_tokens=9, stop_sequences=["x"], tool_choice={"type": "any"},
+                                  tools=[dict(name="f", input_schema={"type": "object"}), dict(type="web_search_20250305", name="web")],
+                                  messages=[{"role": "user", "content": "q"},
+                                            {"role": "assistant", "content": [{"type": "thinking", "thinking": "t"}, {"type": "text", "text": "a"},
+                                                                              {"type": "tool_use", "id": "c1", "name": "f", "input": {"x": 1}}]},
+                                            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": [{"type": "text", "text": "r"}]}]}]))
+    r = serve.from_responses(dict(instructions="sys", max_output_tokens=9, tool_choice="required",
+                                  tools=[dict(type="function", name="f", parameters={"type": "object"}), dict(type="web_search")],
+                                  input=[{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "q"}]},
+                                         {"type": "reasoning", "summary": []},
+                                         {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "a"}]},
+                                         {"type": "function_call", "call_id": "c1", "name": "f", "arguments": '{"x": 1}'},
+                                         {"type": "function_call_output", "call_id": "c1", "output": "r"}]))
+    call_ = dict(id="c1", type="function", function=dict(name="f", arguments='{"x": 1}'))
+    assert a["messages"][2] == dict(role="assistant", content="a", reasoning_content="t", tool_calls=[call_])
+    assert r["messages"][2] == dict(role="assistant", content="a", tool_calls=[call_])
+    for c in (a, r):
+        assert c["messages"][0] == dict(role="system", content="sys") and c["messages"][-1] == dict(role="tool", tool_call_id="c1", content="r")
+        assert c["max_tokens"] == 9 and c["tool_choice"] == "auto" and [t["function"]["name"] for t in c["tools"]] == ["f"]
+        assert [serve.message(m) for m in c["messages"]]
+    assert serve.from_responses(dict(input="q"))["messages"] == [dict(role="user", content="q")]
+
+
+class _Sink:
+    """A handler stand-in that keeps what a writer streams."""
+    srv = type("S", (), dict(name="m"))()
+
+    def __init__(self):
+        self.out = []
+
+    def _sse(self, obj, event=None):
+        self.out.append((event, obj))
+
+
+def test_thinking_text_and_calls_stream_as_blocks_and_items():
+    call_ = dict(index=0, id="c1", type="function", function=dict(name="f", arguments='{"x": 1}'))
+    c = type("C", (), dict(finish="tool_calls", ntok=3, reasoning="t", text="a", calls=[call_]))()
+    u = dict(prompt_tokens=2, completion_tokens=3, total_tokens=5)
+    for cls in (serve.MessagesOut, serve.ResponsesOut):
+        h = _Sink()
+        w = cls(h, {}, True, 2)
+        w.start(1)
+        for k, v in (("reasoning", "t"), ("content", "a"), ("tool", call_)):
+            w.part(0, k, v)
+        w.finish(0, c)
+        w.done(u)
+        streamed, whole = [e for e, _ in h.out], cls(_Sink(), {}, True, 2).body([c], u)
+        if cls is serve.MessagesOut:
+            starts = [d["content_block"]["type"] for e, d in h.out if e == "content_block_start"]
+            assert starts == ["thinking", "text", "tool_use"] and streamed.count("content_block_stop") == 3
+            assert [b["type"] for b in whole["content"]] == starts and whole["content"][2]["input"] == {"x": 1} and whole["stop_reason"] == "tool_use"
+        else:
+            done = [d["item"]["type"] for e, d in h.out if e == "response.output_item.done"]
+            assert done == ["reasoning", "message", "function_call"] == [i["type"] for i in whole["output"]]
+            assert whole["output"][2]["call_id"] == "c1" and h.out[-1][1]["response"]["usage"]["total_tokens"] == 5
+
+
+@pytest.mark.parametrize("conv,body", [
+    (serve.from_anthropic, dict(system=5, messages=[])),
+    (serve.from_anthropic, dict(tool_choice="auto", messages=[])),
+    (serve.from_anthropic, dict(messages=[{"role": "user", "content": [{"type": "tool_result", "content": 3}]}])),
+    (serve.from_responses, dict(input=5)),
+    (serve.from_responses, dict(input=[{"type": "message", "role": "user", "content": 7}])),
+])
+def test_a_malformed_messages_or_responses_request_is_a_400(conv, body):
+    with pytest.raises(serve.ApiError) as e:
+        serve.converted(conv, body)
+    assert e.value.status == 400
