@@ -47,6 +47,7 @@ MAX_RAW = 4 << 30                   # bytes: no blob inflates past this (xz bomb
 XZ_MEM = 64 << 20                   # bytes: xz decoder memory limit
 MAX_JSON = 16 << 20                 # bytes: larger manifests are refused before parsing
 ROLES = ("target", "drafter")
+ACCEPT = ("exact", "rejection")      # buckets[].spec_caps.accept[] / default_accept: exact (seed match) or rejection (tolerance only)
 POLICIES = {"ar": ("K",), "walk": ("gate", "succ", "pred", "feats"),   # speculative round kinds and their fields
             "mtp": ("K", "feats", "tap", "own", "w_in", "w_own")}
 HEX = re.compile(r"^[0-9a-f]{64}$")
@@ -124,6 +125,16 @@ def validate(m, loader_abi=ABI):
         need(b["requires"]["arch"] in arches(m), f"bucket {b['id']}: arch {b['requires']['arch']} not in {sorted(arches(m))}")
         need(isinstance(b.get("bodies", {}), dict), f"bucket {b['id']}: bodies is not a map")
         need(isinstance(b.get("platform", PLATFORM), str) and isinstance(b.get("kind", ""), str), f"bucket {b['id']}: platform / kind")
+        sc = b.get("spec_caps") or {}
+        acc = sc.get("accept")
+        if acc is not None:
+            need(isinstance(acc, list) and all(a in ACCEPT for a in acc),
+                 f"bucket {b['id']}: spec_caps.accept {acc!r} must be a list of {ACCEPT}")
+        dacc = sc.get("default_accept")
+        if dacc is not None:
+            need(dacc in ACCEPT, f"bucket {b['id']}: spec_caps.default_accept {dacc!r} must be one of {ACCEPT}")
+            need(dacc != "rejection" or (b.get("determinism") == "tolerance" and "rejection" in (acc or ())),
+                 f"bucket {b['id']}: spec_caps.default_accept 'rejection' needs determinism tolerance and 'rejection' in spec_caps.accept")
         mesh_key(b.get("mesh"), b["id"])
         for rel, h in b["files"].items():
             need(HEX.match(h) and safe_rel(rel), f"bucket {b['id']}: bad file entry {rel!r}")
@@ -1183,7 +1194,8 @@ prints {"runs": true|false, "sku": the SKU it would run or null, "device": name,
 build reads a pack SPEC (JSON, data only; goethe_engine/build.py) and writes the pack to --out, signed with --key when given; it prints
 {"manifest_sha256", "out", "variants", "buckets"}.
 check runs the signed pack's speculative pairs this device serves with --weights TARGET DRAFTER and records in PACK.check.json, per arch,
-whether each samples at temperature 1 what its target alone samples; index build lists a pack's paired targets only on arches it passed;
+whether each samples at temperature 1 what its target alone samples (a tolerance pair that declares spec_caps.default_accept "rejection":
+greedy equals its target alone and sampling stays in the vocabulary and live); index build lists a pack's paired targets only on arches it passed;
 exit 0 passed, 1 failed.
 plan reads a PREFIX file and prints {"manifest_sha256", "variants": [{id, role, quant, source, files [{name, bytes}], max_ctx, runs, why}]}:
 what each variant downloads and whether the visible device runs it (runs null without a visible device); no weights needed.

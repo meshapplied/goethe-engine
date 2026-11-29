@@ -308,6 +308,8 @@ class GcBackend:
         if self.spec_note:
             self._say(self.spec_note)
         pol_s = (policy or self._policy(pol)) if self.spec else None
+        if pol_s and "accept=" not in pol_s and (b.get("spec_caps") or {}).get("default_accept") == "rejection":
+            pol_s += ",accept=rejection"   # a tolerance pair's own declaration: no env var or flag needed to turn it on
         if self.spec:
             pool_blocks, self.resident = got["fit"]
         else:   # weights, slots and the smallest pool must fit the device; no pool_blocks: the largest that fits

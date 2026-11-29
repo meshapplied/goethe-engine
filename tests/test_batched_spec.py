@@ -213,3 +213,120 @@ def test_pack_fit_batched_spec_counts_target_slots_and_combined_kv():
     with pytest.raises(P.PackError):
         P.fit([t, d], state_pages=2, free=3880 + 15 * 80, margin=0, what="pair")
 
+
+def test_default_accept_rejection_contract_fail_closed(tmp_path, key, mocklib):
+    """spec_caps.default_accept='rejection' is allowed only on determinism=tolerance with 'rejection' in spec_caps.accept."""
+    from toypack import toy_pack
+    def mut_with(det, acc, dacc):
+        def fn(m):
+            t = next(b for b in m["buckets"] if b["role"] == "target")
+            t["determinism"] = det
+            t["spec_caps"] = dict(t["spec_caps"], accept=acc, default_accept=dacc)
+        return fn
+
+    # Fail closed on batch_invariant
+    pack_inv, _, _ = toy_pack(str(tmp_path / "inv"), key, mocklib, spec=True,
+                              mutate=mut_with("batch_invariant", ["exact", "rejection"], "rejection"))
+    with pytest.raises(P.PackError, match="tolerance"):
+        P.verify(pack_inv, trusted=(key.kid,))
+
+    # Fail closed when 'rejection' is not in spec_caps.accept
+    pack_noacc, _, _ = toy_pack(str(tmp_path / "noacc"), key, mocklib, spec=True,
+                                mutate=mut_with("tolerance", ["exact"], "rejection"))
+    with pytest.raises(P.PackError, match="spec_caps.accept"):
+        P.verify(pack_noacc, trusted=(key.kid,))
+
+    # Fail closed on unknown default_accept value
+    pack_bad, _, _ = toy_pack(str(tmp_path / "bad"), key, mocklib, spec=True,
+                              mutate=mut_with("tolerance", ["exact", "rejection"], "bogus"))
+    with pytest.raises(P.PackError, match="default_accept"):
+        P.verify(pack_bad, trusted=(key.kid,))
+
+    # Allowed on tolerance with 'rejection' in spec_caps.accept
+    pack_ok, _, _ = toy_pack(str(tmp_path / "ok"), key, mocklib, spec=True,
+                             mutate=mut_with("tolerance", ["exact", "rejection"], "rejection"))
+    m = P.verify(pack_ok, trusted=(key.kid,))
+    t = next(b for b in m["buckets"] if b["role"] == "target")
+    assert t["spec_caps"]["default_accept"] == "rejection"
+
+
+def test_pack_check_tolerance_rejection_verifies_greedy_and_sampling(monkeypatch):
+    """pack check on a tolerance pair with default_accept='rejection' enforces T=0 exactness + T=1 live in-vocab sampling."""
+    t_rej = dict(id="target.mock.K1_fast.4v.256", role="target", sku="mock", ncol=4, maxctx=256,
+                 determinism="tolerance", act="a8", kv="f16", requires=dict(arch="sm_99"),
+                 spec_caps=dict(verify_widths=[4], accept=["exact", "rejection"], default_accept="rejection"))
+    d_rej = dict(id="drafter.mock.1.256", role="drafter", sku="mock", ncol=1, maxctx=256,
+                 determinism="tolerance", act="a8", kv="f16", requires=dict(arch="sm_99"))
+
+    def make_fake(bad_greedy=False, ignore_sampling=False):
+        class FakeBackend:
+            def __init__(self, spec):
+                self.spec = spec
+                self.bucket = t_rej
+                self.m = dict(runtime=dict(kind="gc-c", version="1.3"), buckets=[t_rej, d_rej],
+                              spec=[dict(target=t_rej["id"], drafter=d_rej["id"], policy=dict(kind="mtp", K="3"))])
+                self.caps = dict(state_restore=False, accept="rejection")
+                self.vocab_size = 64
+                self.max_len = 256
+                self.max_seqs = 1
+
+        class FakeModel:
+            def __init__(self, pack, weights, drafter=None, B=1, numerics="invariant", **kw):
+                if numerics == "invariant":
+                    raise P.PackError("no invariant")
+                self.spec = drafter is not None
+                self.backend = FakeBackend(self.spec)
+
+            def generate(self, prompts, n, temperature=0.0, seed=None):
+                p = prompts[0]
+                if temperature == 0.0:
+                    off = 1 if (self.spec and bad_greedy) else 0
+                    return [[(p[0] + j + off) % 60 for j in range(n)]]
+                if self.spec and ignore_sampling:
+                    return [[(p[0] + j) % 60 for j in range(n)]]
+                # Rejection spec differs from target-alone at T=1.0, yet stays in vocab and varies by seed
+                shift = 17 if self.spec else 0
+                return [[(p[0] + (seed or 0) * 3 + j + shift) % 60 for j in range(n)]]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                pass
+
+        return FakeModel
+
+    import goethe_engine.api as api_mod
+    monkeypatch.setattr(api_mod, "Model", make_fake())
+    ok = B.check("toy.gcpack", "w", "d", n=16)
+    assert ok["failures"] == [] and ok["pairs"] == [t_rej["id"]]
+
+    monkeypatch.setattr(api_mod, "Model", make_fake(bad_greedy=True))
+    bad_g = B.check("toy.gcpack", "w", "d", n=16)
+    assert any("greedy (T=0) output differs" in f for f in bad_g["failures"])
+
+    monkeypatch.setattr(api_mod, "Model", make_fake(ignore_sampling=True))
+    bad_s = B.check("toy.gcpack", "w", "d", n=16)
+    assert any("ignores sampling" in f for f in bad_s["failures"])
+
+
+
+def test_default_accept_rejection_reaches_the_runtime_policy(tmp_path, key, mocklib, monkeypatch):
+    """A tolerance pair that declares default_accept 'rejection' opens with accept=rejection in its policy; an exact pair without."""
+    from goethe_engine import gc_c
+    from toypack import toy_pack
+    seen = []
+    class Spy(gc_c.OpenParams):
+        def __init__(self, *a):
+            seen.append(a[9])
+            super().__init__(*a)
+    monkeypatch.setattr(gc_c, "OpenParams", Spy)
+    def rej(m):
+        for b in m["buckets"]:
+            b["determinism"] = "tolerance"
+        t = next(b for b in m["buckets"] if b["role"] == "target")
+        t["spec_caps"] = dict(t["spec_caps"], accept=["exact", "rejection"], default_accept="rejection")
+    for sub, mut, numerics in (("rej", rej, "tolerance"), ("exact", None, "invariant")):
+        pack, w, dw = toy_pack(str(tmp_path / sub), key, mocklib, spec=True, mutate=mut)
+        GcBackend(pack, w, drafter_weights=dw, sku="mock", trusted=(key.kid,), numerics=numerics).close()
+    assert seen == [b"ar:3,accept=rejection", b"ar:3"]
