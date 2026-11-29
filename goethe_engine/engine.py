@@ -28,13 +28,14 @@ class Engine:
     def __init__(self, backend, cfg=None, drafter=None, grammar=None, eos_ids=()):
         cfg = cfg or Config()
         g = backend.geometry
-        linear = bool(getattr(backend, "spec_width", 0))   # a spec pair runs one stream; page packs run many (a block is a sequence page)
+        spec = bool(getattr(backend, "spec_width", 0))
+        linear = spec and backend.max_seqs == 1   # single-stream spec pair; batched spec and page packs run many
         bounded = bool(getattr(backend, "bounded", False))
-        shut = linear and not caps_of(backend)["state_restore"]   # a pair keeps snapshot pages only when its pack restores them
+        shut = spec and not caps_of(backend)["state_restore"]   # a pair keeps snapshot pages only when its pack restores them
         snaps = 0 if shut or (getattr(backend, "paged", True) and not bounded) else getattr(backend, "state_pages", 0)
         if cfg.max_num_seqs is None or cfg.prefix_cache is None:   # unset knobs follow what the backend can do; explicit ones are checked below
             cfg = replace(cfg, max_num_seqs=(1 if linear else min(64, backend.max_seqs)) if cfg.max_num_seqs is None else cfg.max_num_seqs,
-                          prefix_cache=(snaps > 0 if bounded or not getattr(backend, "paged", True) else not linear and not caps_of(backend)["recurrent"] and getattr(backend, "prefix_cache", True)) if cfg.prefix_cache is None else cfg.prefix_cache)
+                          prefix_cache=(snaps > 0 if bounded or not getattr(backend, "paged", True) else not shut and not caps_of(backend)["recurrent"] and getattr(backend, "prefix_cache", True)) if cfg.prefix_cache is None else cfg.prefix_cache)
         if g.dtype != cfg.kv_dtype:
             raise ValueError(f"backend KV dtype {g.dtype} != config {cfg.kv_dtype} (fp8 is an explicit opt-in)")
         if cfg.max_num_seqs > backend.max_seqs:
@@ -44,7 +45,7 @@ class Engine:
         self.backend, self.cfg, self.grammar, self.eos = backend, cfg, grammar, set(eos_ids)
         self.width = getattr(backend, "spec_width", 0)
         pages = 0 if shut or (getattr(backend, "paged", True) and not bounded) else getattr(backend, "state_pages", 0)
-        if cfg.prefix_cache and not pages and (self.width or bounded or not getattr(backend, "paged", True)):
+        if cfg.prefix_cache and not pages and (shut or bounded or not getattr(backend, "paged", True)):
             raise ValueError("backend has no prefix cache: no paged KV and no snapshot pages")
         if cfg.max_model_len > getattr(backend, "max_len", cfg.max_model_len):
             raise ValueError(f"max_model_len exceeds the backend's {backend.max_len}")
@@ -63,7 +64,7 @@ class Engine:
                 at[k], off = range(off, off + n), off + n
             self.cols = np.array([c for k in need for c in at[k]])
         self.kv = KVManager(g.num_blocks, g.block_size, cfg.prefix_cache, pages, bounded)
-        self.sched = Scheduler(cfg, self.kv, drafter, bool(self.width), backend.vocab_size)
+        self.sched = Scheduler(cfg, self.kv, drafter, bool(self.width), backend.vocab_size, max(1, self.width))
         self.inbox, self.live, self.counter = deque(), {}, 0
         self.m = dict(steps=0, prompt_tokens=0, generation_tokens=0, prefix_hit_tokens=0, aborted=0, errors=0,
                       spec_drafted=0, spec_accepted=0, spec_invalid=0, spec_rounds=0)

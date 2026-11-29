@@ -1,0 +1,332 @@
+"""Batched speculative decoding: Engine/Scheduler multi-seq spec rounds, GcBackend pair selection/fit/flat packing, and pack check."""
+import json
+import os
+import shutil
+
+import pytest
+
+from goethe_engine import Config, Engine, KVGeometry, SamplingParams, build as B, pack as P
+from goethe_engine.backend import Work
+from goethe_engine.gc_c import GcBackend, W_SPEC
+from toypack import DRAFT, TARGET, gguf
+
+
+class FakeBatchedSpecBackend:
+    """Deterministic toy batched-spec backend emitting 1..spec_width tokens per stream from (sid, pos, seed)."""
+
+    def __init__(self, *, max_seqs=4, spec_width=4, num_blocks=64, block_size=4, vocab=64, corrupt_batch=False):
+        self.vocab_size, self.max_seqs, self.max_len = vocab, max_seqs, 256
+        self.spec_width = spec_width
+        self.paged, self.bounded, self.state_pages = True, False, 0
+        self.device_argmax = self.device_sample = True
+        self.device_bitmask = self.async_step = False
+        self.geometry = KVGeometry(block_size, num_blocks, 1, 1, 4, "f16")
+        self.caps = dict(verify=spec_width, tree=False, taps={}, recurrent=None, logits=False,
+                         round="walk", drafters=None, state_restore=False, round_step=False)
+        self.corrupt_batch = corrupt_batch
+        self.step_sizes = []
+        self.seen_block_caps = []
+
+    def _tok(self, pos, seed, temp):
+        v = ((pos * 17 + (seed if temp > 0 else 0) * 29 + 5) % (self.vocab_size - 2)) + 1
+        return int(v)
+
+    def step(self, work):
+        self.step_sizes.append(len(work))
+        out = []
+        bs = self.geometry.block_size
+        for w in work:
+            cap = len(w.blocks) * bs
+            if w.spec:
+                self.seen_block_caps.append((w.pos, cap))
+                assert cap >= w.pos + self.spec_width, f"KV blocks too small: {cap} < {w.pos + self.spec_width}"
+                # Emit deterministic variable accepted count in 1..spec_width per stream
+                k = 1 + ((w.pos + int(w.sid)) % self.spec_width)
+                toks = [self._tok(w.pos + j, w.seed, w.temperature) for j in range(k)]
+                if self.corrupt_batch and len(work) > 1:
+                    toks[0] = (toks[0] % (self.vocab_size - 2)) + 1
+                out.append(toks)
+            elif w.want:
+                out.append([self._tok(w.pos + len(w.tokens) - 1, w.seed, w.temperature)])
+            else:
+                out.append([])
+        return out
+
+    def release(self, sid):
+        pass
+
+
+def test_engine_defaults_and_batched_spec_parity():
+    be = FakeBatchedSpecBackend(max_seqs=4, spec_width=4)
+    eng = Engine(be, cfg=Config(max_model_len=256), eos_ids=set())
+    assert eng.cfg.max_num_seqs == 4
+    prompts = [[1, 2, 3 + i, 4 + i] for i in range(4)]
+    for i, p in enumerate(prompts):
+        eng.add_request(i, p, SamplingParams(max_tokens=16, temperature=1.0, seed=10 + i))
+    got = {}
+    while eng.has_work():
+        for o in eng.step():
+            got.setdefault(o.rid, []).extend(o.token_ids)
+    assert max(be.step_sizes) == 4
+    assert be.seen_block_caps, "spec rounds ran and verified spec_width block reservation"
+    for i, p in enumerate(prompts):
+        ref_be = FakeBatchedSpecBackend(max_seqs=1, spec_width=0)
+        ref_eng = Engine(ref_be, cfg=Config(max_model_len=256), eos_ids=set())
+        ref = ref_eng.generate([(p, SamplingParams(max_tokens=16, temperature=1.0, seed=10 + i))])[0][0]
+        assert got[i] == ref
+
+
+def test_scheduler_reserves_spec_width_and_falls_back_when_tight():
+    # Pool of 3 blocks (12 rows): prompt len 8 uses 2 blocks; spec_width=4 fits (8+4<=12),
+    # then at pos=11, 11+4=15 > 12 falls back cleanly to non-spec decode instead of overrunning blocks.
+    be = FakeBatchedSpecBackend(max_seqs=1, spec_width=4, num_blocks=3, block_size=4)
+    eng = Engine(be, cfg=Config(max_model_len=16, prefix_cache=False), eos_ids=set())
+    out = eng.generate([([1, 2, 3, 4, 5, 6, 7, 8], SamplingParams(max_tokens=4, temperature=0.0))])[0][0]
+    assert len(out) == 4
+
+
+def test_pair_selection_fit_and_flat_pack_for_batched_spec(tmp_path, key, mocklib):
+    d = str(tmp_path / "spec")
+    os.makedirs(d, exist_ok=True)
+    shutil.copy(mocklib, os.path.join(d, "libgck.so"))
+    gguf(os.path.join(d, "w.gguf"), TARGET)
+    gguf(os.path.join(d, "d.gguf"), DRAFT)
+    open(os.path.join(d, "plan.json"), "w").write("{}")
+    caps = dict(verify_widths=[4], verify=["linear"], tree_mask=False, taps=[], recurrent_commit=[],
+                accept=["exact"], drafter_roles=["walk"])
+    axes = dict(determinism="batch_invariant", act="a8", kv="f16", spec_caps=caps, io=None, variant_of=None, klass=None, variants=[])
+    res_t1 = dict(wset="q4", weights=1024, fixed=0, scratch=0, slot=64, slots=1, block=16, block_rows=4)
+    res_t4 = dict(wset="q4", weights=1024, fixed=0, scratch=0, slot=64, slots=4, block=16, block_rows=4)
+    res_d = dict(wset="d", weights=512, fixed=0, scratch=0, slot=32, slots=1, block=0, block_rows=0)
+    spec = dict(
+        abi="3.2.0", model=dict(name="org/toy", type="decoder"), runtime=dict(kind="gc-c", version=1), contracts=["K1"],
+        skus=[dict(sku="mock", arch="sm_120a", cc="12.0", lib="libgck.so", requires=dict(sms=170, smem_block=1, name="toy"))],
+        variants=[dict(id="q4", quant="q4_k_m", source=dict(hf_repo="org/toy-GGUF", revision="0" * 40), files=["w.gguf"], keys=["general.architecture"]),
+                  dict(id="d", quant="q8_0", source=dict(hf_repo="org/toy-GGUF", revision="0" * 40), files=["d.gguf"], keys=["general.architecture"])],
+        plans=dict(p="plan.json"),
+        buckets=[
+            dict(axes, suffix="4v.256", role="target", variant="q4", contract="K1", ncol=4, batch=False, maxctx=256, plan="p", resident=res_t1),
+            dict(axes, suffix="4b4v.256", role="target", variant="q4", contract="K1", ncol=4, batch=True, maxctx=256, plan="p", resident=res_t4),
+            dict(axes, suffix="1.256", role="drafter", variant="d", contract="K1", ncol=1, batch=False, maxctx=256, plan="p", resident=res_d),
+        ],
+        spec=[
+            dict(name="batched", target="K1.4b4v.256", drafter="K1.1.256", policy=dict(kind="walk", gate="0.5", succ="4", pred="0", feats="")),
+            dict(name="single", target="K1.4v.256", drafter="K1.1.256", policy=dict(kind="walk", gate="0.5", succ="4", pred="0", feats="")),
+        ],
+    )
+    sp = os.path.join(d, "spec.json")
+    json.dump(spec, open(sp, "w"))
+    out = str(tmp_path / "toy.gcpack")
+    m = json.loads(B.build(sp, out, key.priv, cuda="12.8"))
+    assert {x["id"]: x for x in P.plan(m)}["q4"]["lanes"] == 4
+
+    w_path, d_path = os.path.join(d, "w.gguf"), os.path.join(d, "d.gguf")
+    be1 = GcBackend(out, w_path, drafter_weights=d_path, sku="mock", trusted=(key.kid,), B=1)
+    assert be1.spec and be1.bucket["id"] == "target.mock.K1.4v.256"
+    be1.close()
+
+    be4 = GcBackend(out, w_path, drafter_weights=d_path, sku="mock", trusted=(key.kid,), B=4)
+    assert be4.spec and be4.bucket["id"] == "target.mock.K1.4b4v.256"
+    # Verify _pack_flat packs multi-seq W_SPEC cleanly with spec_width rows per item
+    be4.flat_batch = True
+    be4.layout.spec_width = 4
+    slot = be4._slots[0]
+    works = [Work(i + 1, [5 + i], 4, [i], 1, True, True) for i in range(3)]
+    rows, nf = be4._pack_flat(slot, works, dev_tok=True, pad_cols=0)
+    assert rows == 12 and nf == 0 and all((slot.f_flags[i] & W_SPEC) != 0 for i in range(3))
+    be4.close()
+
+
+def test_pack_check_verifies_batched_spec_pass_and_fail(monkeypatch):
+    def make_fake_model(corrupt_batch):
+        b1 = dict(id="target.mock.K1.4v.256", role="target", contract="K1", sku="mock", ncol=4, batch=False, maxctx=256,
+                  determinism="batch_invariant", act="a8", kv="f16", requires=dict(arch="sm_120a"), spec_caps=dict(state_restore=False))
+        b4 = dict(id="target.mock.K1.4b4v.256", role="target", contract="K1", sku="mock", ncol=4, batch=True, maxctx=256,
+                  determinism="batch_invariant", act="a8", kv="f16", requires=dict(arch="sm_120a"), spec_caps=dict(state_restore=False))
+        bd = dict(id="drafter.mock.K1.1.256", role="drafter", contract="K1", sku="mock", ncol=1, batch=False, maxctx=256,
+                  determinism="batch_invariant", act="a8", kv="f16", requires=dict(arch="sm_120a"), spec_caps=dict())
+        manifest = dict(
+            buckets=[b1, b4, bd],
+            runtime=dict(kind="gc-c", version=1),
+            spec=[
+                dict(name="single", target=b1["id"], drafter=bd["id"], policy=dict(kind="walk")),
+                dict(name="batched", target=b4["id"], drafter=bd["id"], policy=dict(kind="walk")),
+            ],
+        )
+
+        class FakeModel:
+            def __init__(self, pack, weights, *, drafter=None, B=1, numerics="invariant", **kw):
+                if numerics == "tolerance":
+                    raise P.PackError("no tolerance")
+                is_spec = drafter is not None
+                b = (b4 if B > 1 else b1) if is_spec else b1
+                be = FakeBatchedSpecBackend(max_seqs=4 if (is_spec and B > 1) else 1,
+                                            spec_width=4 if is_spec else 0,
+                                            corrupt_batch=corrupt_batch and is_spec and B > 1)
+                be.spec = is_spec
+                be.bucket = b
+                be.m = manifest
+                self.backend = be
+                self.runner = Engine(be, cfg=Config(max_model_len=256, prefix_cache=False), eos_ids=set())
+
+            def sampling(self, **kw):
+                return SamplingParams(**kw)
+
+            def generate(self, prompts, max_tokens=64, **kw):
+                sp = self.sampling(max_tokens=max_tokens, **kw)
+                return [self.runner.generate([(p, sp)])[0][0] for p in prompts]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                pass
+
+        return FakeModel
+
+    import goethe_engine.api as api_mod
+    monkeypatch.setattr(api_mod, "Model", make_fake_model(corrupt_batch=False))
+    res_ok = B.check("toy.gcpack", "w", "d", n=8)
+    assert res_ok["failures"] == []
+    assert set(res_ok["pairs"]) == {"target.mock.K1.4v.256", "target.mock.K1.4b4v.256"}
+
+    monkeypatch.setattr(api_mod, "Model", make_fake_model(corrupt_batch=True))
+    res_bad = B.check("toy.gcpack", "w", "d", n=8)
+    assert any("batched sample differs" in f for f in res_bad["failures"])
+
+
+def test_pack_fit_batched_spec_counts_target_slots_and_combined_kv():
+    t = dict(id="target.8", role="target", maxctx=256, resident=dict(
+        wset="t", weights=1000, fixed=100, scratch=50, slot=200, slots=8, block=64, block_rows=16))
+    d = dict(id="drafter.1", role="drafter", maxctx=256, resident=dict(
+        wset="d", weights=300, fixed=20, scratch=10, slot=40, slots=1, block=16, block_rows=16))
+    # base = (1000+300) + (100+50+20+10) + (200+40)*(8+2) = 1300 + 180 + 2400 = 3880
+    # full pool = 8 * (256//16) = 128 blocks * (64+16) = 10240 -> total = 14120
+    pb, res = P.fit([t, d], state_pages=2, free=20000, margin=0, what="pair")
+    assert pb is None
+    assert res == 3880 + 128 * 80
+    # tighter budget fits 20 blocks (1600 bytes) -> returns pool_blocks=20
+    pb2, res2 = P.fit([t, d], state_pages=2, free=3880 + 20 * 80, margin=0, what="pair")
+    assert pb2 == 20
+    assert res2 == 3880 + 20 * 80
+    # below one full context (16 blocks = 1280 bytes) refuses loudly
+    with pytest.raises(P.PackError):
+        P.fit([t, d], state_pages=2, free=3880 + 15 * 80, margin=0, what="pair")
+
+
+def test_default_accept_rejection_contract_fail_closed(tmp_path, key, mocklib):
+    """spec_caps.default_accept='rejection' is allowed only on determinism=tolerance with 'rejection' in spec_caps.accept."""
+    from toypack import toy_pack
+    def mut_with(det, acc, dacc):
+        def fn(m):
+            t = next(b for b in m["buckets"] if b["role"] == "target")
+            t["determinism"] = det
+            t["spec_caps"] = dict(t["spec_caps"], accept=acc, default_accept=dacc)
+        return fn
+
+    # Fail closed on batch_invariant
+    pack_inv, _, _ = toy_pack(str(tmp_path / "inv"), key, mocklib, spec=True,
+                              mutate=mut_with("batch_invariant", ["exact", "rejection"], "rejection"))
+    with pytest.raises(P.PackError, match="tolerance"):
+        P.verify(pack_inv, trusted=(key.kid,))
+
+    # Fail closed when 'rejection' is not in spec_caps.accept
+    pack_noacc, _, _ = toy_pack(str(tmp_path / "noacc"), key, mocklib, spec=True,
+                                mutate=mut_with("tolerance", ["exact"], "rejection"))
+    with pytest.raises(P.PackError, match="spec_caps.accept"):
+        P.verify(pack_noacc, trusted=(key.kid,))
+
+    # Fail closed on unknown default_accept value
+    pack_bad, _, _ = toy_pack(str(tmp_path / "bad"), key, mocklib, spec=True,
+                              mutate=mut_with("tolerance", ["exact", "rejection"], "bogus"))
+    with pytest.raises(P.PackError, match="default_accept"):
+        P.verify(pack_bad, trusted=(key.kid,))
+
+    # Allowed on tolerance with 'rejection' in spec_caps.accept
+    pack_ok, _, _ = toy_pack(str(tmp_path / "ok"), key, mocklib, spec=True,
+                             mutate=mut_with("tolerance", ["exact", "rejection"], "rejection"))
+    m = P.verify(pack_ok, trusted=(key.kid,))
+    t = next(b for b in m["buckets"] if b["role"] == "target")
+    assert t["spec_caps"]["default_accept"] == "rejection"
+
+
+def test_pack_check_tolerance_rejection_verifies_greedy_and_sampling(monkeypatch):
+    """pack check on a tolerance pair with default_accept='rejection' enforces T=0 exactness + T=1 live in-vocab sampling."""
+    t_rej = dict(id="target.mock.K1_fast.4v.256", role="target", sku="mock", ncol=4, maxctx=256,
+                 determinism="tolerance", act="a8", kv="f16", requires=dict(arch="sm_99"),
+                 spec_caps=dict(verify_widths=[4], accept=["exact", "rejection"], default_accept="rejection"))
+    d_rej = dict(id="drafter.mock.1.256", role="drafter", sku="mock", ncol=1, maxctx=256,
+                 determinism="tolerance", act="a8", kv="f16", requires=dict(arch="sm_99"))
+
+    def make_fake(bad_greedy=False, ignore_sampling=False):
+        class FakeBackend:
+            def __init__(self, spec):
+                self.spec = spec
+                self.bucket = t_rej
+                self.m = dict(runtime=dict(kind="gc-c", version="1.3"), buckets=[t_rej, d_rej],
+                              spec=[dict(target=t_rej["id"], drafter=d_rej["id"], policy=dict(kind="mtp", K="3"))])
+                self.caps = dict(state_restore=False, accept="rejection")
+                self.vocab_size = 64
+                self.max_len = 256
+                self.max_seqs = 1
+
+        class FakeModel:
+            def __init__(self, pack, weights, drafter=None, B=1, numerics="invariant", **kw):
+                if numerics == "invariant":
+                    raise P.PackError("no invariant")
+                self.spec = drafter is not None
+                self.backend = FakeBackend(self.spec)
+
+            def generate(self, prompts, n, temperature=0.0, seed=None):
+                p = prompts[0]
+                if temperature == 0.0:
+                    off = 1 if (self.spec and bad_greedy) else 0
+                    return [[(p[0] + j + off) % 60 for j in range(n)]]
+                if self.spec and ignore_sampling:
+                    return [[(p[0] + j) % 60 for j in range(n)]]
+                # Rejection spec differs from target-alone at T=1.0, yet stays in vocab and varies by seed
+                shift = 17 if self.spec else 0
+                return [[(p[0] + (seed or 0) * 3 + j + shift) % 60 for j in range(n)]]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                pass
+
+        return FakeModel
+
+    import goethe_engine.api as api_mod
+    monkeypatch.setattr(api_mod, "Model", make_fake())
+    ok = B.check("toy.gcpack", "w", "d", n=16)
+    assert ok["failures"] == [] and ok["pairs"] == [t_rej["id"]]
+
+    monkeypatch.setattr(api_mod, "Model", make_fake(bad_greedy=True))
+    bad_g = B.check("toy.gcpack", "w", "d", n=16)
+    assert any("greedy (T=0) output differs" in f for f in bad_g["failures"])
+
+    monkeypatch.setattr(api_mod, "Model", make_fake(ignore_sampling=True))
+    bad_s = B.check("toy.gcpack", "w", "d", n=16)
+    assert any("ignores sampling" in f for f in bad_s["failures"])
+
+
+
+def test_default_accept_rejection_reaches_the_runtime_policy(tmp_path, key, mocklib, monkeypatch):
+    """A tolerance pair that declares default_accept 'rejection' opens with accept=rejection in its policy; an exact pair without."""
+    from goethe_engine import gc_c
+    from toypack import toy_pack
+    seen = []
+    class Spy(gc_c.OpenParams):
+        def __init__(self, *a):
+            seen.append(a[9])
+            super().__init__(*a)
+    monkeypatch.setattr(gc_c, "OpenParams", Spy)
+    def rej(m):
+        for b in m["buckets"]:
+            b["determinism"] = "tolerance"
+        t = next(b for b in m["buckets"] if b["role"] == "target")
+        t["spec_caps"] = dict(t["spec_caps"], accept=["exact", "rejection"], default_accept="rejection")
+    for sub, mut, numerics in (("rej", rej, "tolerance"), ("exact", None, "invariant")):
+        pack, w, dw = toy_pack(str(tmp_path / sub), key, mocklib, spec=True, mutate=mut)
+        GcBackend(pack, w, drafter_weights=dw, sku="mock", trusted=(key.kid,), numerics=numerics).close()
+    assert seen == [b"ar:3,accept=rejection", b"ar:3"]

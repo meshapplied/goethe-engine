@@ -263,17 +263,20 @@ class GcBackend:
         def pick(m, dev):
             want = P.wanted(*req, single=B == 1)
             if self.spec:
-                # the pack's strategies in its preference order: the first that serves this many lanes and fits the device
+                # the pack's strategies in preference order (lanes == 1 first for B == 1, else narrowest fitting; manifest order on ties)
                 why = []
-                for t, d, pol, name in P.spec_pairs(m, sku=sku, dev=dev, contract=contract, ctx=ctx, want=want):
+                pre = getattr(want, "prefer", None)
+                pairs = sorted(P.spec_pairs(m, sku=sku, dev=dev, contract=contract, ctx=ctx, want=want),
+                               key=lambda p: (bool(pre and p[0].get("determinism") != pre), P.lanes(p[0])))
+                for t, d, pol, name in pairs:
                     try:
                         P.need(B <= P.lanes(t), f"the pair serves {P.lanes(t)} stream(s), {B} lanes asked")
-                        P.fit([t, d], 0, free, None, self.launch_ws + P.overhead(m, t["sku"]), t["id"])
+                        pb, res = P.fit([t, d], state_pages, free, pool_blocks, self.launch_ws + P.overhead(m, t["sku"]), t["id"])
                     except P.PackError as e:
                         why.append(f"{name}: {e}")
                         continue
                     self.spec_name = name
-                    got.update(ids=[t["id"], d["id"]], pol=pol, lad=[t], pf=None)
+                    got.update(ids=[t["id"], d["id"]], pol=pol, lad=[t], pf=None, fit=(pb, res))
                     return t, [t, d], t
                 self.spec, self.spec_note = False, "speculative decoding off: " + ("; ".join(why) or "the pack has no pair for this device")
             if bucket is not None:
@@ -305,7 +308,11 @@ class GcBackend:
         if self.spec_note:
             self._say(self.spec_note)
         pol_s = (policy or self._policy(pol)) if self.spec else None
-        if not self.spec:   # weights, slots and the smallest pool must fit the device; no pool_blocks: the largest that fits
+        if pol_s and "accept=" not in pol_s and (b.get("spec_caps") or {}).get("default_accept") == "rejection":
+            pol_s += ",accept=rejection"   # a tolerance pair's own declaration: no env var or flag needed to turn it on
+        if self.spec:
+            pool_blocks, self.resident = got["fit"]
+        else:   # weights, slots and the smallest pool must fit the device; no pool_blocks: the largest that fits
             pool_blocks, self.resident = P.fit(lad + ([pf] if pf else []), state_pages, free, pool_blocks, self.launch_ws + P.overhead(m, b["sku"]), b["id"])
         libpath = br.lib
         self.L = bind(libpath)
@@ -708,7 +715,7 @@ class GcBackend:
                 and work[0].bitmask is None and not work[0].sample and len(work[0].tokens) == 1):
             rows, nf = self._pack_one(slot, work[0], pad_cols)
         else:
-            use_flat = getattr(self, "flat_batch", False) and not getattr(self, "spec", False)
+            use_flat = getattr(self, "flat_batch", False) and (len(work) > 1 or not getattr(self, "spec", False))
             rows, nf = (self._pack_flat if use_flat else self._pack_work)(slot, work, dev_tok, pad_cols)
         self._pack_out(slot, len(work), dev_tok, rows, nf)
         return dev_tok

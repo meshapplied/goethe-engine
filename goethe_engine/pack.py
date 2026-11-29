@@ -47,6 +47,7 @@ MAX_RAW = 4 << 30                   # bytes: no blob inflates past this (xz bomb
 XZ_MEM = 64 << 20                   # bytes: xz decoder memory limit
 MAX_JSON = 16 << 20                 # bytes: larger manifests are refused before parsing
 ROLES = ("target", "drafter")
+ACCEPT = ("exact", "rejection")      # buckets[].spec_caps.accept[] / default_accept: exact (seed match) or rejection (tolerance only)
 POLICIES = {"ar": ("K",), "walk": ("gate", "succ", "pred", "feats"),   # speculative round kinds and their fields
             "mtp": ("K", "feats", "tap", "own", "w_in", "w_own")}
 HEX = re.compile(r"^[0-9a-f]{64}$")
@@ -124,6 +125,16 @@ def validate(m, loader_abi=ABI):
         need(b["requires"]["arch"] in arches(m), f"bucket {b['id']}: arch {b['requires']['arch']} not in {sorted(arches(m))}")
         need(isinstance(b.get("bodies", {}), dict), f"bucket {b['id']}: bodies is not a map")
         need(isinstance(b.get("platform", PLATFORM), str) and isinstance(b.get("kind", ""), str), f"bucket {b['id']}: platform / kind")
+        sc = b.get("spec_caps") or {}
+        acc = sc.get("accept")
+        if acc is not None:
+            need(isinstance(acc, list) and all(a in ACCEPT for a in acc),
+                 f"bucket {b['id']}: spec_caps.accept {acc!r} must be a list of {ACCEPT}")
+        dacc = sc.get("default_accept")
+        if dacc is not None:
+            need(dacc in ACCEPT, f"bucket {b['id']}: spec_caps.default_accept {dacc!r} must be one of {ACCEPT}")
+            need(dacc != "rejection" or (b.get("determinism") == "tolerance" and "rejection" in (acc or ())),
+                 f"bucket {b['id']}: spec_caps.default_accept 'rejection' needs determinism tolerance and 'rejection' in spec_caps.accept")
         mesh_key(b.get("mesh"), b["id"])
         for rel, h in b["files"].items():
             need(HEX.match(h) and safe_rel(rel), f"bucket {b['id']}: bad file entry {rel!r}")
@@ -142,8 +153,9 @@ def validate(m, loader_abi=ABI):
              "the target's SKU")
         need(all(isinstance(pol.get(k), str) for k in POLICIES[pol["kind"]]),
              f"spec {s}: policy {pol['kind']} needs string fields {POLICIES[pol['kind']]}")
-        need(pol["kind"] not in ("ar", "mtp") or 1 <= int(pol.get("K", 0)) < t["ncol"],
-             f"spec {s}: {pol['kind']} K outside 1 .. ncol - 1")
+        vw = max((t.get("spec_caps") or {}).get("verify_widths") or [t["ncol"]])
+        need(pol["kind"] not in ("ar", "mtp") or 1 <= int(pol.get("K", 0)) < vw,
+             f"spec {s}: {pol['kind']} K outside 1 .. {vw - 1}")
     return m
 
 
@@ -858,25 +870,36 @@ def fit(lad, state_pages, free, pool_blocks=None, margin=1024 * MIB, what="pack"
     rs = [b.get("resident") for b in lad]
     if free is None or not all(rs):
         return pool_blocks, None
-    i = max((j for j, r in enumerate(rs) if r["block"]), default=len(rs) - 1)   # the pool's owner: the last paged bucket (a prefill bucket after it pages nothing)
-    top = rs[i]
+    roles = [b.get("role") for b in lad]
+    if "drafter" in roles and "target" in roles:
+        ti = max((j for j, r in enumerate(rs) if roles[j] == "target" and r["block"]), default=roles.index("target"))
+        di = roles.index("drafter")
+        tr, dr = rs[ti], rs[di]
+        slots = tr["slots"]
+        slot_b = tr["slot"] + dr["slot"]
+        blk = tr["block"] + dr["block"]
+        rows = tr["block_rows"] or dr["block_rows"]
+        maxctx = lad[ti]["maxctx"]
+    else:
+        i = max((j for j, r in enumerate(rs) if r["block"]), default=len(rs) - 1)   # the pool's owner: the last paged bucket (a prefill bucket after it pages nothing)
+        top = rs[i]
+        slots, slot_b, blk, rows, maxctx = top["slots"], top["slot"], top["block"], top["block_rows"], lad[i]["maxctx"]
     # a handle relays each weight part once across its buckets: the union of the buckets' parts (resident.wparts), else per weight set
     weights = sum({k: v for r in rs for k, v in (r.get("wparts") or {r["wset"]: r["weights"]}).items()}.values())
     # scratch: a bucket's launch workspace when the manifest declares it (runtime.overhead covers it otherwise)
-    base = weights + sum(r["fixed"] + r.get("scratch", 0) for r in rs) + top["slot"] * (top["slots"] + state_pages)
-    blk, rows = top["block"], top["block_rows"]
-    per_seq = lad[i]["maxctx"] // rows if rows else 0
-    full = top["slots"] * per_seq
+    base = weights + sum(r["fixed"] + r.get("scratch", 0) for r in rs) + slot_b * (slots + state_pages)
+    per_seq = maxctx // rows if rows else 0
+    full = slots * per_seq
     budget = free - margin
 
     def gb(x):
         return f"{x / 1e9:.2f} GB"
     if blk == 0:
-        need(base <= budget, f"{what}: needs {gb(base)} on the device (weights {gb(weights)}, {top['slots']} sequence slots), "
+        need(base <= budget, f"{what}: needs {gb(base)} on the device (weights {gb(weights)}, {slots} sequence slots), "
                              f"{gb(max(free, 0))} free with a {gb(margin)} margin kept; fewer columns or a smaller context")
         return pool_blocks, base
     least = base + blk * per_seq
-    need(least <= budget, f"{what}: needs {gb(least)} on the device (weights {gb(weights)}, {top['slots']} sequence slots {gb(top['slot'] * (top['slots'] + state_pages))}, "
+    need(least <= budget, f"{what}: needs {gb(least)} on the device (weights {gb(weights)}, {slots} sequence slots {gb(slot_b * (slots + state_pages))}, "
                           f"one full context of KV {gb(blk * per_seq)}), {gb(max(free, 0))} free with a {gb(margin)} margin kept; "
                           f"open a ladder with fewer columns or a smaller maxctx")
     if pool_blocks:
@@ -1171,7 +1194,8 @@ prints {"runs": true|false, "sku": the SKU it would run or null, "device": name,
 build reads a pack SPEC (JSON, data only; goethe_engine/build.py) and writes the pack to --out, signed with --key when given; it prints
 {"manifest_sha256", "out", "variants", "buckets"}.
 check runs the signed pack's speculative pairs this device serves with --weights TARGET DRAFTER and records in PACK.check.json, per arch,
-whether each samples at temperature 1 what its target alone samples; index build lists a pack's paired targets only on arches it passed;
+whether each samples at temperature 1 what its target alone samples (a tolerance pair that declares spec_caps.default_accept "rejection":
+greedy equals its target alone and sampling stays in the vocabulary and live); index build lists a pack's paired targets only on arches it passed;
 exit 0 passed, 1 failed.
 plan reads a PREFIX file and prints {"manifest_sha256", "variants": [{id, role, quant, source, files [{name, bytes}], max_ctx, runs, why}]}:
 what each variant downloads and whether the visible device runs it (runs null without a visible device); no weights needed.
