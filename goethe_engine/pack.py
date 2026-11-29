@@ -1195,7 +1195,8 @@ build reads a pack SPEC (JSON, data only; goethe_engine/build.py) and writes the
 {"manifest_sha256", "out", "variants", "buckets"}.
 check runs the signed pack's speculative pairs this device serves with --weights TARGET DRAFTER and records in PACK.check.json, per arch,
 whether each samples at temperature 1 what its target alone samples (a tolerance pair that declares spec_caps.default_accept "rejection":
-greedy equals its target alone and sampling stays in the vocabulary and live); index build lists a pack's paired targets only on arches it passed;
+greedy equals its target alone, sampling stays in the vocabulary and live, and its tokens 2-3 over 4096 seeds pass a chi-square test against
+the target alone's, recorded as chi2 {pair: {n, p}}); index build lists a pack's paired targets only on arches it passed;
 exit 0 passed, 1 failed.
 plan reads a PREFIX file and prints {"manifest_sha256", "variants": [{id, role, quant, source, files [{name, bytes}], max_ctx, runs, why}]}:
 what each variant downloads and whether the visible device runs it (runs null without a visible device); no weights needed.

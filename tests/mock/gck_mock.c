@@ -138,6 +138,22 @@ static int sample_row(const float *lg, const uint32_t *mask, uint32_t mwords,
   return ord[j];
 }
 
+/* One rejection-sampled row: a drafter proposes d from q (the target's p flattened, q ~ p^1/5), kept with probability min(1, p/q),
+ * else redrawn from max(0, p - q) normalized, so the token is distributed as p; broken redraws from p instead (the residual bug). */
+static int reject_row(const float *lg, float temp, uint64_t seed, uint64_t idx, int broken) {
+  double p[VOCAB], q[VOCAB], r[VOCAB], sp = 0, sq = 0, sr = 0, m = lg[0];
+  for (int v = 1; v < VOCAB; v++) if (lg[v] > m) m = lg[v];
+  for (int v = 0; v < VOCAB; v++) { p[v] = exp((lg[v] - m) / temp); q[v] = exp((lg[v] - m) / (5 * temp)); sp += p[v]; sq += q[v]; }
+  int d = VOCAB - 1;
+  double u = gc_uniform(seed ^ 0xd2af7, idx) * sq;
+  for (int v = 0; v < VOCAB; v++) if ((u -= q[v]) <= 0) { d = v; break; }
+  if (gc_uniform(seed ^ 0xacce97, idx) * (q[d] / sq) < p[d] / sp) return d;
+  for (int v = 0; v < VOCAB; v++) { r[v] = broken ? p[v] / sp : fmax(0, p[v] / sp - q[v] / sq); sr += r[v]; }
+  u = gc_uniform(seed, idx) * sr;
+  for (int v = 0; v < VOCAB; v++) if ((u -= r[v]) <= 0) return v;
+  return VOCAB - 1;
+}
+
 static int fail(gc_handle *h, int code, const char *m) {
   snprintf(h ? h->err : open_err, 256, "%s", m);
   return code;
@@ -240,8 +256,10 @@ static seqent *seq_of(gc_handle *h, uint64_t sid, int make) {
 
 static int spec_step(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
   const gc_work *w = in->work[0];
-  const char *mode = getenv("GCK_MOCK_SPEC");   /* sample: a seeded draw per row; argmax: ignores GC_W_SAMPLE; unset: refuses it */
-  int samp = (w->flags & GC_W_SAMPLE) && mode && !strcmp(mode, "sample");
+  const char *mode = getenv("GCK_MOCK_SPEC");   /* sample: a seeded draw per row; reject (reject_p: broken residual): rounds rejection
+                                                  sample from a drafter; argmax: ignores GC_W_SAMPLE; unset: refuses it */
+  int samp = (w->flags & GC_W_SAMPLE) && mode && (!strcmp(mode, "sample") || !strncmp(mode, "reject", 6));
+  int rej = samp && mode[0] == 'r' && (w->flags & GC_W_SPEC);
   if (in->n_work != 1 || !((w->flags & GC_W_GREEDY) || ((w->flags & GC_W_SAMPLE) && mode)))
     return fail(h, GC_E_UNSUPPORTED, "spec pack runs one greedy sequence");
   if (w->pos > h->nbuf || w->pos + w->n_tokens > SPECCTX) return fail(h, GC_E_STATE, "position not contiguous");
@@ -258,7 +276,8 @@ static int spec_step(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
   for (uint32_t i = 0; i < k; i++) {
     float lg[VOCAB];
     for (int v = 0; v < VOCAB; v++) lg[v] = rowv(hh, v);
-    int t = samp ? sample_row(lg, NULL, 0, w->temperature, w->top_p, w->top_k, w->seed, w->step_idx + i) : argmax_masked(lg, NULL, 0);
+    int t = rej ? reject_row(lg, w->temperature, w->seed, w->step_idx + i, !strcmp(mode, "reject_p"))
+          : samp ? sample_row(lg, NULL, 0, w->temperature, w->top_p, w->top_k, w->seed, w->step_idx + i) : argmax_masked(lg, NULL, 0);
     o->tokens[i] = t;
     hh = fold(hh, t, n + i);
   }
