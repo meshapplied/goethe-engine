@@ -125,6 +125,8 @@ def validate(m, loader_abi=ABI):
         need(b["requires"]["arch"] in arches(m), f"bucket {b['id']}: arch {b['requires']['arch']} not in {sorted(arches(m))}")
         need(isinstance(b.get("bodies", {}), dict), f"bucket {b['id']}: bodies is not a map")
         need(isinstance(b.get("platform", PLATFORM), str) and isinstance(b.get("kind", ""), str), f"bucket {b['id']}: platform / kind")
+        need(pv[1] < 4 and "lanes" not in b or isinstance(b.get("lanes"), int) and not isinstance(b["lanes"], bool) and b["lanes"] >= 1,
+             f"bucket {b['id']}: lanes, the sequences one step serves (an integer >= 1), is required from minor 4 (3.4, 4.4)")
         sc = b.get("spec_caps") or {}
         acc = sc.get("accept")
         if acc is not None:
@@ -797,8 +799,8 @@ def usable(m, b):
 
 
 def lanes(b):
-    """Streams one step of bucket b serves: its columns for a batch bucket, else one (a verify or single-stream bucket)."""
-    return b["ncol"] if b.get("batch") else 1
+    """Streams one step of bucket b serves: its lanes (required from minor 4); before minor 4 its columns for a batch bucket, else one."""
+    return b["lanes"] if "lanes" in b else b["ncol"] if b.get("batch") else 1
 
 
 def spec_pairs(m, *, sku=None, dev=None, contract=None, ctx=None, want=None):
@@ -1194,9 +1196,9 @@ prints {"runs": true|false, "sku": the SKU it would run or null, "device": name,
 build reads a pack SPEC (JSON, data only; goethe_engine/build.py) and writes the pack to --out, signed with --key when given; it prints
 {"manifest_sha256", "out", "variants", "buckets"}.
 check runs the signed pack's speculative pairs this device serves with --weights TARGET DRAFTER and records in PACK.check.json, per arch,
-whether each samples at temperature 1 what its target alone samples (a tolerance pair that declares spec_caps.default_accept "rejection":
-greedy equals its target alone, sampling stays in the vocabulary and live, and its tokens 2-3 over 4096 seeds pass a chi-square test against
-the target alone's, recorded as chi2 {pair: {n, p}}); index build lists a pack's paired targets only on arches it passed;
+whether the runtime serves exactly each pair's lanes and each samples at temperature 1 what its target alone samples (a tolerance pair
+that declares spec_caps.default_accept "rejection": greedy equals its target alone, sampling stays in the vocabulary and live, and its
+tokens 2-3 over 4096 seeds pass a chi-square test against the target alone's, recorded as chi2 {pair: {n, p}}); index build lists a pack's paired targets only on arches it passed;
 exit 0 passed, 1 failed.
 plan reads a PREFIX file and prints {"manifest_sha256", "variants": [{id, role, quant, source, files [{name, bytes}], max_ctx, runs, why}]}:
 what each variant downloads and whether the visible device runs it (runs null without a visible device); no weights needed.

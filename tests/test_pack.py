@@ -30,15 +30,41 @@ def test_other_majors_refused_newer_minor_read():
         P.validate(dict(schema=P.SCHEMA, abi="3.7.0"))  # a newer minor parses; this one lacks its fields
 
 
-@pytest.mark.parametrize("abi", ["3.0.0", "3.1.0", "3.2.0"])
+def minor_fields(m):
+    """The fields every published minor requires (model.name from 1, desc.quant and source from 2, buckets' lanes from 4)."""
+    m["model"]["name"] = "toy"
+    for v in m["variants"].values():
+        v.update(desc=dict(quant="q4_0"), source=dict(hf_repo="org/toy", revision="0" * 40))
+    for b in m["buckets"]:
+        b["lanes"] = P.lanes(b)
+
+
+@pytest.mark.parametrize("abi", ["3.0.0", "3.1.0", "3.2.0", "3.4.0"])
 def test_every_published_abi_minor_still_loads(tmp_path, key, mocklib, abi):
     """Each ABI 3 minor a published pack uses (a new published minor is added here); a reader that stops loading one fails."""
-    def fields(m):
-        m["model"]["name"] = "toy"
-        for v in m["variants"].values():
-            v.update(desc=dict(quant="q4_0"), source=dict(hf_repo="org/toy", revision="0" * 40))
-    pack, _, _ = toy_pack(str(tmp_path), key, mocklib, abi=abi, mutate=fields)
+    pack, _, _ = toy_pack(str(tmp_path), key, mocklib, abi=abi, mutate=minor_fields)
     assert P.verify(pack, trusted=(key.kid,))["abi"] == abi
+
+
+@pytest.mark.parametrize("abi,lanes,want", [
+    ("3.4.0", 3, 3),                          # the field, not ncol 2 of a batch bucket
+    ("3.4.0", None, "required from minor 4"),  # absent from minor 4: refused, never derived from ncol or the id
+    ("3.4.0", 0, "required from minor 4"),
+    ("3.4.0", True, "required from minor 4"),
+    ("3.2.0", None, 2),                       # before minor 4: derived, a batch bucket's columns
+    ("3.2.0", 3, 3),
+])
+def test_lanes_is_the_buckets_field_from_minor_4(tmp_path, key, mocklib, abi, lanes, want):
+    def fields(m):
+        minor_fields(m)
+        b = m["buckets"][0]
+        b.pop("lanes") if lanes is None else b.update(lanes=lanes)
+    pack, _, _ = toy_pack(str(tmp_path), key, mocklib, abi=abi, mutate=fields)
+    if isinstance(want, str):
+        with pytest.raises(P.PackError, match=want):
+            P.verify(pack, trusted=(key.kid,))
+    else:
+        assert P.lanes(P.verify(pack, trusted=(key.kid,))["buckets"][0]) == want
 
 
 # --- fail-closed load: signature, key, hashes, ABI, arch, runtime

@@ -124,10 +124,10 @@ def chi2_two_sample(a, b):
 
 def check(pack, weights, drafter, trusted=None, n=32, sku=None, draws=DRAWS):
     """{arch, pairs, failures} on this device, each a claim the pack makes proved by running it: a speculative pair the loader serves (per
-    numerics) samples at temperature 1 what its target alone samples, seed by seed, and the seeds differ (and for a batched pair with
-    lanes > 1, a concurrent multi-sequence sampled batch matches each sequence's target-alone output); at invariant numerics a prompt
-    continues the same whole and chunked, and a pair that declares state_restore continues a restored turn as a cold one. A tolerance
-    pair with spec_caps.default_accept "rejection" samples from the target's distribution rather than its transcript, so it is checked
+    numerics) runs on a runtime that serves exactly its target's lanes (max_seqs), samples at temperature 1 what its target alone samples,
+    seed by seed, and the seeds differ (and for a batched pair with lanes > 1, a concurrent multi-sequence sampled batch matches each
+    sequence's target-alone output); at invariant numerics a prompt continues the same whole and chunked, and a pair that declares
+    state_restore continues a restored turn as a cold one. A tolerance pair with spec_caps.default_accept "rejection" samples from the target's distribution rather than its transcript, so it is checked
     differently: greedy (T=0) still has to match the target alone bit for bit, and sampled (T=1) rounds are checked for staying
     in vocabulary and for live, non-degenerate sampling instead of an exact seeded match, and its sampled tokens 2 and 3 (the first the
     pair verifies: token 1 is the target's own) over `draws` seeds are tested against the target alone's over as many other seeds by a
@@ -181,15 +181,14 @@ def check(pack, weights, drafter, trusted=None, n=32, sku=None, draws=DRAWS):
                         got = e
                     bgot, bitems = None, None
                     nb = min(P.lanes(b), 4)
-                    if nb > 1:
+                    if mo.backend.max_seqs != P.lanes(b):   # the engine schedules max_seqs sequences: exactly the lanes the manifest claims
+                        failures.append(f"{b['id']}: the manifest's lanes is {P.lanes(b)}, the runtime serves max_seqs={mo.backend.max_seqs}")
+                    elif nb > 1:
                         bitems = batch_items(mo.backend.vocab_size, nb)
-                        if mo.backend.max_seqs < nb:
-                            bgot = RuntimeError(f"pair advertises {P.lanes(b)} lanes but runtime reports max_seqs={mo.backend.max_seqs}")
-                        else:
-                            try:
-                                bgot = batch_run(mo, bitems)
-                            except RuntimeError as e:
-                                bgot = e
+                        try:
+                            bgot = batch_run(mo, bitems)
+                        except RuntimeError as e:
+                            bgot = e
                     # rejection: a drafter's proposal is only ever kept as is or corrected to the target's own token, so a
                     # T=0 greedy round must still match the target alone bit for bit; T=1 rounds sample a distribution, not
                     # a transcript, so they are checked below for validity and for sampling being live, never for an exact match
