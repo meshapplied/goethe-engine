@@ -22,7 +22,8 @@ Add `[serve]` for tokenizers and chat templates, `[ref]` for the CPU reference m
     goethe-engine serve --pack model.gcpack --weights model.gguf
 
 The server listens on 127.0.0.1:30000 and speaks `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`,
-`/v1/audio/transcriptions` and `/v1/models`. To try the API without a GPU, run `goethe-engine serve --ref`.
+`/v1/audio/transcriptions` and `/v1/models`, plus Anthropic's `/v1/messages` (and `/v1/messages/count_tokens`) and OpenAI's
+`/v1/responses` (stateless), which are chat requests in another shape, so Claude Code and Codex can use a model directly. To try the API without a GPU, run `goethe-engine serve --ref`.
 The other commands (checking a pack or a pack index, the worker) are in the CLI reference below.
 
 ## Safe by default
@@ -194,7 +195,8 @@ pack built and signed with one key is re-signed with another without a rebuild. 
 ### `pack check`
 
 Runs, on the visible device, each speculative pair of a signed pack the loader serves (per numerics tier) at temperature 1 with seeds 1, 2
-and 3: a pair passes when each seed samples what its target alone samples and the seeds differ. It also proves, at invariant numerics,
+and 3: a pair passes when each seed samples what its target alone samples and the seeds differ (a tolerance pair that declares
+`spec_caps.default_accept` `rejection`: greedy equals its target alone and sampling stays in the vocabulary and live). It also proves, at invariant numerics,
 that a prompt continues the same prefilled whole and in 16-token chunks, and, for an invariant pair whose bucket declares `spec_caps.state_restore`,
 that a turn restored from its snapshot (after the turn before ran on past it) continues as a cold one. A pair whose bucket declares
 `spec_caps.round_step` has its sampled rounds chained, so the seed check proves those too. Records the result per arch in

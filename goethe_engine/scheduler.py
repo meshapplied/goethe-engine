@@ -87,8 +87,9 @@ def chunk(s, need, snaps=False):
 
 
 class Scheduler:
-    def __init__(self, cfg, kv: KVManager, drafter=None, spec_round=False, vocab=1 << 30):
+    def __init__(self, cfg, kv: KVManager, drafter=None, spec_round=False, vocab=1 << 30, spec_width=1):
         self.cfg, self.kv, self.drafter, self.spec_round, self.vocab = cfg, kv, drafter, spec_round, vocab
+        self.spec_width = max(1, spec_width)
         self.waiting, self.running = [], []
         self.preemptions = 0
 
@@ -159,9 +160,15 @@ class Scheduler:
                 t = t.cut(budget - need)
                 nt = len(t.tokens)
             n = need + nt if need + nt < budget else budget
-            while (pairs := kv.reserve(s, s.computed + n)) is None:
+            spec = spec_round and need == 1 and s.computed + self.spec_width <= cfg.max_model_len
+            res_n = self.spec_width if spec else n
+            while (pairs := kv.reserve(s, s.computed + res_n)) is None:
                 if nt and not strict(s):
                     t, nt, n = empty, 0, need if need < budget else budget
+                    res_n = n
+                    continue
+                if spec:
+                    spec, res_n = False, n
                     continue
                 victim = running[-1]
                 self._preempt(victim)
@@ -172,7 +179,7 @@ class Scheduler:
                 continue
             if pairs:
                 copies += pairs
-            items.append(Item(s, n, t, spec_round and need == 1))
+            items.append(Item(s, n, t, spec))
             budget -= n
             i += 1
         if preempted or not self.waiting:
