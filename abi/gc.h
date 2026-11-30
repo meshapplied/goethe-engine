@@ -54,7 +54,8 @@ enum {
 
 /* gc_open_params.flags */
 enum {
-  GC_OPEN_SPEC = 1u << 0,      /* buckets = {target, drafter}: a speculative pair, one linear stream */
+  GC_OPEN_SPEC = 1u << 0,      /* buckets = {target, drafter}: a speculative pair batched over max_seqs = the target
+                                  bucket's manifest lanes sequences, each GC_W_SPEC item of a step one round (lanes 1: one stream) */
   GC_OPEN_NO_CHECK = 1u << 1   /* unused: weights are identified by structure by the loader, never hashed here */
 };
 
