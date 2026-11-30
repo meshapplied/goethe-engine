@@ -8,6 +8,7 @@ import pytest
 
 from goethe_engine import build as B, index as I, pack as P, sign
 from test_build import spec_dir
+from test_pack import minor_fields
 from toypack import parts, toy_pack
 
 EXPIRES = "2099-01-01T00:00:00Z"
@@ -261,3 +262,62 @@ def test_pack_check_of_a_paired_pack_needs_its_drafter(tmp_path, key, mocklib):
     pack, w, _ = toy_pack(str(tmp_path), key, mocklib, spec=True)
     with pytest.raises(SystemExit, match="TARGET DRAFTER for a pack with speculative pairs"):
         P.main(["check", pack, "--weights", w])
+
+
+def day_one_pack(tmp_path, key, mocklib, spec=False, **caps):
+    """A minor 5 toy pack: two batch targets (2 and 8 lanes), or with spec a pair beside a 2-lane target alone; caps set on every
+    target's spec_caps (with spec: the pair's), its invariant_over following them."""
+    def mutate(m):
+        if spec:
+            m["buckets"].append(dict(m["buckets"][0], id="target.mock.K1.2.256", ncol=2, batch=True, io=None))
+        minor_fields(m)
+        for b in m["buckets"]:
+            if b["role"] == "target" and (not spec or b["id"] == m["spec"][0]["target"]):
+                b["spec_caps"].update(caps)
+                b["invariant_over"] = P.invariant_over(b)
+    return toy_pack(str(tmp_path), key, mocklib, abi="3.5.0", spec=spec, mutate=mutate)
+
+
+@pytest.mark.parametrize("env,caps,fails,proved", [
+    ({}, {}, [], {"target.mock.K1.2.256": ["batch", "chunk"], "target.mock.K1.8.256": ["batch", "chunk"]}),
+    ({"GCK_MOCK_CHUNK_SKEW": "1"}, {}, ["target.mock.K1.2.256: a prompt continues differently whole and in 16-token chunks",
+                                        "target.mock.K1.8.256: a prompt continues differently whole and in 16-token chunks"], None),
+    ({"GCK_MOCK_BATCH_SKEW": "1"}, {}, ["not batch invariant"], None),
+    ({}, dict(checkpoints="turn"), [], {"target.mock.K1.2.256": ["batch", "chunk", "restore"],
+                                        "target.mock.K1.8.256": ["batch", "chunk", "restore"]}),
+    ({}, dict(checkpoints="block"), ["K1.2.256: declares spec_caps.checkpoints block", "K1.8.256: declares spec_caps.checkpoints block"], None),
+    ({}, dict(max_nodes=2, max_beam=2), ["K1.2.256: declares spec_caps.max_beam 2"], None),
+])
+def test_pack_check_proves_what_each_minor_5_target_declares(tmp_path, key, mocklib, monkeypatch, env, caps, fails, proved):
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    pack, w, _ = day_one_pack(tmp_path, key, mocklib, **caps)
+    r = B.check(pack, w, trusted=(key.kid,), sku="mock")
+    assert all(any(f in x for x in r["failures"]) for f in fails) and bool(r["failures"]) == bool(fails), r
+    assert proved is None or r["proved"] == proved, r
+
+
+@pytest.mark.parametrize("env,caps,fails,proved", [
+    ({}, {}, [], ["chunk"]),
+    ({"GCK_MOCK_CHUNK_SKEW": "1"}, {}, ["target.mock.K1.4v.256: a prompt continues differently whole and in 16-token chunks"], None),
+    ({"GCK_MOCK_SPEC_STATE": "1"}, dict(state_restore=True, checkpoints="turn"), [], ["chunk", "restore"]),
+    ({"GCK_MOCK_SPEC_STATE": "1", "GCK_MOCK_RESTORE_SKEW": "1"}, dict(state_restore=True, checkpoints="turn"), ["restored from its snapshot"], None),
+    ({}, dict(checkpoints="turn"), ["K1.4v.256: declares invariant_over restore, spec_caps.checkpoints turn"], None),
+    ({}, dict(round_step=True), [], ["chained_rounds", "chunk"]),
+    ({"GCK_MOCK_SPEC": "argmax"}, dict(round_step=True), ["the round ignores sampling"], []),   # its proof ran and failed
+])
+def test_pack_check_proves_what_a_minor_5_pair_declares(tmp_path, key, mocklib, monkeypatch, env, caps, fails, proved):
+    for k, v in dict({"GCK_MOCK_SPEC": "sample"}, **env).items():
+        monkeypatch.setenv(k, v)
+    pack, w, dw = day_one_pack(tmp_path, key, mocklib, spec=True, **caps)
+    r = B.check(pack, w, dw, trusted=(key.kid,), sku="mock")
+    assert all(any(f in x for x in r["failures"]) for f in fails) and bool(r["failures"]) == bool(fails), r
+    assert proved is None or r["proved"]["target.mock.K1.4v.256"] == proved, r
+
+
+def test_a_minor_5_pack_without_pairs_is_listed_only_where_its_check_passed(tmp_path, key, mocklib):
+    pack, _, _ = day_one_pack(tmp_path, key, mocklib)
+    with pytest.raises(I.IndexError_, match="q4 on sm_120a: no passing pack check"):
+        I.entries(pack, trusted=(key.kid,))
+    attest(pack)
+    assert [e["arch"] for e in I.entries(pack, trusted=(key.kid,))] == ["sm_120a"]

@@ -125,7 +125,7 @@ def source(m, vid):
 def entries(path, tier="base", min_engine=__version__, trusted=None, left=None, untested=False):
     """The index entries of the pack at path, its signature (PATH.sig) checked against trusted: one per (arch, target variant), the model
     being that variant's source, with the drafters its speculative pairs name under model.with. Left out, each named in left: a variant
-    whose sources pin no revision (nothing a client could download), a paired target on an arch without a passing pack check (with
+    whose sources pin no revision (nothing a client could download), a paired target (from minor 5 any target) on an arch without a passing pack check (with
     untested, listed at tier "untested" instead, so a client can say so), any variant on an arch whose pack check failed. Each entry
     carries its variant's max_ctx and lanes (pack plan), so a client sizes the model before it downloads the pack. A pack left with no entry is refused. O(variants x buckets)."""
     f, _, _, size, raw, _, v = pack._open_signed(path, None, None, trusted)
@@ -136,6 +136,7 @@ def entries(path, tier="base", min_engine=__version__, trusted=None, left=None, 
     min_engine = max([min_engine] + [pack.FEATURES[f] for f in m.get("requires", [])], key=lambda s: vtuple(s, "--min-engine"))
     sig = json.loads(pack.read_capped(path + ".sig", sign.MAX_SIG))
     by, out, ok = {b["id"]: b for b in m["buckets"]}, [], pack.checks(path, hashlib.sha256(raw).hexdigest())
+    day_one = pack.semver(m["abi"])[1] >= 5
     plan = {x["id"]: x for x in pack.plan(m)}
     left = [] if left is None else left
     for vid in sorted({b["variant"] for b in m["buckets"] if b["role"] == "target"}):
@@ -152,7 +153,8 @@ def entries(path, tier="base", min_engine=__version__, trusted=None, left=None, 
                         if drafters else {}))
         for arch in sorted({b["requires"]["arch"] for b in m["buckets"] if b["variant"] == vid}):
             c = ok.get(arch)
-            checked = (c and c["pairs"] and not c["failures"]) if drafters else not (c and c["failures"])
+            # a paired target, and from minor 5 (whose buckets declare what pack check proves) any target, needs a passing record
+            checked = (c and c["pairs"] and not c["failures"]) if drafters else (c and not c["failures"]) if day_one else not (c and c["failures"])
             if not checked and (not untested or (c and c["failures"])):   # a failed check is never listed
                 left.append(f"{vid} on {arch}: no passing pack check")
                 continue

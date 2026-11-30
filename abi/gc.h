@@ -82,7 +82,7 @@ GC_API uint32_t gc_abi_version(void);
  * and the text is in gc_last_error(NULL). */
 GC_API int gc_open(const gc_open_params *p, gc_handle **out);
 
-/* gc_layout.kv_dtype */
+/* gc_layout.kv_dtype: an open enum, values appended and never reinterpreted; the engine refuses a value it does not know */
 enum { GC_KV_F16 = 0, GC_KV_FP8 = 1 };
 
 /* gc_layout.flags */
