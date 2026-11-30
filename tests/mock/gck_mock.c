@@ -3,7 +3,9 @@
  * tree path, or broken GC_W_PREV_TOKEN changes tokens. A step with prefill items costs PREFILL_US once (a runtime that batches
  * prefill), or once per prefill item with GCK_MOCK_SERIAL_PREFILL (one that serializes it), so pack check's TTFT cell can time it;
  * with GCK_MOCK_DECODE_US a step with decode items costs that once, or once per decode item with GCK_MOCK_SERIAL_DECODE (a serial
- * loop), so its decode cell can time it. */
+ * loop), so its decode cell can time it. The device is a timeline: gc_step_begin queues a step's cost behind the one in flight and
+ * returns, gc_step_wait sleeps until it is done, and gck_mock_idle_s counts the seconds the device had nothing queued. A pair serves
+ * GCK_MOCK_SPEC_LANES streams (default 1), each in its own slot, and reads GC_W_PREV_TOKEN at the slot's own position. */
 #define _POSIX_C_SOURCE 199309L
 #include "../../abi/gc.h"
 #include <math.h>
@@ -47,6 +49,7 @@ typedef struct {
   uint64_t logits_cap;
   float *feats;
   uint64_t feats_cap;
+  double done;   /* when the device finishes it */
 } async_slot;
 
 struct gc_handle {
@@ -56,8 +59,9 @@ struct gc_handle {
   int64_t *rpos;
   seqent seqs[MAXSEQ];
   int policy_reject;                        /* the open policy said accept=rejection */
-  int32_t buf[SPECCTX], sbuf[4][SPECCTX];   /* sbuf: snapshot pages of the stream (GCK_MOCK_SPEC_STATE) */
-  uint32_t nbuf, rounds, snb[4];
+  int32_t buf[MAXSEQ][SPECCTX], sbuf[4][SPECCTX];   /* a pair's stream per slot (rows kept past release); sbuf: snapshot pages (GCK_MOCK_SPEC_STATE) */
+  uint32_t nbuf[MAXSEQ], rounds, snb[4];
+  double busy, idle, cost;   /* device timeline: busy until, seconds idle between steps, the cost of the step just run */
   async_slot q[MAX_Q];
   int q_head, q_tail, q_len;
   char err[256];
@@ -206,6 +210,12 @@ GC_API int gc_open(const gc_open_params *p, gc_handle **out) {
   return GC_OK;
 }
 
+static uint32_t spec_lanes(void) {
+  const char *e = getenv("GCK_MOCK_SPEC_LANES");
+  int n = e ? atoi(e) : 1;
+  return n < 1 ? 1 : n > MAXSEQ ? MAXSEQ : (uint32_t)n;
+}
+
 GC_API int gc_layout_get(gc_handle *h, gc_layout *o) {
   if (!h || !o || o->size < 8) return GC_E_ARG;
   gc_layout l;
@@ -215,8 +225,9 @@ GC_API int gc_layout_get(gc_handle *h, gc_layout *o) {
             ((!h->spec && getenv("GCK_MOCK_BOUNDED")) || (h->spec && getenv("GCK_MOCK_SPEC_STATE")) ? GC_L_BOUNDED : 0);
 #ifndef GC_MOCK_ABI_12
   if (h->spec && getenv("GCK_MOCK_SPEC")) l.flags |= GC_L_DEVICE_SAMPLE;
+  l.flags |= GC_L_ASYNC;
   if (!h->spec) {
-    l.flags |= GC_L_DEVICE_SAMPLE | GC_L_DEVICE_BITMASK | GC_L_ASYNC | GC_L_FLAT;
+    l.flags |= GC_L_DEVICE_SAMPLE | GC_L_DEVICE_BITMASK | GC_L_FLAT;
     l.n_graph_buckets = 4;
     l.graph_buckets[0] = 1;
     l.graph_buckets[1] = 2;
@@ -232,10 +243,10 @@ GC_API int gc_layout_get(gc_handle *h, gc_layout *o) {
   l.kv_dtype = getenv("GCK_MOCK_KV_FP8") ? GC_KV_FP8 : GC_KV_F16;
   l.feat_width = FEAT;
   if (h->spec) {
-    l.max_seqs = 1;
+    l.max_seqs = spec_lanes();
     l.max_ctx = SPECCTX;
     l.block_size = SPECCTX;
-    l.num_blocks = getenv("GCK_MOCK_SPEC_STATE") ? 6 : 1;   /* room for a live turn beside two conversations' snapshots */
+    l.num_blocks = (getenv("GCK_MOCK_SPEC_STATE") ? 6 : 1) + l.max_seqs - 1;   /* room for a live turn beside two conversations' snapshots */
     l.state_pages = getenv("GCK_MOCK_SPEC_STATE") ? (strcmp(getenv("GCK_MOCK_SPEC_STATE"), "2") ? 4 : 2) : 0;   /* "2": too few to keep a turn past another */
     l.spec_width = SPECW;
   } else {
@@ -267,38 +278,62 @@ static seqent *seq_of(gc_handle *h, uint64_t sid, int make) {
 
 #define SLOT(e, p) ((e)->blocks[(p) / BSZ] * BSZ + (p) % BSZ)
 
+/* A decode step costs GCK_MOCK_DECODE_US once, or once per item with GCK_MOCK_SERIAL_DECODE. */
+static double decode_cost(uint32_t items) {
+  const char *e = getenv("GCK_MOCK_DECODE_US");
+  return items && e ? atol(e) * 1e-6 * (getenv("GCK_MOCK_SERIAL_DECODE") ? items : 1) : 0;
+}
+
 static int spec_step(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
-  const gc_work *w = in->work[0];
   const char *mode = getenv("GCK_MOCK_SPEC");   /* sample or reject: a seeded draw per row, a GC_W_REJECT round rejection samples from a
                                                   drafter (reject_p: broken residual); argmax: ignores GC_W_SAMPLE; unset: refuses it */
-  int samp = (w->flags & GC_W_SAMPLE) && mode && (!strcmp(mode, "sample") || !strncmp(mode, "reject", 6));
-  int rej = samp && (w->flags & GC_W_SPEC) && (getenv("GCK_MOCK_ACCEPT_POLICY") ? h->policy_reject : (w->flags & GC_W_REJECT) != 0);
-  if (in->n_work != 1 || !((w->flags & GC_W_GREEDY) || ((w->flags & GC_W_SAMPLE) && mode)))
-    return fail(h, GC_E_UNSUPPORTED, "spec pack runs one greedy sequence");
-  if (w->pos > h->nbuf || w->pos + w->n_tokens > SPECCTX) return fail(h, GC_E_STATE, "position not contiguous");
-  memcpy(h->buf + w->pos, w->tokens, w->n_tokens * 4);
-  h->nbuf = w->pos + w->n_tokens;
-  o->n_rows = 0;
-  o->counts[0] = 0;
-  if (!w->want) return GC_OK;
-  uint64_t hh = 7;
-  uint32_t n = h->nbuf;
-  for (uint32_t p = 0; p < n; p++) hh = fold(hh, h->buf[p], p);
-  uint32_t k = (w->flags & GC_W_SPEC) ? 1 + (++h->rounds) % SPECW : 1;
-  if (o->tokens_cap < k) { o->n_rows = k; return fail(h, GC_E_CAPACITY, "tokens_cap"); }
-  for (uint32_t i = 0; i < k; i++) {
-    float lg[VOCAB];
-    for (int v = 0; v < VOCAB; v++) lg[v] = rowv(hh, v);
-    int t = rej ? reject_row(lg, w->temperature, w->seed, w->step_idx + i, !strcmp(mode, "reject_p"))
-          : samp ? sample_row(lg, NULL, 0, w->temperature, w->top_p, w->top_k, w->seed, w->step_idx + i) : argmax_masked(lg, NULL, 0);
-    o->tokens[i] = t;
-    hh = fold(hh, t, n + i);
+  if (!in->n_work || in->n_work > spec_lanes() || !in->work) return fail(h, GC_E_UNSUPPORTED, "spec pack runs up to its lanes");
+  uint32_t r = 0, rounds = 0;
+  for (uint32_t i = 0; i < in->n_work; i++) {
+    const gc_work *w = in->work[i];
+    int samp = (w->flags & GC_W_SAMPLE) && mode && (!strcmp(mode, "sample") || !strncmp(mode, "reject", 6));
+    int rej = samp && (w->flags & GC_W_SPEC) && (getenv("GCK_MOCK_ACCEPT_POLICY") ? h->policy_reject : (w->flags & GC_W_REJECT) != 0);
+    if (!((w->flags & GC_W_GREEDY) || ((w->flags & GC_W_SAMPLE) && mode))) return fail(h, GC_E_UNSUPPORTED, "spec pack runs greedy sequences");
+    seqent *e = seq_of(h, w->sid, 1);
+    if (!e) return fail(h, GC_E_STATE, "no free slot");
+    int at = (int)(e - h->seqs);
+    int32_t *buf = h->buf[at];
+    uint32_t pos = w->pos;
+    const int32_t *tok = w->tokens;
+    if (w->flags & GC_W_PREV_TOKEN) {   /* the round's token and position are the slot's: pos is only a lower bound */
+      if (w->n_tokens != 1 || !e->has_last || pos > h->nbuf[at]) return fail(h, GC_E_STATE, "prev_token requires prior device token");
+      tok = &e->last_tok;
+      pos = h->nbuf[at];
+    }
+    uint64_t step = w->step_idx + (pos - w->pos);   /* spec_caps.round_step: the step at the device position */
+    if (pos > h->nbuf[at] || pos + w->n_tokens > SPECCTX) return fail(h, GC_E_STATE, "position not contiguous");
+    memmove(buf + pos, tok, w->n_tokens * 4);
+    h->nbuf[at] = pos + w->n_tokens;
+    o->counts[i] = 0;
+    if (!w->want) continue;
+    uint64_t hh = 7;
+    uint32_t n = h->nbuf[at];
+    for (uint32_t p = 0; p < n; p++) hh = fold(hh, buf[p], p);
+    uint32_t k = (w->flags & GC_W_SPEC) ? 1 + (++h->rounds) % SPECW : 1;
+    rounds += (w->flags & GC_W_SPEC) != 0;
+    if (o->tokens_cap < r + k) { o->n_rows = r + k; return fail(h, GC_E_CAPACITY, "tokens_cap"); }
+    for (uint32_t j = 0; j < k; j++) {
+      float lg[VOCAB];
+      for (int v = 0; v < VOCAB; v++) lg[v] = rowv(hh, v);
+      int t = rej ? reject_row(lg, w->temperature, w->seed, step + j, !strcmp(mode, "reject_p"))
+            : samp ? sample_row(lg, NULL, 0, w->temperature, w->top_p, w->top_k, w->seed, step + j) : argmax_masked(lg, NULL, 0);
+      o->tokens[r + j] = t;
+      hh = fold(hh, t, n + j);
+    }
+    if (w->flags & GC_W_SPEC)
+      for (uint32_t j = 0; j + 1 < k; j++) buf[h->nbuf[at]++] = o->tokens[r + j];
+    e->last_tok = o->tokens[r + k - 1];
+    e->has_last = e->last_tok >= 0;
+    o->counts[i] = k;
+    r += k;
   }
-  if (w->flags & GC_W_SPEC) {
-    for (uint32_t i = 0; i + 1 < k; i++) h->buf[h->nbuf++] = o->tokens[i];
-  }
-  o->counts[0] = k;
-  o->n_rows = k;
+  o->n_rows = r;
+  h->cost = decode_cost(rounds);
   return GC_OK;
 }
 
@@ -389,6 +424,7 @@ static int unpack_items(gc_handle *h, const gc_step_in *in, item_view *iv, uint3
 
 static int exec_step(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
   if (!h || !in || !o) return GC_E_ARG;
+  h->cost = 0;
   if (h->spec) return spec_step(h, in, o);
 #ifndef GC_MOCK_ABI_12
   if (in->size >= sizeof(gc_step_in) && in->pad_cols > 4096) return fail(h, GC_E_ARG, "pad_cols above max_cols");
@@ -416,12 +452,7 @@ static int exec_step(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
   }
   uint32_t prefills = 0;
   for (uint32_t i = 0; i < n; i++) prefills += iv[i].n_tokens > 1 && iv[i].want <= 1;   /* a prompt chunk, not a verify */
-  long ns = prefills ? PREFILL_US * 1000L * (getenv("GCK_MOCK_SERIAL_PREFILL") ? prefills : 1) : 0;
-  if (n > prefills && getenv("GCK_MOCK_DECODE_US")) ns += atol(getenv("GCK_MOCK_DECODE_US")) * 1000L * (getenv("GCK_MOCK_SERIAL_DECODE") ? n - prefills : 1);
-  if (ns) {
-    struct timespec ts = {ns / 1000000000L, ns % 1000000000L};
-    nanosleep(&ts, NULL);
-  }
+  h->cost = (prefills ? PREFILL_US * 1e-6 * (getenv("GCK_MOCK_SERIAL_PREFILL") ? prefills : 1) : 0) + decode_cost(n - prefills);
   o->n_rows = rows;
   if (dev_tok ? o->tokens_cap < rows : (!(in->flags & GC_S_HOST_LOGITS) || o->logits_cap < (uint64_t)rows * VOCAB))
     return fail(h, GC_E_CAPACITY, "output buffer too small");
@@ -504,8 +535,33 @@ static int exec_step(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
   return GC_OK;
 }
 
+static double now_s(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return t.tv_sec + t.tv_nsec * 1e-9;
+}
+
+static void sleep_until(double t) {
+  double d = t - now_s();
+  if (d <= 0) return;
+  struct timespec ts = {(time_t)d, (long)((d - (time_t)d) * 1e9)};
+  nanosleep(&ts, NULL);
+}
+
+/* The step just run, on the device timeline: it starts when the device is free and the call is made; returns when it is done. */
+static double device_run(gc_handle *h) {
+  double t = now_s();
+  if (h->busy > 0 && t > h->busy) h->idle += t - h->busy;
+  h->busy = (t > h->busy ? t : h->busy) + h->cost;
+  return h->busy;
+}
+
+GC_API double gck_mock_idle_s(gc_handle *h) { return h->idle; }
+
 GC_API int gc_step(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
-  return exec_step(h, in, o);
+  int rc = exec_step(h, in, o);
+  if (rc == GC_OK) sleep_until(device_run(h));
+  return rc;
 }
 
 #ifndef GC_MOCK_ABI_12
@@ -545,6 +601,7 @@ GC_API int gc_step_begin(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
   int rc = exec_step(h, in, &tmp);
   if (rc != GC_OK) { o->n_rows = tmp.n_rows; return rc; }
   sl->used = 1;
+  sl->done = device_run(h);
   sl->dev_tok = dev_tok;
   sl->n_work = n;
   sl->n_rows = tmp.n_rows;
@@ -558,6 +615,7 @@ GC_API int gc_step_wait(gc_handle *h, gc_step_out *o) {
   if (!h || !o) return GC_E_ARG;
   if (h->q_len <= 0) return fail(h, GC_E_STATE, "no in-flight step");
   async_slot *sl = &h->q[h->q_head];
+  sleep_until(sl->done);
   o->n_rows = sl->n_rows;
   if (sl->dev_tok) {
     if (o->tokens_cap < sl->n_rows) return fail(h, GC_E_CAPACITY, "tokens_cap");
@@ -600,21 +658,23 @@ GC_API int gc_copy_blocks(gc_handle *h, const uint32_t *src, const uint32_t *dst
 }
 
 GC_API int gc_state_save(gc_handle *h, uint64_t sid, uint32_t snap) {
-  (void)sid;
-  if (h && h->spec && getenv("GCK_MOCK_SPEC_STATE") && snap < 4) {
-    memcpy(h->sbuf[snap], h->buf, h->nbuf * 4);
-    h->snb[snap] = h->nbuf;
+  seqent *e = h && h->spec ? seq_of(h, sid, 0) : NULL;
+  if (e && getenv("GCK_MOCK_SPEC_STATE") && snap < 4) {
+    int at = (int)(e - h->seqs);
+    memcpy(h->sbuf[snap], h->buf[at], h->nbuf[at] * 4);
+    h->snb[snap] = h->nbuf[at];
     return GC_OK;
   }
   return h && getenv("GCK_MOCK_BOUNDED") ? GC_OK : GC_E_ARG;
 }
 
 GC_API int gc_state_restore(gc_handle *h, uint32_t snap, uint64_t sid) {
-  (void)sid;
-  if (h && h->spec && getenv("GCK_MOCK_SPEC_STATE") && snap < 4) {
-    if (!getenv("GCK_MOCK_LAZY_RESTORE")) memcpy(h->buf, h->sbuf[snap], h->snb[snap] * 4);   /* lazy: trusts the slot's leftover rows */
-    h->nbuf = h->snb[snap];
-    if (getenv("GCK_MOCK_RESTORE_SKEW") && h->nbuf) h->buf[h->nbuf - 1] ^= 1;   /* a restore that silently corrupts a row */
+  seqent *e = h && h->spec ? seq_of(h, sid, 1) : NULL;
+  if (e && getenv("GCK_MOCK_SPEC_STATE") && snap < 4) {
+    int at = (int)(e - h->seqs);
+    if (!getenv("GCK_MOCK_LAZY_RESTORE")) memcpy(h->buf[at], h->sbuf[snap], h->snb[snap] * 4);   /* lazy: trusts the slot's leftover rows */
+    h->nbuf[at] = h->snb[snap];
+    if (getenv("GCK_MOCK_RESTORE_SKEW") && h->nbuf[at]) h->buf[at][h->nbuf[at] - 1] ^= 1;   /* a restore that silently corrupts a row */
     return GC_OK;
   }
   return h && getenv("GCK_MOCK_BOUNDED") ? GC_OK : GC_E_ARG;
@@ -623,8 +683,8 @@ GC_API int gc_state_restore(gc_handle *h, uint32_t snap, uint64_t sid) {
 GC_API int gc_release(gc_handle *h, uint64_t sid) {
   if (!h) return GC_E_ARG;
   seqent *e = seq_of(h, sid, 0);
+  if (e && h->spec) h->nbuf[e - h->seqs] = 0;
   if (e) { free(e->blocks); memset(e, 0, sizeof *e); }
-  if (h->spec) h->nbuf = 0;
   return GC_OK;
 }
 
