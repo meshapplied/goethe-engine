@@ -95,7 +95,8 @@ def test_bad_signature_and_entries_refused(key):
                 dict(entries=[dict(e, ttft=dict(lanes=2, gain=1.0, serial_ms=5.0))]),
                 dict(entries=[dict(e, decode=dict(lanes=1, gain=1.0, one_tok_s=90.0, batch_tok_s=90.0))]),
                 dict(entries=[dict(e, decode=dict(lanes=8, gain=1.0, one_tok_s=90.0, batch_tok_s="90"))]),
-                dict(entries=[dict(e, decode=dict(lanes=8, gain=1.0, one_tok_s=90.0))])):
+                dict(entries=[dict(e, decode=dict(lanes=8, gain=1.0, one_tok_s=90.0))]),
+                dict(entries=[dict(e, prefix=dict(lanes=8, gain=1.0, cold_ms=9.0))])):
         raw, sig = signed(key, dict(index(), **bad))
         with pytest.raises(I.IndexError_):
             I.verify(raw, sig, 0, NOW, (key.kid,))

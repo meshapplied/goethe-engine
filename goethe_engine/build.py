@@ -148,7 +148,10 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
     serial_ms / batch_ms: about 1 where the runtime serializes prefill, up to B where it batches). Each of those, and each pair bucket with
     lanes B > 1, also has a decode cell, a measurement and never a failure: the aggregate greedy decode tokens/s of B requests against one
     request's on the same handle (decode records per bucket lanes B, one_tok_s, batch_tok_s and gain batch_tok_s / one_tok_s: about 1
-    where the runtime decodes its lanes in a serial loop, up to B where it batches).
+    where the runtime decodes its lanes in a serial loop, up to B where it batches). Each of those whose handle keeps a prefix cache
+    also has a shared-prefix cell, a measurement and never a failure: B prompts behind one cached prefix (up to 256 tokens) admitted
+    together against the same prompts on a runner without the cache (prefix records per bucket lanes B, cold_ms, hit_ms, gain cold_ms /
+    hit_ms, and shared: the fewest cached tokens any of the B hit, 0 where nothing was reused).
     From minor 5 every checked target bucket's declarations are claims too: each invariant_over value has its proof on a handle of
     that bucket (batch: the batch above; chunk: a prefill in 16-token chunks, split before its last token and split at its last block boundary each continues as the target alone's whole one; restore: the
     restored-turn proof, for a target alone through its prefix cache; chained_rounds: the pair's seed check), and a declared max_beam
@@ -190,7 +193,7 @@ def handles(pack, weights, trusted, sku):
 
 
 def _check(model, drafter, n, draws):
-    pairs, targets, failures, arch, chi2, ttft, decode = [], [], [], None, {}, {}, {}
+    pairs, targets, failures, arch, chi2, ttft, decode, prefix = [], [], [], None, {}, {}, {}, {}
     proof, chunked, by = {}, {}, {}   # bucket id -> {invariant_over value: passed}; -> (prompt, {split: its continuation}); -> bucket
     def runs(mo, prompt, seeds=SEEDS, accept=None):
         return [batch_run(mo, [(prompt, s)], 1.0 if s else 0.0, accept=accept)[0] for s in seeds]
@@ -212,21 +215,37 @@ def _check(model, drafter, n, draws):
         c, seeds = 4 * max(1, mo.backend.max_seqs), list(seeds)
         return [tuple(x[1:3]) for i in range(0, len(seeds), c)
                 for x in batch_run(mo, [(list(range(1, 9)), s) for s in seeds[i:i + c]], max_tokens=3, accept=accept)]
-    def first_tokens(mo, prompts):   # wall seconds until each prompt has its first token, all admitted at once
-        r, t = mo.runner, time.perf_counter()
+    def first_tokens(mo, prompts):   # (wall seconds until each prompt has its first token, all admitted at once; fewest cached tokens)
+        r, t, hit = mo.runner, time.perf_counter(), []
         for i, p in enumerate(prompts):
             r.add_request(i, p, mo.sampling(max_tokens=1, temperature=0.0))
         while r.has_work():
             for o in r.step():
                 if o.finish_reason == "error":
                     raise RuntimeError(f"request {o.rid}: {o.error or 'error'}")
-        return time.perf_counter() - t
+                hit += [o.stats["cached_tokens"]] if o.finished else []
+        return time.perf_counter() - t, min(hit)
     def gain(mo, lanes):   # (B x the fastest single prefill, the fastest step of B), TTFT_REPS each; every prompt new to the prefix cache
         v, c, g = mo.backend.vocab_size - 2, iter(range(1 << 30)), mo.backend.geometry
         k = max(2, min(32, mo.runner.cfg.max_num_batched_tokens // lanes, (g.num_blocks // lanes - 1) * g.block_size))   # B fit one step and the pool
         new = lambda: (lambda i: [1 + i % v, 1 + i // v % v] + [1 + (i * 7 + j * 13) % v for j in range(k - 2)])(next(c))
-        one = lanes * min(first_tokens(mo, [new()]) for _ in range(TTFT_REPS))
-        return one, min(first_tokens(mo, [new() for _ in range(lanes)]) for _ in range(TTFT_REPS))
+        one = lanes * min(first_tokens(mo, [new()])[0] for _ in range(TTFT_REPS))
+        return one, min(first_tokens(mo, [new() for _ in range(lanes)])[0] for _ in range(TTFT_REPS))
+    def share(mo, bid, lanes):   # the shared-prefix cell of a handle with a prefix cache: lanes prompts behind one cached prefix in one
+        if not mo.runner.cfg.prefix_cache:   # step, against the same prompts on a fresh runner without the cache, TTFT_REPS each
+            return
+        v, g, c = mo.backend.vocab_size - 2, mo.backend.geometry, iter(range(1 << 30))
+        k = max(2, min(256, mo.backend.max_len // 2, (g.num_blocks // lanes - 1) * g.block_size))
+        shared = [1 + (i * 131 + 7) % v for i in range(k)]
+        tails = lambda: [shared + (lambda i: [1 + i % v, 1 + i // v % v])(next(c)) for _ in range(lanes)]
+        try:
+            first_tokens(mo, tails()[:1])   # caches the prefix
+            hit = min(first_tokens(mo, tails()) for _ in range(TTFT_REPS))
+            cold = min(first_tokens(mo.with_config(dict(prefix_cache=False)), tails())[0] for _ in range(TTFT_REPS))
+        except RuntimeError as e:
+            failures.append(f"{bid}: a shared-prefix request fails: {e}")
+        else:
+            prefix[bid] = dict(lanes=lanes, gain=round(cold / hit[0], 3), cold_ms=round(cold * 1e3, 3), hit_ms=round(hit[0] * 1e3, 3), shared=hit[1])
     def rate(mo, k):   # greedy tokens/s of k requests decoding together once each has its first token, the fastest of DECODE[1] runs
         v, r, best = mo.backend.vocab_size - 2, mo.runner, 0.0
         for rep in range(DECODE[1]):
@@ -351,6 +370,7 @@ def _check(model, drafter, n, draws):
                         chunk(mo, b["id"], prompt(mo, 600))
                     if mo.backend.max_seqs == P.lanes(b) > 1:
                         cell(mo, b["id"], P.lanes(b))
+                        share(mo, b["id"], P.lanes(b))
                     # exact only where prefill is chunk invariant
                     restored = turn(mo) if numerics == "invariant" and mo.backend.caps["state_restore"] else None
                 if restored:
@@ -422,6 +442,7 @@ def _check(model, drafter, n, draws):
                         else:
                             ttft[t["id"]] = dict(lanes=P.lanes(t), gain=round(one / both, 3), serial_ms=round(one * 1e3, 3), batch_ms=round(both * 1e3, 3))
                         cell(mo, t["id"], P.lanes(t))
+                        share(mo, t["id"], P.lanes(t))
                     if numerics == "invariant" and ref is not None:
                         if "chunk" in t.get("invariant_over", ()):
                             chunk(mo, t["id"], long)
@@ -515,7 +536,8 @@ def _check(model, drafter, n, draws):
     P.need(targets, "this device serves none of the pack's target buckets: nothing to check")
     P.need(pairs or drafter is None, "this device serves none of the pack's speculative pairs: nothing to check")
     return dict(arch=arch, pairs=pairs, targets=targets, failures=failures, proved={k: sorted(x for x, ok in v.items() if ok) for k, v in sorted(proof.items())},
-                **({"chi2": chi2} if chi2 else {}), **({"ttft": ttft} if ttft else {}), **({"decode": decode} if decode else {}))
+                **({"chi2": chi2} if chi2 else {}), **({"ttft": ttft} if ttft else {}), **({"decode": decode} if decode else {}),
+                **({"prefix": prefix} if prefix else {}))
 
 
 def build(spec_path, out, key=None, cuda=None, store=None):

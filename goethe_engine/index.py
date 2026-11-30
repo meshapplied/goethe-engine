@@ -16,8 +16,9 @@ index.json (signed by index.sig, sign.py scheme, detached over the exact bytes):
                 "size": int bytes of the file, "min_engine": "MAJOR.MINOR.PATCH",
                 "max_ctx": int, "lanes": int,                         # optional: pack plan's numbers for the variant
                 "ttft": {"lanes": int >= 2, "gain": number, "serial_ms": number, "batch_ms": number},     # optional: pack check's widest
-                "decode": {"lanes": int >= 2, "gain": number, "one_tok_s": number, "batch_tok_s": number}}]}   # TTFT and decode cells
-                                                              #   of the variant on that arch (measurements, never a gate)
+                "decode": {"lanes": int >= 2, "gain": number, "one_tok_s": number, "batch_tok_s": number},   # TTFT, decode and
+                "prefix": {"lanes": int >= 2, "gain": number, "cold_ms": number, "hit_ms": number}}]}   # shared-prefix cells of
+                                                              #   the variant on that arch (measurements, never a gate)
 Unknown extra keys are ignored; any other "version" is refused."""
 import argparse
 import glob
@@ -34,7 +35,7 @@ SCHEMA, VERSION = "gc-pack-index", 3
 HEX = re.compile(r"^[0-9a-f]{64}$")
 SLUG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.gcpack$")
 RT_PREF = {"gc-c": 0}   # when several entries match: ranked by runtime, then tier, then manifest hash
-CELLS = {"ttft": ("serial_ms", "batch_ms"), "decode": ("one_tok_s", "batch_tok_s")}   # pack check cells an entry may carry: their numbers
+CELLS = {"ttft": ("serial_ms", "batch_ms"), "decode": ("one_tok_s", "batch_tok_s"), "prefix": ("cold_ms", "hit_ms")}   # pack check cells an entry may carry: their numbers
 
 
 class IndexError_(Exception):
@@ -139,7 +140,7 @@ def entries(path, tier="base", min_engine=__version__, trusted=None, left=None, 
     of every pair of that variant on that arch (with
     untested, listed at tier "untested" instead, so a client can say so), any variant on an arch whose pack check failed. Each entry
     carries its variant's max_ctx and lanes (pack plan), so a client sizes the model before it downloads the pack, and its widest cell
-    of each kind (CELLS: ttft, decode) on that arch when pack check measured one. A pack left with no entry is refused. O(variants x buckets)."""
+    of each kind (CELLS: ttft, decode, prefix) on that arch when pack check measured one. A pack left with no entry is refused. O(variants x buckets)."""
     f, _, _, size, raw, _, v = pack._open_signed(path, None, None, trusted)
     f.close()
     need(v == 3, f"{path}: pack {v}: this index lists pack 3")
