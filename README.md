@@ -224,7 +224,11 @@ bucket with `lanes` B > 1, a decode cell: the greedy decode tokens/s of B reques
 recorded as `decode` per bucket (`lanes`, `one_tok_s`, `batch_tok_s` and `gain`, their ratio: about 1 for a serial loop); for each of
 those whose handle keeps a prefix cache, a shared-prefix cell: B prompts behind one cached prefix (up to 256 tokens) admitted together
 against the same prompts without the cache, recorded as `prefix` per bucket (`lanes`, `cold_ms`, `hit_ms`, `gain`, their ratio, and
-`shared`, the fewest cached tokens any of the B hit). Records
+`shared`, the fewest cached tokens any of the B hit). For each pair that serves exact acceptance it measures a spec cell: the greedy
+decode tokens/s at each batch size b (powers of two up to `lanes`, and `lanes`) with its speculative rounds and without them on the
+same handle, recorded as `spec` per bucket (`b`, `on_tok_s`, `off_tok_s`), and proves that the decode without rounds equals its
+target alone's (greedy and each seed). A pair opened beside a passing record runs no round in a step whose number of active sequences
+the cell measured faster without them (each size by the smallest measured b at or above it); both paths give the same tokens. Records
 the result per arch in `FILE.check.json`, bound to the manifest's sha256 (a run on another arch's device adds that arch). `index build`
 lists a paired target (from minor 5 any target) only on arches with a passing record, and no variant on an arch whose record failed.
 Prints `{"pairs", "targets", "failures", "proved"}` (`proved`: per bucket the `invariant_over` values whose proof passed); exit 1 when

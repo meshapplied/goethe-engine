@@ -475,3 +475,132 @@ def test_chi2_matches_known_quantiles_and_merges_rare_paths():
     assert B.chi2_two_sample(same, same) == 1.0
     assert B.chi2_two_sample(same, [(i % 6, i % 3) for i in range(3000)]) < 1e-6
     assert B.chi2_two_sample([(1, i) for i in range(500)], [(1, i + 500) for i in range(500)]) == 1.0, "rare paths merge to their first token"
+
+
+CELL = dict(b=[1, 2, 4], on_tok_s=[300.0, 500.0, 600.0], off_tok_s=[200.0, 400.0, 700.0])   # rounds slower only at 4 sequences
+
+
+@pytest.mark.parametrize("cell,n,off", [
+    (None, 4, set()),                                                     # no measurement: rounds at every batch size
+    (CELL, 4, {3, 4}),                                                    # 3 takes the cell of 4, the smallest measured size above it
+    (CELL, 8, {3, 4, 5, 6, 7, 8}),                                        # beyond the widest measured size: the widest's choice
+    (dict(CELL, off_tok_s=[100.0, 100.0, 100.0]), 4, set()),
+    (dict(b=[1], on_tok_s=[1.0], off_tok_s=[2.0]), 3, {1, 2, 3}),
+    (dict(CELL, b=[2, 1, 4]), 4, ValueError),
+    (dict(CELL, b=[1, 2]), 4, ValueError),
+    (dict(CELL, on_tok_s=[1.0, "x", 2.0]), 4, ValueError),
+    (dict(CELL, b=[0, 2, 4]), 4, ValueError),
+])
+def test_rounds_off_follows_the_measured_spec_cell(cell, n, off):
+    from goethe_engine.spec import rounds_off
+    if off is ValueError:
+        with pytest.raises(ValueError, match="spec cell"):
+            rounds_off(cell, n)
+    else:
+        assert rounds_off(cell, n) == off
+
+
+def four_lane_pair(tmp_path, key, mocklib, monkeypatch, sub="p"):
+    """A toy pair of 4 lanes on the mock (sampling on the device) beside a 2-lane target alone."""
+    from toypack import toy_pack
+    monkeypatch.setenv("GCK_MOCK_SPEC", "sample")
+    monkeypatch.setenv("GCK_MOCK_SPEC_LANES", "4")
+    def lanes(m):
+        m["buckets"].append(dict(m["buckets"][0], id="target.mock.K1.2.256", ncol=2, batch=True, io=None))
+        m["buckets"][0].update(lanes=4)
+    return toy_pack(str(tmp_path / sub), key, mocklib, spec=True, mutate=lanes)
+
+
+def record(pack, arch_rec):
+    """PACK.check.json of this manifest holding arch_rec for sm_120a."""
+    with open(pack, "rb") as f:
+        raw = P.read_container_v(f, os.path.getsize(pack))[3]
+    import hashlib
+    json.dump(dict(manifest_sha256=hashlib.sha256(raw).hexdigest(), arches={"sm_120a": arch_rec}), open(pack + ".check.json", "w"))
+
+
+PAIR = "target.mock.K1.4v.256"
+
+
+@pytest.mark.parametrize("rec,off,note", [
+    (None, set(), None),
+    (dict(failures=[], spec={PAIR: CELL}), {3, 4}, "speculative rounds off at [3, 4] active sequences"),
+    (dict(failures=["x"], spec={PAIR: CELL}), set(), None),                          # a failed record steers nothing
+    (dict(failures=[], spec={"target.mock.K1.8v.256": CELL}), set(), None),         # another pair's cell
+    (dict(failures=[], spec={PAIR: dict(CELL, b=[4, 2, 1])}), set(), "spec cell is ignored"),
+    (dict(failures=[], spec=[1]), set(), "spec cell is ignored"),
+])
+def test_a_pair_decodes_without_rounds_where_its_spec_cell_measured_them_slower(tmp_path, key, mocklib, monkeypatch, capfd, rec, off, note):
+    """Through the C ABI (the mock libgck): a 4-lane pair reads pack check's spec cell of its target on this arch from a record without
+    failures; the scheduler then runs no round in a step whose active batch size the cell measured faster without them. The outputs equal
+    those with rounds at every size, without them at every size and of the target alone (greedy and seeded)."""
+    from goethe_engine.api import Model
+    from goethe_engine.scheduler import Scheduler
+    pack, w, dw = four_lane_pair(tmp_path, key, mocklib, monkeypatch)
+    if rec is not None:
+        record(pack, rec)
+    seen, schedule = [], Scheduler.schedule
+    def spy(self):
+        n = len(self.running)
+        items, copies = schedule(self)
+        seen.append((n, {it.spec for it in items if it.n == 1}))
+        return items, copies
+    monkeypatch.setattr(Scheduler, "schedule", spy)
+    ps, limits = [[1 + (i * 7 + j) % 40 for j in range(6 + i)] for i in range(4)], (6, 16, 28, 44)
+    def run(mo, kw):
+        r, out = mo.runner, {}
+        for i, (p, k) in enumerate(zip(ps, limits)):
+            r.add_request(i, p, mo.sampling(max_tokens=k, **kw))
+        while r.has_work():
+            for o in r.step():
+                out.setdefault(o.rid, []).extend(o.token_ids)
+        return [out[i] for i in range(4)]
+    with Model(pack, w, B=1, sku="mock", trusted=(key.kid,)) as mo:
+        alone = {kw: [mo.generate([p], k, **dict(kw))[0] for p, k in zip(ps, limits)] for kw in ((), (("temperature", 1.0), ("seed", 5)))}
+    with Model(pack, w, drafter=dw, B=4, sku="mock", trusted=(key.kid,)) as mo:
+        assert mo.backend.spec_off == off
+        err = capfd.readouterr().err
+        assert (note in err) if note else "spec cell" not in err and "rounds off" not in err, err
+        for kw, ref in alone.items():
+            for cfg in (None, dict(spec_off=frozenset()), dict(spec_off=frozenset(range(1, 5)))):
+                seen.clear()
+                assert run(mo.with_config(cfg), dict(kw)) == ref, (kw, cfg)
+                want = off if cfg is None else cfg["spec_off"]
+                assert all(spec == ({False} if n in want else {True}) for n, spec in seen if spec), seen
+                assert {n for n, spec in seen if spec} == {1, 2, 3, 4}, seen   # every size the staggered limits pass through
+
+
+@pytest.mark.parametrize("env,fails", [({}, None), ({"GCK_MOCK_PLAIN_BAD": "1"}, f"{PAIR}: a decode without speculative rounds differs")])
+def test_pack_check_records_a_pairs_spec_cell_and_proves_its_decode_without_rounds(tmp_path, key, mocklib, monkeypatch, env, fails):
+    """pack check times a pair's decode with its rounds and without them at each batch size (1, 2, 4 of 4 lanes) on the same handle, and
+    proves the decode without rounds samples what the target alone samples (greedy and each seed). The mock's round costs 5 ms and
+    a decode without one nothing, so the cell measures rounds slower at every size and a pair opened beside the record runs none;
+    a decode without rounds that differs fails the check, and its record steers nothing."""
+    from goethe_engine import sign
+    from goethe_engine.api import Model
+    monkeypatch.setenv("GCK_MOCK_DECODE_US", "5000")
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    pack, w, dw = four_lane_pair(tmp_path, key, mocklib, monkeypatch)
+    monkeypatch.setattr(sign, "TRUSTED_KEY_IDS", (key.kid,))
+    with pytest.raises(SystemExit) as done:
+        P.main(["check", pack, "--weights", w, dw, "--sku", "mock"])
+    r = json.load(open(pack + ".check.json"))["arches"]["sm_120a"]
+    assert done.value.code == int(bool(fails)) and ((not r["failures"]) if fails is None else any(fails in f for f in r["failures"])), r
+    c = r["spec"][PAIR]
+    assert c["b"] == [1, 2, 4] and all(off > on for on, off in zip(c["on_tok_s"], c["off_tok_s"])), c
+    d = r["decode"][PAIR]   # the pair's decode cell: its rounds at 4 against 1, from the same measurement
+    assert (d["lanes"], d["one_tok_s"], d["batch_tok_s"]) == (4, c["on_tok_s"][0], c["on_tok_s"][-1]) and d["gain"] == pytest.approx(d["batch_tok_s"] / d["one_tok_s"], abs=0.01), d
+    with Model(pack, w, drafter=dw, B=4, sku="mock", trusted=(key.kid,)) as mo:
+        assert mo.backend.spec_off == (set() if fails else {1, 2, 3, 4})
+    if not fails:   # checked again beside that record: every proof still runs the pair's rounds, only the cell's own runner none
+        offs, init = [], Engine.__init__
+        def spy(self, be, cfg=None, **kw):
+            init(self, be, cfg, **kw)
+            if getattr(be, "spec_width", 0):
+                offs.append(self.cfg.spec_off)
+        monkeypatch.setattr(Engine, "__init__", spy)
+        with pytest.raises(SystemExit):
+            P.main(["check", pack, "--weights", w, dw, "--sku", "mock"])
+        offs = offs[1:]   # the Model's own runner, built from the record before pack check takes the handle, runs no proof
+        assert offs.count(frozenset({1, 2, 3, 4})) == 1 and set(offs) == {frozenset(), frozenset({1, 2, 3, 4})}, offs
