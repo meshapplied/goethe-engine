@@ -67,7 +67,15 @@ def test_request_parameters_are_checked_against_the_task_and_the_pack(tmp_path, 
         with pytest.raises(UnsupportedParameter, match="no parameter 'beam_width'"):
             m.generate([[1]], 2, beam_width=4)
         with pytest.raises(UnsupportedParameter, match="does not support it"):
+            m.generate([[1]], 2, structured=dict(kind="regex", spec="a"))
+        with pytest.raises(UnsupportedParameter, match="token ids only"):
             m.generate([[1]], 2, logprobs=2)
+        assert m.generate([[1, 2]], 3, min_p=0.1, repetition_penalty=1.3, logit_bias={"5": 100}) == [[5, 5, 5]]   # the engine's own (logits)
+    from goethe_engine import params
+    narrow = {"io": {"params": ["temperature"]}}     # io.params gates the pack's names, never the engine's host names
+    assert params.check("generate", dict(min_p=0.1, logprobs=2, logit_bias={"1": 2}), narrow) == dict(min_p=0.1, logprobs=2, logit_bias={"1": 2})
+    with pytest.raises(UnsupportedParameter, match="does not support it"):
+        params.check("generate", dict(top_k=3), narrow)
         with pytest.raises(InvalidParameter, match="top_p: <= 1"):
             m.generate([[1]], 2, top_p=1.5)
         with pytest.raises(InvalidParameter, match="temperature: number expected"):
