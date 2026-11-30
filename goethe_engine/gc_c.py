@@ -241,6 +241,7 @@ class GcBackend:
                 self._open(weights, B, ctx, contract, sku, pool_blocks, drafter_weights, policy, device, state_pages, (numerics, act, kv), plen,
                            price, allow_broken, bucket)
                 if self.spec:
+                    self._warm_round()
                     break
                 top = self.ladder[-1]["ncol"]
                 try:
@@ -423,6 +424,25 @@ class GcBackend:
                             pass
         f1 = P.device_free(self.device)
         self.warm_bytes = f0 - f1 if f0 is not None and f1 is not None else None
+        self.stats["steps"] = 0
+
+    def _warm_round(self):
+        """A pair's first rounds at open, as the engine sends them (a 2-token prefill, then a greedy round and, where the runtime samples
+        on the device, a sampled one), for one sequence and for every lane, then released: a fresh process's first request no longer
+        pays the rounds' first launches, and nothing reaches a request or the step count. O(1) steps."""
+        nb, bs = self.geometry.num_blocks, self.geometry.block_size
+        full = list(range(min(nb, -(-self.layout.max_ctx // bs))))   # one context's block table, shared: the rows are scratch
+        for k in sorted({1, min(self.max_seqs, nb)}):
+            ws = [W(i + 1, [0, 0], 0, full if self.paged else [i], 1, True) for i in range(k)]
+            try:
+                out = self.step(ws)
+                for samp in (False, True)[:1 + self.device_sample]:
+                    ws = [W(w.sid, [t[-1]], w.pos + len(w.tokens) - 1 + len(t), w.blocks, 1, not samp, True, sample=samp, temperature=float(samp))
+                          for w, t in zip(ws, out)]
+                    out = self.step(ws)
+            finally:
+                for w in ws:
+                    self.release(w.sid)
         self.stats["steps"] = 0
 
     def _can_dev_tok(self, work):
