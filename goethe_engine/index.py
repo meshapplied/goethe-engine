@@ -135,7 +135,8 @@ def source(m, vid):
 def entries(path, tier="base", min_engine=__version__, trusted=None, left=None, untested=False):
     """The index entries of the pack at path, its signature (PATH.sig) checked against trusted: one per (arch, target variant), the model
     being that variant's source, with the drafters its speculative pairs name under model.with. Left out, each named in left: a variant
-    whose sources pin no revision (nothing a client could download), a paired target (from minor 5 any target) on an arch without a passing pack check (with
+    whose sources pin no revision (nothing a client could download), a paired target (from minor 5 any target) on an arch without a passing pack check
+    of every pair of that variant on that arch (with
     untested, listed at tier "untested" instead, so a client can say so), any variant on an arch whose pack check failed. Each entry
     carries its variant's max_ctx and lanes (pack plan), so a client sizes the model before it downloads the pack, and its widest cell
     of each kind (CELLS: ttft, decode) on that arch when pack check measured one. A pack left with no entry is refused. O(variants x buckets)."""
@@ -164,10 +165,13 @@ def entries(path, tier="base", min_engine=__version__, trusted=None, left=None, 
                         if drafters else {}))
         for arch in sorted({b["requires"]["arch"] for b in m["buckets"] if b["variant"] == vid}):
             c = ok.get(arch)
-            # a paired target, and from minor 5 (whose buckets declare what pack check proves) any target, needs a passing record
-            checked = (c and c["pairs"] and not c["failures"]) if drafters else (c and not c["failures"]) if day_one else not (c and c["failures"])
+            # a paired target, and from minor 5 (whose buckets declare what pack check proves) any target, needs a passing record; a
+            # paired variant needs every pair of the arch checked (a client's loader may pick any of them)
+            unchecked = sorted({s["target"] for s in m.get("spec", []) if s.get("target") in by and by[s["target"]]["variant"] == vid
+                                and by[s["target"]]["requires"]["arch"] == arch} - set((c or {}).get("pairs", ())))
+            checked = (c and c["pairs"] and not c["failures"] and not unchecked) if drafters else (c and not c["failures"]) if day_one else not (c and c["failures"])
             if not checked and (not untested or (c and c["failures"])):   # a failed check is never listed
-                left.append(f"{vid} on {arch}: no passing pack check")
+                left.append(f"{vid} on {arch}: no passing pack check" + (f" of pair {', '.join(unchecked)}" if c and unchecked else ""))
                 continue
             if c and c.get("engine"):   # a pack runs on the engine that checked it; an older one is a claim nothing proved
                 need(vtuple(min_engine, "--min-engine") >= vtuple(c["engine"], "pack check engine"),
