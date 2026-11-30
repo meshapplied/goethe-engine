@@ -101,7 +101,8 @@ Writes `index.json` and `index.sig` into `--out` for the signed packs given with
 `structure` that variant's fingerprint, and `model.with` the drafters its speculative pairs name, each with its own source and files.
 With `--index F --sig F` (the current index) its entries for other pack files are kept, after it verifies, except those of each
 `--drop F` pack, and `--serial` must be above its own. A paired target is listed only on the arches its pack check passed, no variant on an arch
-whose pack check failed, and a variant only when its sources pin a revision; what is left out is named in the output (`left_out`), and a pack with nothing to list is refused. The index is verified before anything is written. Exit 1: a pack older than abi minor 2, weights without sha256, files of two
+whose pack check failed, and a variant only when its sources pin a revision; an entry carries its variant's `max_ctx` and `lanes`
+(`pack plan`) and, when pack check measured one on that arch, its widest TTFT cell (`ttft`); what is left out is named in the output (`left_out`), and a pack with nothing to list is refused. The index is verified before anything is written. Exit 1: a pack older than abi minor 2, weights without sha256, files of two
 formats in one variant, a current index that does not verify, a serial not above it.
 
 - `--pack F` (repeatable), `--serial N`, `--expires YYYY-MM-DDTHH:MM:SSZ`, `--key PEM`, `--out DIR` (all required), `--index F --sig F`
@@ -213,7 +214,9 @@ as a cold one, greedy and with each seed, and that the turn hit a snapshot at al
 `spec_caps.round_step` has its sampled rounds chained, so the seed check proves those too. From pack ABI minor 5 each checked target
 bucket's declarations are claims too: every `invariant_over` value is proved on a handle of that bucket (`batch` by the batch check,
 `chunk` by the 16-token chunk check, `restore` by the restored turn, for a target alone through its prefix cache, `chained_rounds` by
-the seed check), and `spec_caps.max_beam` above 1, `checkpoints` `block`, or `checkpoints` `turn` without a restore proof fail. Records
+the seed check), and `spec_caps.max_beam` above 1, `checkpoints` `block`, or `checkpoints` `turn` without a restore proof fail. For
+each target bucket alone with `lanes` B > 1 it measures, and never fails on, a TTFT cell: B new prompts admitted in one step against
+B single prefills, recorded as `ttft` per bucket (`lanes`, `serial_ms`, `batch_ms` and `gain`, their ratio). Records
 the result per arch in `FILE.check.json`, bound to the manifest's sha256 (a run on another arch's device adds that arch). `index build`
 lists a paired target (from minor 5 any target) only on arches with a passing record, and no variant on an arch whose record failed.
 Prints `{"pairs", "targets", "failures", "proved"}` (`proved`: per bucket the `invariant_over` values whose proof passed); exit 1 when

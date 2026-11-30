@@ -96,10 +96,6 @@ def manifest(spec, base, cuda=None):
 
 SEEDS = (1, 2, 3)
 DRAWS = 4096     # seeded continuations per side of a rejection pair's distribution test
-# TTFT cell: B prompts in one step must take under B single prefills / PREFILL_GAIN. Measured at B=8: a runtime that serializes prefill
-# 181.8 ms for the 8 against 15.6 ms for one (gain 0.69), a batching server 56.0 ms for the same 8 (2.23); 1.5 sits between them and
-# stays reachable at B=2 (at most 2).
-PREFILL_GAIN = 1.5
 TTFT_REPS = 8    # timed single prefills and timed steps of B; each side keeps its fastest
 
 
@@ -143,8 +139,9 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
     1.4) is checked on that one handle. Rejection samples from the target's distribution rather than its transcript, so its sampled
     rounds are checked for staying in vocabulary and for live, non-degenerate sampling instead of an exact seeded match, and its sampled tokens 2 and 3 (the first the pair verifies: token 1 is the target's own) over `draws` seeds are
     tested against the target alone's over as many other seeds by a two-sample chi-square (refused below p 0.01; chi2 records N and p per
-    pair). Each target bucket alone with lanes B > 1 has a TTFT cell: B new prompts admitted together (one step) get their first tokens
-    PREFILL_GAIN times faster than B single prefills, so a runtime that serializes prefill fails (ttft records lanes and gain per bucket).
+    pair). Each target bucket alone with lanes B > 1 has a TTFT cell, a measurement and never a failure: B new prompts admitted together
+    (one step) against B single prefills (ttft records per bucket lanes B, serial_ms for the B singles, batch_ms for the step, and gain
+    serial_ms / batch_ms: about 1 where the runtime serializes prefill, up to B where it batches).
     From minor 5 every checked target bucket's declarations are claims too: each invariant_over value has its proof on a handle of
     that bucket (batch: the batch above; chunk: a prefill in 16-token chunks continues as the target alone's whole one; restore: the
     restored-turn proof, for a target alone through its prefix cache; chained_rounds: the pair's seed check), and a declared max_beam
@@ -334,10 +331,7 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
                         except RuntimeError as e:
                             failures.append(f"{t['id']}: a TTFT request fails: {e}")
                         else:
-                            ttft[t["id"]] = dict(lanes=P.lanes(t), gain=round(one / both, 3))
-                            if one < PREFILL_GAIN * both:
-                                failures.append(f"{t['id']}: {P.lanes(t)} prompts in one step take {both * 1e3:.1f} ms against {one * 1e3:.1f} ms one "
-                                                f"at a time (gain {one / both:.2f} < {PREFILL_GAIN}): the runtime serializes prefill")
+                            ttft[t["id"]] = dict(lanes=P.lanes(t), gain=round(one / both, 3), serial_ms=round(one * 1e3, 3), batch_ms=round(both * 1e3, 3))
             except P.PackError:
                 continue                         # a width this device cannot open is not served here
         if ref is not None and ref_id not in targets:

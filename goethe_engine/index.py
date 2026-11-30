@@ -13,7 +13,10 @@ index.json (signed by index.sig, sign.py scheme, detached over the exact bytes):
                 "file": "<model>.gcpack",                             # the asset name (ASCII slug), one file per model
                 "manifest_sha256": hex,                               # sha256 of the pack's manifest bytes: what `sig` signs (with the
                 "sig": {gc-sig-1 object},                             #   domain prefix of pack.py) and what a range fetch is checked against
-                "size": int bytes of the file, "min_engine": "MAJOR.MINOR.PATCH"}]}
+                "size": int bytes of the file, "min_engine": "MAJOR.MINOR.PATCH",
+                "max_ctx": int, "lanes": int,                         # optional: pack plan's numbers for the variant
+                "ttft": {"lanes": int >= 2, "gain": number, "serial_ms": number, "batch_ms": number}}]}   # optional: pack check's widest
+                                                              #   TTFT cell of the variant on that arch (a measurement, never a gate)
 Unknown extra keys are ignored; any other "version" is refused."""
 import argparse
 import glob
@@ -84,6 +87,10 @@ def validate_entry(e, i):
     need(isinstance(e.get("size"), int) and e["size"] >= 0, f"{w}: size")
     vtuple(e.get("min_engine"), f"{w}: min_engine")
     need(all(e.get(k) is None or (isinstance(e[k], int) and e[k] >= 1) for k in ("max_ctx", "lanes")), f"{w}: max_ctx and lanes are integers >= 1")
+    t = e.get("ttft")
+    need(t is None or (isinstance(t, dict) and isinstance(t.get("lanes"), int) and t["lanes"] >= 2
+                       and all(type(t.get(k)) in (int, float) and t[k] >= 0 for k in ("gain", "serial_ms", "batch_ms"))),
+         f"{w}: ttft is {{lanes >= 2, gain, serial_ms, batch_ms}}")
 
 
 def verify(raw, sig, last_serial=0, now=None, trusted=None):
@@ -127,7 +134,8 @@ def entries(path, tier="base", min_engine=__version__, trusted=None, left=None, 
     being that variant's source, with the drafters its speculative pairs name under model.with. Left out, each named in left: a variant
     whose sources pin no revision (nothing a client could download), a paired target (from minor 5 any target) on an arch without a passing pack check (with
     untested, listed at tier "untested" instead, so a client can say so), any variant on an arch whose pack check failed. Each entry
-    carries its variant's max_ctx and lanes (pack plan), so a client sizes the model before it downloads the pack. A pack left with no entry is refused. O(variants x buckets)."""
+    carries its variant's max_ctx and lanes (pack plan), so a client sizes the model before it downloads the pack, and its widest TTFT
+    cell on that arch when pack check measured one (ttft). A pack left with no entry is refused. O(variants x buckets)."""
     f, _, _, size, raw, _, v = pack._open_signed(path, None, None, trusted)
     f.close()
     need(v == 3, f"{path}: pack {v}: this index lists pack 3")
@@ -161,9 +169,11 @@ def entries(path, tier="base", min_engine=__version__, trusted=None, left=None, 
             if c and c.get("engine"):   # a pack runs on the engine that checked it; an older one is a claim nothing proved
                 need(vtuple(min_engine, "--min-engine") >= vtuple(c["engine"], "pack check engine"),
                      f"{path}: --min-engine {min_engine} is below goethe-engine {c['engine']}, which ran its pack check on {arch}")
+            cells = [(c or {}).get("ttft", {}).get(b["id"]) for b in m["buckets"] if b["variant"] == vid and b["requires"]["arch"] == arch]
+            cells = [x for x in cells if x]
             out.append(dict(model=model, arch=arch, abi_major=3, runtime=m["runtime"], tier=tier if checked else "untested", file=os.path.basename(path),
                             manifest_sha256=hashlib.sha256(raw).hexdigest(), sig=sig, size=size, min_engine=min_engine,
-                            max_ctx=plan[vid]["max_ctx"], lanes=plan[vid]["lanes"]))
+                            max_ctx=plan[vid]["max_ctx"], lanes=plan[vid]["lanes"], **({"ttft": max(cells, key=lambda x: x["lanes"])} if cells else {})))
     need(out, f"{path}: nothing to list ({'; '.join(left)}): pin the sources' revisions, or run pack check on a device of an arch")
     return out
 
