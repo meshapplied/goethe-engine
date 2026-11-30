@@ -100,6 +100,7 @@ SEEDS = (1, 2, 3)
 DRAWS = 4096     # seeded continuations per side of a rejection pair's distribution test
 TTFT_REPS = 8    # timed single prefills and timed steps of B; each side keeps its fastest
 DECODE = (16, 3)   # decode cell: tokens per request after its first, runs per side; each side keeps its fastest
+HIT = 8          # tokens per request of the prefix-hit proof: B = 8 of them fit beside their shared prefix in a small pool at once
 
 
 def chi2_sf(x, k):
@@ -139,7 +140,9 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
     for a batched pair with lanes > 1, a concurrent multi-sequence sampled batch matches each sequence's target-alone output); at
     greedy (T=0) every pair, one sequence and a batch, matches its target alone bit for bit; a pair that declares state_restore continues
     a restored turn, after another conversation ran on the handle, as a cold one (greedy and each seed), and fails when that turn hit no
-    snapshot. Each acceptance rule the handle serves per request (backend.accepts, its default first; one where its runtime predates gc ABI
+    snapshot. At invariant numerics, on every such handle (a target alone, each batch width, each pair) that keeps a prefix cache, a
+    request that hits a cached prefix of whole blocks continues as the same request cold, greedy and each seed, at B=1 and at B =
+    min(8, lanes) sharing that prefix. Each acceptance rule the handle serves per request (backend.accepts, its default first; one where its runtime predates gc ABI
     1.4) is checked on that one handle. Rejection samples from the target's distribution rather than its transcript, so its sampled
     rounds are checked for staying in vocabulary and for live, non-degenerate sampling instead of an exact seeded match, and its sampled tokens 2 and 3 (the first the pair verifies: token 1 is the target's own) over `draws` seeds are
     tested against the target alone's over as many other seeds by a two-sample chi-square (refused below p 0.01; chi2 records N and p per
@@ -246,6 +249,26 @@ def _check(model, drafter, n, draws):
             failures.append(f"{bid}: a shared-prefix request fails: {e}")
         else:
             prefix[bid] = dict(lanes=lanes, gain=round(cold / hit[0], 3), cold_ms=round(cold * 1e3, 3), hit_ms=round(hit[0] * 1e3, 3), shared=hit[1])
+    def hit(mo, bid, lanes):   # at B=1 and B=min(8, lanes), prompts behind one cached prefix continue as they do cold (greedy, each seed)
+        v, bs, seeds = mo.backend.vocab_size - 2, mo.backend.geometry.block_size, (None,) + SEEDS
+        k = min(64, mo.backend.geometry.num_blocks * bs // 8, (mo.runner.cfg.max_model_len - HIT - 2) // 2) // bs * bs   # whole blocks only
+        if not mo.runner.cfg.prefix_cache or not k:   # no block a prompt can share (a snapshot is restored at a turn's end: the turn proof)
+            return
+        shared = [1 + (i * 131 + 7) % v for i in range(k)]
+        for b in dict.fromkeys((1, min(8, lanes))):
+            items = [shared + [1 + (i * 7 + 3) % v, 1 + (i * 11 + 5) % v] for i in range(b)]
+            run = lambda m, s: batch_run(m, [(p, s) for p in items], 1.0 if s else 0.0, max_tokens=HIT)
+            try:
+                warm = mo.with_config(None)
+                batch_run(warm, [(shared, None)], 0.0, max_tokens=1)   # caches the prefix
+                got = [run(warm, s) for s in seeds]
+                want = [run(mo.with_config(dict(prefix_cache=False)), s) for s in seeds]
+            except RuntimeError as e:
+                failures.append(f"{bid}: a request behind a cached prefix fails (B={b}): {e}")
+                continue
+            if got != want:
+                s = seeds[[x == y for x, y in zip(got, want)].index(False)]
+                failures.append(f"{bid}: a request that hits a cached prefix continues unlike it cold (B={b}, {f'seed {s}' if s else 'greedy'})")
     def rate(mo, k):   # greedy tokens/s of k requests decoding together once each has its first token, the fastest of DECODE[1] runs
         v, r, best = mo.backend.vocab_size - 2, mo.runner, 0.0
         for rep in range(DECODE[1]):
@@ -371,6 +394,8 @@ def _check(model, drafter, n, draws):
                     if mo.backend.max_seqs == P.lanes(b) > 1:
                         cell(mo, b["id"], P.lanes(b))
                         share(mo, b["id"], P.lanes(b))
+                    if numerics == "invariant":
+                        hit(mo, b["id"], P.lanes(b))
                     # exact only where prefill is chunk invariant
                     restored = turn(mo) if numerics == "invariant" and mo.backend.caps["state_restore"] else None
                 if restored:
@@ -406,6 +431,7 @@ def _check(model, drafter, n, draws):
                     whole = mo.with_config(dict(prefix_cache=False, max_num_batched_tokens=4096))
                     wref = {x: runs(whole, list(x), (None, 1)) for x in {x for x, _ in chunked.values()}}
                     warm = ckpt(mo, ref_id)
+                    hit(mo, ref_id, 1)
             if warm:
                 cold(ref_id, None, 1, warm)
         except P.PackError:
@@ -447,6 +473,7 @@ def _check(model, drafter, n, draws):
                         if "chunk" in t.get("invariant_over", ()):
                             chunk(mo, t["id"], long)
                         warm = ckpt(mo, t["id"])
+                        hit(mo, t["id"], P.lanes(t))
                 if warm:
                     cold(t["id"], None, w, warm)
             except P.PackError:
@@ -535,7 +562,7 @@ def _check(model, drafter, n, draws):
             failures.append(f"{bid}: declares {', '.join(miss)}, which no pack check proof ran for on this device")
     P.need(targets, "this device serves none of the pack's target buckets: nothing to check")
     P.need(pairs or drafter is None, "this device serves none of the pack's speculative pairs: nothing to check")
-    return dict(arch=arch, pairs=pairs, targets=targets, failures=failures, proved={k: sorted(x for x, ok in v.items() if ok) for k, v in sorted(proof.items())},
+    return dict(arch=arch, pairs=pairs, targets=targets, failures=list(dict.fromkeys(failures)), proved={k: sorted(x for x, ok in v.items() if ok) for k, v in sorted(proof.items())},
                 **({"chi2": chi2} if chi2 else {}), **({"ttft": ttft} if ttft else {}), **({"decode": decode} if decode else {}),
                 **({"prefix": prefix} if prefix else {}))
 

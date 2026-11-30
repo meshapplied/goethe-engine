@@ -34,6 +34,7 @@ typedef struct {
   int has_last;
   int used;
   int after_chunk;   /* its last item was a prompt chunk that wanted no row */
+  int hit;           /* its first item started on rows it did not write: a prefix cache hit */
 } seqent;
 
 typedef struct {
@@ -467,6 +468,7 @@ static int exec_step(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
     const item_view *w = &iv[i];
     seqent *e = seq_of(h, w->sid, 1);
     if (!e) return fail(h, GC_E_STATE, "no free slot");
+    if (!e->nb) e->hit = w->pos > 0;
     free(e->blocks);
     e->nb = w->n_blocks;
     e->blocks = malloc(w->n_blocks * 4);
@@ -513,6 +515,7 @@ static int exec_step(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
         if (getenv("GCK_MOCK_TAIL_SKEW") && tail) hh ^= 1;   /* a 1-token last chunk read wrong */
         if (getenv("GCK_MOCK_EDGE_SKEW") && w->n_tokens > 1 && w->n_tokens <= BSZ && w->pos && w->pos % BSZ == 0)
           hh ^= 2;   /* a last chunk of at most one block that starts on a block boundary read wrong */
+        if (getenv("GCK_MOCK_HIT_SKEW") && e->hit) hh ^= 4;   /* a sequence that starts on cached rows reads them wrong */
         for (int v = 0; v < VOCAB; v++) lg[v] = rowv(hh, v);
         if (force_nan) lg[0] = NAN;
         if (dev_tok) {
