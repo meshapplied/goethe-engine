@@ -331,3 +331,39 @@ def test_a_minor_5_pack_without_pairs_is_listed_only_where_its_check_passed(tmp_
         I.entries(pack, trusted=(key.kid,))
     attest(pack)
     assert [e["arch"] for e in I.entries(pack, trusted=(key.kid,))] == ["sm_120a"]
+
+
+@pytest.mark.parametrize("spec,env,caps", [(True, {"GCK_MOCK_SPEC": "sample", "GCK_MOCK_SPEC_STATE": "1"}, dict(state_restore=True, checkpoints="turn")),
+                                           (False, {}, dict(checkpoints="turn"))])
+def test_pack_check_opens_the_pack_once_per_drafter_numerics_and_lanes(tmp_path, key, mocklib, monkeypatch, capsys, spec, env, caps):
+    """Each open costs device seconds: the chunk and restore proofs reuse the handle their (drafter, numerics, B) opened, and a pack
+    without tolerance buckets gets no tolerance pass (it would open the same buckets again)."""
+    from goethe_engine import api
+    seen, init = [], api.Model.__init__
+    monkeypatch.setattr(api.Model, "__init__", lambda self, *a, **k: seen.append((k["drafter"], k["numerics"], k["B"])) or init(self, *a, **k))
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    pack, w, dw = day_one_pack(tmp_path, key, mocklib, spec=spec, **caps)
+    r = B.check(pack, w, dw if spec else None, trusted=(key.kid,), sku="mock")
+    assert not r["failures"] and len(seen) == len(set(seen)) and {x[1] for x in seen} == {"invariant"} and f"opened the pack {len(seen)} times" in capsys.readouterr().err, seen
+
+
+def test_pack_check_reopens_a_handle_a_proof_left_with_a_request_in_flight(monkeypatch):
+    from goethe_engine import api
+    opened = []
+
+    class Handle:
+        def __init__(self, *a, **k):
+            opened.append(k["B"])
+            self.runner, self.busy = self, False
+        has_work = lambda self: self.busy
+        with_config = lambda self, config: self
+        __exit__ = lambda self, *a: None
+    monkeypatch.setattr(api, "Model", Handle)
+    with B.handles("p", "w", None, None) as model:
+        with model(None, "invariant") as mo:
+            mo.busy = True   # a failed proof's requests stay queued on this handle's runner
+        for _ in range(2):
+            with model(None, "invariant"):
+                pass
+    assert opened == [1, 1]
