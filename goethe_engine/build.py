@@ -18,6 +18,7 @@ import os
 import re
 import subprocess
 import time
+from dataclasses import replace
 
 from . import __version__, pack as P, structure
 
@@ -138,9 +139,9 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
     for a batched pair with lanes > 1, a concurrent multi-sequence sampled batch matches each sequence's target-alone output); at
     greedy (T=0) every pair, one sequence and a batch, matches its target alone bit for bit; a pair that declares state_restore continues
     a restored turn, after another conversation ran on the handle, as a cold one (greedy and each seed), and fails when that turn hit no
-    snapshot. A tolerance pair with spec_caps.default_accept "rejection" samples from the target's distribution rather than its transcript,
-    so its sampled (T=1) rounds are checked for staying in vocabulary and for live, non-degenerate sampling instead of an exact seeded
-    match, and its sampled tokens 2 and 3 (the first the pair verifies: token 1 is the target's own) over `draws` seeds are
+    snapshot. Each acceptance rule the handle serves per request (backend.accepts, its default first; one where its runtime predates gc ABI
+    1.4) is checked on that one handle. Rejection samples from the target's distribution rather than its transcript, so its sampled
+    rounds are checked for staying in vocabulary and for live, non-degenerate sampling instead of an exact seeded match, and its sampled tokens 2 and 3 (the first the pair verifies: token 1 is the target's own) over `draws` seeds are
     tested against the target alone's over as many other seeds by a two-sample chi-square (refused below p 0.01; chi2 records N and p per
     pair). Each target bucket alone with lanes B > 1 has a TTFT cell: B new prompts admitted together (one step) get their first tokens
     PREFILL_GAIN times faster than B single prefills, so a runtime that serializes prefill fails (ttft records lanes and gain per bucket).
@@ -154,24 +155,26 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
     pairs, targets, failures, arch, chi2, ttft = [], [], [], None, {}, {}
     proof, opened, by = {}, {}, {}   # bucket id -> {invariant_over value: passed}; -> (drafter, B) of its invariant handle; -> bucket
     model = lambda d, numerics, B=1, **cfg: Model(pack, weights, drafter=d, B=B, numerics=numerics, trusted=trusted, sku=sku, config=cfg or None)
-    def runs(mo, prompt, seeds=SEEDS):
-        return [mo.generate([prompt], n, temperature=1.0 if s else 0.0, seed=s)[0] for s in seeds]
+    def runs(mo, prompt, seeds=SEEDS, accept=None):
+        return [batch_run(mo, [(prompt, s)], 1.0 if s else 0.0, accept=accept)[0] for s in seeds]
     def batch_items(vocab, nb):
         m = max(2, min(16, vocab - 2))
         return [([1 + (i * 7 + j) % m for j in range(6 + i)], i + 1) for i in range(nb)]
-    def batch_run(mo, items, temperature=1.0, max_tokens=n):
+    def batch_run(mo, items, temperature=1.0, max_tokens=n, accept=None):   # accept: the request's acceptance rule (None: the handle's default)
         r, out = mo.runner, {}
         for i, (p, s) in enumerate(items):
-            r.add_request(i, list(p), mo.sampling(max_tokens=max_tokens, temperature=temperature, seed=s))
+            sp = mo.sampling(max_tokens=max_tokens, temperature=temperature, seed=s)
+            r.add_request(i, list(p), sp if accept is None else replace(sp, accept=accept))
         while r.has_work():
             for o in r.step():
                 if o.finish_reason == "error":
                     raise RuntimeError(f"request {o.rid}: {o.error or 'error'}")
                 out.setdefault(o.rid, []).extend(o.token_ids)
         return [out.get(i, []) for i in range(len(items))]
-    def paths(mo, seeds):   # tokens 2 and 3 of each seeded T=1 continuation, queued a few lane widths at a time (a bounded waiting queue)
+    def paths(mo, seeds, accept=None):   # tokens 2 and 3 of each seeded T=1 continuation, queued a few lane widths at a time (a bounded queue)
         c, seeds = 4 * max(1, mo.backend.max_seqs), list(seeds)
-        return [tuple(x[1:3]) for i in range(0, len(seeds), c) for x in batch_run(mo, [(list(range(1, 9)), s) for s in seeds[i:i + c]], max_tokens=3)]
+        return [tuple(x[1:3]) for i in range(0, len(seeds), c)
+                for x in batch_run(mo, [(list(range(1, 9)), s) for s in seeds[i:i + c]], max_tokens=3, accept=accept)]
     def first_tokens(mo, prompts):   # wall seconds until each prompt has its first token, all admitted at once
         r, t = mo.runner, time.perf_counter()
         for i, p in enumerate(prompts):
@@ -230,25 +233,17 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
                         bs.extend(wide)
                     if b["id"] in pairs or any(r[0] == b["id"] for r in spec_runs):
                         continue
-                    accept = (b.get("spec_caps") or {}).get("default_accept") or "exact"
-                    try:
-                        got = runs(mo, list(range(1, 9)))
-                    except RuntimeError as e:
-                        got = e
-                    bgot, bitems = None, None
-                    nb = min(P.lanes(b), 4)
+                    # every acceptance rule a request may pick on this handle (its default first) is proved on this one handle
+                    accepts = getattr(mo.backend, "accepts", None) or ((b.get("spec_caps") or {}).get("default_accept") or "exact",)
+                    nb, bitems = min(P.lanes(b), 4), None
                     if mo.backend.max_seqs != P.lanes(b):   # the engine schedules max_seqs sequences: exactly the lanes the manifest claims
                         failures.append(f"{b['id']}: the manifest's lanes is {P.lanes(b)}, the runtime serves max_seqs={mo.backend.max_seqs}")
                     elif nb > 1:
                         bitems = batch_items(mo.backend.vocab_size, nb)
-                        try:
-                            bgot = batch_run(mo, bitems)
-                        except RuntimeError as e:
-                            bgot = e
                     # a greedy (T=0) round keeps the target's argmax under either acceptance, so one sequence and a batch match the
                     # target alone bit for bit at T=0 too; rejection's T=1 rounds sample a distribution, not a transcript, so they are
                     # checked below for validity, live sampling and the distribution test, never for an exact match
-                    got0, bgot0, dist = None, None, None
+                    got0, bgot0 = None, None
                     try:
                         got0 = mo.generate([list(range(1, 9))], n, temperature=0.0, seed=None)[0]
                     except RuntimeError as e:
@@ -258,14 +253,26 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
                             bgot0 = batch_run(mo, [(p, None) for p, _ in bitems], temperature=0.0)
                         except RuntimeError as e:
                             bgot0 = e
-                    if accept == "rejection":
+                    for accept in accepts:
+                        ask = accept if len(accepts) > 1 else None   # one rule: the handle's own, asked by no request field
                         try:
-                            dist = paths(mo, range(1, draws + 1))
+                            got = runs(mo, list(range(1, 9)), accept=ask)
                         except RuntimeError as e:
-                            dist = e
+                            got = e
+                        bgot, dist = None, None
+                        if bitems is not None:
+                            try:
+                                bgot = batch_run(mo, bitems, accept=ask)
+                            except RuntimeError as e:
+                                bgot = e
+                        if accept == "rejection":
+                            try:
+                                dist = paths(mo, range(1, draws + 1), ask)
+                            except RuntimeError as e:
+                                dist = e
+                        spec_runs.append((b["id"], got, bitems, bgot, accept, got0, bgot0, mo.backend.vocab_size, dist))
                     # exact only where prefill is chunk invariant
                     restored = turn(mo) if numerics == "invariant" and mo.backend.caps["state_restore"] else None
-                    spec_runs.append((b["id"], got, bitems, bgot, accept, got0, bgot0, mo.backend.vocab_size, dist))
                 if restored:
                     cold(b["id"], drafter, B, restored)
             except P.PackError:
@@ -359,18 +366,17 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
         if ref is None:
             continue
         for t, got, bitems, bgot, accept, got0, bgot0, vocab_size, dist in spec_runs:
-            if t in pairs:
-                continue
-            pairs.append(t)
-            if isinstance(got0, Exception):
-                failures.append(f"{t}: a greedy (T=0) request fails: {got0}")
-            elif got0 != ref0:
-                failures.append(f"{t}: greedy (T=0) output differs from its target alone's")
             bref0 = None if bgot0 is None else [ref_batch0[tuple(p_i)] for p_i, _ in bitems]
-            if isinstance(bgot0, Exception):
-                failures.append(f"{t}: a batched greedy (T=0) request fails: {bgot0}")
-            elif bgot0 != bref0:
-                failures.append(f"{t}: batched greedy (T=0) differs from target alone (B={len(bitems)}, item {[g == r for g, r in zip(bgot0, bref0)].index(False)})")
+            if t not in pairs:   # the greedy runs, once per handle, are checked with its first acceptance rule
+                pairs.append(t)
+                if isinstance(got0, Exception):
+                    failures.append(f"{t}: a greedy (T=0) request fails: {got0}")
+                elif got0 != ref0:
+                    failures.append(f"{t}: greedy (T=0) output differs from its target alone's")
+                if isinstance(bgot0, Exception):
+                    failures.append(f"{t}: a batched greedy (T=0) request fails: {bgot0}")
+                elif bgot0 != bref0:
+                    failures.append(f"{t}: batched greedy (T=0) differs from target alone (B={len(bitems)}, item {[g == r for g, r in zip(bgot0, bref0)].index(False)})")
             if accept == "rejection":
                 # probabilistic acceptance samples from the target's own distribution, not its transcript: T=1 rounds are checked only
                 # for staying in vocabulary, for sampling being live (distinct seeds differ) and for not collapsing where the target

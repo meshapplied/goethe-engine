@@ -19,7 +19,7 @@ class SamplingParams:
     n: int = 1
     grammar: tuple | None = None  # (kind, spec), see grammar.py
     priority: int = 0
-    accept: str = "exact"  # speculative acceptance at temperature > 0: exact (seeded sample match) | rejection
+    accept: str | None = None  # speculative acceptance at temperature > 0: exact (seeded sample match) | rejection; None: the backend's default
     # The host sampler's own parameters (processed(), _keep()): a request with any of them needs its logits on the host.
     min_p: float = 0.0  # keep tokens whose probability is at least min_p times the most likely one's
     repetition_penalty: float = 1.0  # on every token of the prompt and the output: a positive logit divided by it, a negative one multiplied
@@ -53,7 +53,7 @@ class SamplingParams:
             raise ValueError("n > 1 needs temperature > 0")
         if any(len(s) == 0 for s in self.stop_sequences):
             raise ValueError("empty stop sequence")
-        if self.accept not in ("exact", "rejection"):
+        if self.accept not in (None, "exact", "rejection"):
             raise ValueError("accept must be exact or rejection")
         if not 0 <= self.min_p <= 1:
             raise ValueError("min_p must be in [0, 1]")
