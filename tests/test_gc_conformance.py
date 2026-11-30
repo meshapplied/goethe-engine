@@ -19,25 +19,28 @@ from toypack import toy_pack
 REAL = os.environ.get("GC_CONF_PACK")
 
 
-@pytest.fixture
-def make(tmp_path, key, mocklib):
-    made = []
+@pytest.fixture(scope="module")
+def make(tmp_path_factory, key, mocklib, request):
+    """A backend per distinct (B, ctx, pool_blocks), shared by the module's tests: a real pack is opened once per shape, not once per
+    test (each open costs device seconds). Tests leave it as they found it (every sequence released, every toggle restored)."""
+    made = {}
 
     def factory(**kw):
-        if REAL:
-            be = GcBackend(REAL, os.environ["GC_CONF_WEIGHTS"].split(":"), sku=os.environ.get("GC_CONF_SKU"),
-                           contract=os.environ.get("GC_CONF_CONTRACT"),
-                           trusted=(os.environ["GC_CONF_KEYID"],) if "GC_CONF_KEYID" in os.environ else None,
-                           **{k: v for k, v in kw.items() if k in ("B", "ctx", "pool_blocks")})
-        else:
-            d = tmp_path / f"p{len(made)}"
-            d.mkdir()
-            pack, w, _ = toy_pack(str(d), key, mocklib)
-            be = GcBackend(pack, w, sku="mock", trusted=(key.kid,), **kw)
-        made.append(be)
-        return be
+        k = tuple(kw.get(x) for x in ("B", "ctx", "pool_blocks"))
+        if k not in made:
+            if REAL:
+                made[k] = GcBackend(REAL, os.environ["GC_CONF_WEIGHTS"].split(":"), sku=os.environ.get("GC_CONF_SKU"),
+                                    contract=os.environ.get("GC_CONF_CONTRACT"),
+                                    trusted=(os.environ["GC_CONF_KEYID"],) if "GC_CONF_KEYID" in os.environ else None, **kw)
+            else:
+                pack, w, _ = toy_pack(str(tmp_path_factory.mktemp("conf")), key, mocklib)
+                made[k] = GcBackend(pack, w, sku="mock", trusted=(key.kid,), **kw)
+        return made[k]
     yield factory
-    for b in made:
+    tr = request.config.pluginmanager.get_plugin("terminalreporter")   # absent in an xdist worker
+    if tr:
+        tr.write_line(f"conformance: {len(made)} opens of the pack, one per (B, ctx, pool_blocks): {sorted(made, key=str)}")
+    for b in made.values():
         b.close()
 
 
@@ -67,6 +70,11 @@ def test_abi_and_layout(make):
     lo = be.layout
     assert lo.vocab > 1 and lo.max_seqs >= 1 and lo.num_blocks >= 1 and lo.block_size >= 1 and lo.max_ctx >= lo.block_size
     assert be.geometry.dtype in ("f16", "fp8")
+
+
+def test_a_shape_opens_once(make):
+    """One open per (B, ctx, pool_blocks) for the module's tests, not one per test."""
+    assert make() is make()
 
 
 def test_batch_invariance_and_chunking(make):
@@ -159,6 +167,8 @@ def test_tree_verify_equals_chain_and_commit(make):
     be.commit(1, 4, [0, 2])                                  # keep a, c as rows 4, 5
     after_tree = step(1, 6, [a], None, 1)
     after_chain = step(2, 6, [a], None, 1)
+    be.release(1)
+    be.release(2)
     assert (after_tree == after_chain).all()
 
 
@@ -166,6 +176,7 @@ def test_errors_are_codes_not_crashes(make):
     be = make()
     with pytest.raises(RuntimeError, match="gc call failed"):
         be.step([Work(1, [1, 2], 0, [10_000], 1)])
+    be.release(1)
     be.release(999)   # unknown sid is not an error
 
 
@@ -423,15 +434,19 @@ def test_unsatisfiable_numerics_request_names_the_missing_capability(tmp_path, k
 
 
 @pytest.mark.skipif(bool(REAL), reason="the mock's flag")
-def test_bounded_state_pack_shares_no_prefix_by_block(make, monkeypatch):
+def test_bounded_state_pack_shares_no_prefix_by_block(make, tmp_path, key, mocklib, monkeypatch):
     be = make()
     assert not be.bounded and be.prefix_cache
     monkeypatch.setenv("GCK_MOCK_BOUNDED", "1")
-    b = make()
-    assert b.paged and b.bounded and b.state_pages == 0 and not b.prefix_cache   # the mock opens no snapshot slots
-    assert b.L.gc_state_save(b.h, 1, 0) == 0 and b.L.gc_state_restore(b.h, 0, 1) == 0
-    monkeypatch.delenv("GCK_MOCK_BOUNDED")
-    assert make().L.gc_state_save(b.h, 1, 0) != 0   # without the flag a library refuses
+    pack, w, _ = toy_pack(str(tmp_path), key, mocklib)   # a handle of its own: the flag is read at open
+    b = GcBackend(pack, w, sku="mock", trusted=(key.kid,))
+    try:
+        assert b.paged and b.bounded and b.state_pages == 0 and not b.prefix_cache   # the mock opens no snapshot slots
+        assert b.L.gc_state_save(b.h, 1, 0) == 0 and b.L.gc_state_restore(b.h, 0, 1) == 0
+        monkeypatch.delenv("GCK_MOCK_BOUNDED")
+        assert be.L.gc_state_save(b.h, 1, 0) != 0   # without the flag a library refuses
+    finally:
+        b.close()
 
 
 @pytest.mark.skipif(bool(REAL), reason="mock ABI 1.3 robustness: NaN fail-closed, state_restore+spec, preempt drain")
