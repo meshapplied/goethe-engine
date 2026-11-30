@@ -525,7 +525,7 @@ def _open_signed(path, sig, domain, trusted):
 
 
 def checks(path, manifest_sha256):
-    """{arch: {pairs, failures}} of PATH.check.json (pack check) for this manifest; {} when absent or of another manifest."""
+    """{arch: {pairs, targets, failures, ...}} of PATH.check.json (pack check) for this manifest; {} when absent or of another manifest."""
     try:
         r = json.loads(read_capped(path + ".check.json")) if os.path.lexists(path + ".check.json") else {}
     except ValueError:
@@ -1210,16 +1210,18 @@ runs (signature and manifest only: no blob, no weights, no model load) asks whet
 prints {"runs": true|false, "sku": the SKU it would run or null, "device": name, "sms": N, "why": the reason or null}: exit 0 runs, 3 not.
 build reads a pack SPEC (JSON, data only; goethe_engine/build.py) and writes the pack to --out, signed with --key when given; it prints
 {"manifest_sha256", "out", "variants", "buckets"}.
-check runs the signed pack's speculative pairs this device serves with --weights TARGET DRAFTER and records in PACK.check.json, per arch,
-whether the runtime serves exactly each pair's lanes and each samples at temperature 1 what its target alone samples (a tolerance pair
+check runs the signed pack's target alone with --weights TARGET (and the speculative pairs this device serves with --weights TARGET
+DRAFTER) and records in PACK.check.json, per arch, the targets and pairs it checked and their failures: the runtime serves at least each
+batch bucket's lanes, at invariant numerics a batch samples what each sequence alone samples and a chunked prefill continues as a whole one;
+the runtime serves exactly each pair's lanes and each samples at temperature 1 what its target alone samples (a tolerance pair
 that declares spec_caps.default_accept "rejection": greedy equals its target alone, sampling stays in the vocabulary and live, and its
-tokens 2-3 over 4096 seeds pass a chi-square test against the target alone's, recorded as chi2 {pair: {n, p}}); index build lists a pack's paired targets only on arches it passed;
-exit 0 passed, 1 failed.
+tokens 2-3 over 4096 seeds pass a chi-square test against the target alone's, recorded as chi2 {pair: {n, p}}); index build lists a pack's paired targets only on arches it passed,
+and no variant of an arch whose record failed; exit 0 passed, 1 failed.
 plan reads a PREFIX file and prints {"manifest_sha256", "variants": [{id, role, quant, source, files [{name, bytes}], max_ctx, runs, why}]}:
 what each variant downloads and whether the visible device runs it (runs null without a visible device); no weights needed.
 """)
     ap.add_argument("cmd", choices=("verify", "show", "need", "runs", "plan", "build", "sign", "check"))
-    ap.add_argument("--weights", nargs="+", help="check: the target model, then its drafter")
+    ap.add_argument("--weights", nargs="+", help="check: the target model, then its drafter (a pack with speculative pairs)")
     ap.add_argument("file")
     ap.add_argument("--sig")
     ap.add_argument("--store", help="pack 4 blob store directory (default $GOETHE_BLOB_STORE)")
@@ -1267,10 +1269,11 @@ def main(a):
             return
         if o.cmd == "check":
             from .build import check
-            need(o.weights and len(o.weights) == 2, "check takes --weights TARGET DRAFTER")
             with open(o.file, "rb") as f:
                 raw = read_container_v(f, os.path.getsize(o.file))[3]
-            r, rec = check(o.file, o.weights[0], o.weights[1], sku=o.sku), checks(o.file, hashlib.sha256(raw).hexdigest())
+            need(o.weights and len(o.weights) == 1 + bool(json.loads(raw).get("spec")),
+                 "check takes --weights TARGET DRAFTER for a pack with speculative pairs, else --weights TARGET")
+            r, rec = check(o.file, o.weights[0], o.weights[1] if len(o.weights) > 1 else None, sku=o.sku), checks(o.file, hashlib.sha256(raw).hexdigest())
             from . import __version__
             arch = r.pop("arch")
             rec[arch] = dict(r, engine=__version__)
