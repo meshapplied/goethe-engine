@@ -161,6 +161,7 @@ ref = [
     { name = "torch", version = "2.15.0+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "python_full_version >= '3.11'" },
 ]
 serve = [
+    { name = "jinja2" },
     { name = "transformers", version = "5.20.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "transformers", version = "5.23.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
 ]
@@ -178,6 +179,7 @@ worker = [
 
 [package.metadata]
 requires-dist = [
+    { name = "jinja2", marker = "extra == 'serve'", specifier = ">=3.1" },
     { name = "jsonschema", marker = "extra == 'test'" },
     { name = "numpy" },
     { name = "protobuf", marker = "extra == 'worker'", specifier = ">=4" },
