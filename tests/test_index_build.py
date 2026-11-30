@@ -236,6 +236,8 @@ def test_pack_check_proves_a_chunked_prefill_and_a_declared_restore(tmp_path, ke
     ({"GCK_MOCK_BATCH_SKEW": "1"}, None, "not batch invariant"),
     ({}, 128, "lanes is 128, the runtime serves max_seqs=64"),
     ({"GCK_MOCK_SERIAL_PREFILL": "1"}, None, None),   # a speed measurement, never a failure: listed with its low gain
+    ({"GCK_MOCK_DECODE_US": "2000"}, None, None),
+    ({"GCK_MOCK_DECODE_US": "2000", "GCK_MOCK_SERIAL_DECODE": "1"}, None, None),   # a serial decode loop: recorded, never a failure
 ])
 def test_pack_check_proves_a_pack_without_pairs_and_index_build_lists_it_only_when_it_passes(tmp_path, key, mocklib, monkeypatch, env, lanes, fails):
     for k, v in env.items():
@@ -259,12 +261,18 @@ def test_pack_check_proves_a_pack_without_pairs_and_index_build_lists_it_only_wh
     serial = "GCK_MOCK_SERIAL_PREFILL" in env
     assert lanes or sorted(r["ttft"]) == r["targets"] and all((x["gain"] < 1.5) == serial and x["gain"] == pytest.approx(x["serial_ms"] / x["batch_ms"], abs=0.01)
                                                               for x in r["ttft"].values()), r
+    # the decode cell: a decode step of 2 ms once per step (batched, gain about B) or once per sequence (a serial loop, gain about 1)
+    timed, serial = "GCK_MOCK_DECODE_US" in env, "GCK_MOCK_SERIAL_DECODE" in env
+    assert lanes or sorted(r["decode"]) == r["targets"] and all(x["lanes"] in (2, 8) and (not timed or (x["gain"] < 1.5) == serial)
+                                                                and x["gain"] == pytest.approx(x["batch_tok_s"] / x["one_tok_s"], abs=0.01)
+                                                                for x in r["decode"].values()), r
     if fails:
         with pytest.raises(I.IndexError_, match="q4 on sm_120a: no passing pack check"):
             I.entries(pack, trusted=(key.kid,), untested=True)
     else:
         es = I.entries(pack, trusted=(key.kid,))
-        assert [(e["arch"], e["tier"], e["ttft"]) for e in es] == [("sm_120a", "base", r["ttft"]["target.mock.K1.8.256"])], "the widest cell"
+        assert [(e["arch"], e["tier"], e["ttft"], e["decode"]) for e in es] == [("sm_120a", "base", r["ttft"]["target.mock.K1.8.256"],
+                                                                                 r["decode"]["target.mock.K1.8.256"])], "the widest cells"
         I.validate_entry(es[0], 0)
 
 

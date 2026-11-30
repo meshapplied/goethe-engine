@@ -194,6 +194,7 @@ def test_pack_check_verifies_batched_spec_pass_and_fail(monkeypatch):
     res_ok = B.check("toy.gcpack", "w", "d", n=8)
     assert res_ok["failures"] == []
     assert set(res_ok["pairs"]) == {"target.mock.K1.4v.256", "target.mock.K1.4b4v.256"}
+    assert [(k, x["lanes"]) for k, x in res_ok["decode"].items()] == [("target.mock.K1.4b4v.256", 4)], "a batched pair's decode cell"
 
     monkeypatch.setattr(api_mod, "Model", make_fake_model(corrupt_batch=True))
     res_bad = B.check("toy.gcpack", "w", "d", n=8)

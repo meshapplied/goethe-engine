@@ -1297,7 +1297,9 @@ build reads a pack SPEC (JSON, data only; goethe_engine/build.py) and writes the
 check runs the signed pack's target alone with --weights TARGET (and the speculative pairs this device serves with --weights TARGET
 DRAFTER) and records in PACK.check.json, per arch, the targets and pairs it checked and their failures: the runtime serves at least each
 batch bucket's lanes, at invariant numerics a batch samples what each sequence alone samples and a chunked prefill continues as a whole one
-(and, measured and never a failure, B new prompts in one step against B single prefills: ttft {bucket: {lanes, gain, serial_ms, batch_ms}});
+(and, measured and never a failure, B new prompts in one step against B single prefills: ttft {bucket: {lanes, gain, serial_ms, batch_ms}},
+and B requests decoding together against one, on that bucket's handle and on a pair's with lanes B > 1: decode {bucket: {lanes, gain,
+one_tok_s, batch_tok_s}});
 the runtime serves exactly each pair's lanes, each pair's greedy equals its target alone's (one sequence and a batch), and each samples at
 temperature 1 what its target alone samples, with every acceptance rule its handle serves per request (rejection: sampling stays in the vocabulary and live, and its
 tokens 2-3 over 4096 seeds pass a chi-square test against the target alone's, recorded as chi2 {pair: {n, p}}); from minor 5 each checked
