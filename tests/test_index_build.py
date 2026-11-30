@@ -271,13 +271,17 @@ def test_pack_check_proves_a_pack_without_pairs_and_index_build_lists_it_only_wh
     assert lanes or sorted(r["decode"]) == r["targets"] and all(x["lanes"] in (2, 8) and (not timed or (x["gain"] < 1.5) == serial)
                                                                 and x["gain"] == pytest.approx(x["batch_tok_s"] / x["one_tok_s"], abs=0.01)
                                                                 for x in r["decode"].values()), r
+    # the shared-prefix cell: B prompts behind one cached prefix, every one a hit of its whole blocks (the mock's are 4 rows)
+    assert lanes or sorted(r["prefix"]) == r["targets"] and all(x["shared"] >= 8 and x["shared"] % 4 == 0
+                                                                and x["gain"] == pytest.approx(x["cold_ms"] / x["hit_ms"], abs=0.01)
+                                                                for x in r["prefix"].values()), r
     if fails:
         with pytest.raises(I.IndexError_, match="q4 on sm_120a: no passing pack check"):
             I.entries(pack, trusted=(key.kid,), untested=True)
     else:
         es = I.entries(pack, trusted=(key.kid,))
-        assert [(e["arch"], e["tier"], e["ttft"], e["decode"]) for e in es] == [("sm_120a", "base", r["ttft"]["target.mock.K1.8.256"],
-                                                                                 r["decode"]["target.mock.K1.8.256"])], "the widest cells"
+        assert [(e["arch"], e["tier"], e["ttft"], e["decode"], e["prefix"]) for e in es] == [
+            ("sm_120a", "base", r["ttft"]["target.mock.K1.8.256"], r["decode"]["target.mock.K1.8.256"], r["prefix"]["target.mock.K1.8.256"])], "the widest cells"
         I.validate_entry(es[0], 0)
 
 
