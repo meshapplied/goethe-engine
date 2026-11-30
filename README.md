@@ -203,12 +203,13 @@ pack built and signed with one key is re-signed with another without a rebuild. 
 Runs, on the visible device, the target of a signed pack alone, with or without speculative pairs: its runtime serves at least each
 batch bucket's `lanes` (its `max_seqs`) and, at invariant numerics, a concurrent seeded batch of a bucket's `lanes` samples what each
 sequence samples alone. Then it runs each speculative pair the loader serves (per numerics tier) at temperature 1 with seeds 1, 2
-and 3: a pair passes when its runtime serves exactly the target bucket's `lanes` (its `max_seqs`), each seed samples what its target alone
-samples and the seeds differ (a tolerance pair that declares `spec_caps.default_accept` `rejection`: greedy equals its target alone,
-sampling stays in the vocabulary and live, and its sampled tokens 2-3 over 4096 seeds are distributed as the target alone's by a
+and 3, and greedy: a pair passes when its runtime serves exactly the target bucket's `lanes` (its `max_seqs`), greedy equals its target
+alone (one sequence and, for `lanes` > 1, a batch), each seed samples what its target alone
+samples and the seeds differ (a tolerance pair that declares `spec_caps.default_accept` `rejection`: sampling stays in the vocabulary and live, and its sampled tokens 2-3 over 4096 seeds are distributed as the target alone's by a
 two-sample chi-square at p 0.01, recorded with N and p as `chi2`). It also proves, at invariant numerics,
 that a prompt continues the same prefilled whole and in 16-token chunks, and, for an invariant pair whose bucket declares `spec_caps.state_restore`,
-that a turn restored from its snapshot (after the turn before ran on past it) continues as a cold one. A pair whose bucket declares
+that a turn restored from its snapshot (after the turn before ran on past it and another conversation ran on the handle) continues
+as a cold one, greedy and with each seed, and that the turn hit a snapshot at all. A pair whose bucket declares
 `spec_caps.round_step` has its sampled rounds chained, so the seed check proves those too. From pack ABI minor 5 each checked target
 bucket's declarations are claims too: every `invariant_over` value is proved on a handle of that bucket (`batch` by the batch check,
 `chunk` by the 16-token chunk check, `restore` by the restored turn, for a target alone through its prefix cache, `chained_rounds` by

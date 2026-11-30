@@ -15,7 +15,7 @@ from toypack import DRAFT, TARGET, gguf
 class FakeBatchedSpecBackend:
     """Deterministic toy batched-spec backend emitting 1..spec_width tokens per stream from (sid, pos, seed)."""
 
-    def __init__(self, *, max_seqs=4, spec_width=4, num_blocks=64, block_size=4, vocab=64, corrupt_batch=False):
+    def __init__(self, *, max_seqs=4, spec_width=4, num_blocks=64, block_size=4, vocab=64, corrupt_batch=False, corrupt_greedy=0):
         self.vocab_size, self.max_seqs, self.max_len = vocab, max_seqs, 256
         self.spec_width = spec_width
         self.paged, self.bounded, self.state_pages = True, False, 0
@@ -24,7 +24,7 @@ class FakeBatchedSpecBackend:
         self.geometry = KVGeometry(block_size, num_blocks, 1, 1, 4, "f16")
         self.caps = dict(verify=spec_width, tree=False, taps={}, recurrent=None, logits=False,
                          round="walk", drafters=None, state_restore=False, round_step=False)
-        self.corrupt_batch = corrupt_batch
+        self.corrupt_batch, self.corrupt_greedy = corrupt_batch, corrupt_greedy   # corrupt_greedy: greedy rounds of a step of at least this many
         self.step_sizes = []
         self.seen_block_caps = []
 
@@ -44,7 +44,7 @@ class FakeBatchedSpecBackend:
                 # Emit deterministic variable accepted count in 1..spec_width per stream
                 k = 1 + ((w.pos + int(w.sid)) % self.spec_width)
                 toks = [self._tok(w.pos + j, w.seed, w.temperature) for j in range(k)]
-                if self.corrupt_batch and len(work) > 1:
+                if (self.corrupt_batch and len(work) > 1) or (w.temperature == 0 and len(work) >= self.corrupt_greedy > 0):
                     toks[0] = (toks[0] % (self.vocab_size - 2)) + 1
                 out.append(toks)
             elif w.want:
@@ -139,7 +139,7 @@ def test_pair_selection_fit_and_flat_pack_for_batched_spec(tmp_path, key, mockli
 
 
 def test_pack_check_verifies_batched_spec_pass_and_fail(monkeypatch):
-    def make_fake_model(corrupt_batch, seqs=4, **typed):
+    def make_fake_model(corrupt_batch, seqs=4, corrupt_greedy=0, **typed):
         b1 = dict(id="target.mock.K1.4v.256", role="target", contract="K1", sku="mock", ncol=4, batch=False, maxctx=256,
                   determinism="batch_invariant", act="a8", kv="f16", requires=dict(arch="sm_120a"), spec_caps=dict(state_restore=False))
         b4 = dict(id="target.mock.K1.4b4v.256", role="target", contract="K1", sku="mock", ncol=4, batch=True, maxctx=256,
@@ -164,7 +164,7 @@ def test_pack_check_verifies_batched_spec_pass_and_fail(monkeypatch):
                 b = (b4 if B > 1 else b1) if is_spec else b1
                 be = FakeBatchedSpecBackend(max_seqs=seqs if (is_spec and B > 1) else 1,
                                             spec_width=4 if is_spec else 0,
-                                            corrupt_batch=corrupt_batch and is_spec and B > 1)
+                                            corrupt_batch=corrupt_batch and is_spec and B > 1, corrupt_greedy=corrupt_greedy if is_spec else 0)
                 be.spec = is_spec
                 be.bucket = b
                 be.m = manifest
@@ -203,6 +203,11 @@ def test_pack_check_verifies_batched_spec_pass_and_fail(monkeypatch):
     monkeypatch.setattr(api_mod, "Model", make_fake_model(corrupt_batch=False, seqs=2))
     res_seqs = B.check("toy.gcpack", "w", "d", n=8)
     assert any("lanes is 4, the runtime serves max_seqs=2" in f for f in res_seqs["failures"]), res_seqs
+    # greedy rounds are checked too (sampled seeds alone once passed a greedy-only failure): one sequence, and a batch
+    for at, want in ((1, "target.mock.K1.4v.256: greedy (T=0) output differs"), (2, "target.mock.K1.4b4v.256: batched greedy (T=0) differs")):
+        monkeypatch.setattr(api_mod, "Model", make_fake_model(corrupt_batch=False, corrupt_greedy=at))
+        r = B.check("toy.gcpack", "w", "d", n=8)
+        assert any(want in f for f in r["failures"]) and not any("seeded sample differs" in f or "batched sample" in f for f in r["failures"]), r
 
 
 def test_pack_fit_batched_spec_counts_target_slots_and_combined_kv():

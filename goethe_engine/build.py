@@ -135,11 +135,12 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
     a concurrent seeded batch of a bucket's lanes samples what each sequence alone samples and a prompt continues the same whole and
     chunked; targets lists the target buckets so checked. A speculative pair the loader serves (per numerics) runs on a runtime that serves
     exactly its target's lanes (max_seqs), samples at temperature 1 what its target alone samples, seed by seed, and the seeds differ (and
-    for a batched pair with lanes > 1, a concurrent multi-sequence sampled batch matches each sequence's target-alone output); a pair that
-    declares state_restore continues a restored turn as a cold one. A tolerance pair with spec_caps.default_accept "rejection" samples
-    from the target's distribution rather than its transcript, so it is checked differently: greedy (T=0) still has to match the target
-    alone bit for bit, and sampled (T=1) rounds are checked for staying in vocabulary and for live, non-degenerate sampling instead of an
-    exact seeded match, and its sampled tokens 2 and 3 (the first the pair verifies: token 1 is the target's own) over `draws` seeds are
+    for a batched pair with lanes > 1, a concurrent multi-sequence sampled batch matches each sequence's target-alone output); at
+    greedy (T=0) every pair, one sequence and a batch, matches its target alone bit for bit; a pair that declares state_restore continues
+    a restored turn, after another conversation ran on the handle, as a cold one (greedy and each seed), and fails when that turn hit no
+    snapshot. A tolerance pair with spec_caps.default_accept "rejection" samples from the target's distribution rather than its transcript,
+    so its sampled (T=1) rounds are checked for staying in vocabulary and for live, non-degenerate sampling instead of an exact seeded
+    match, and its sampled tokens 2 and 3 (the first the pair verifies: token 1 is the target's own) over `draws` seeds are
     tested against the target alone's over as many other seeds by a two-sample chi-square (refused below p 0.01; chi2 records N and p per
     pair). Each target bucket alone with lanes B > 1 has a TTFT cell: B new prompts admitted together (one step) get their first tokens
     PREFILL_GAIN times faster than B single prefills, so a runtime that serializes prefill fails (ttft records lanes and gain per bucket).
@@ -188,16 +189,22 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
         return one, min(first_tokens(mo, [new() for _ in range(lanes)]) for _ in range(TTFT_REPS))
     def prompt(mo, k):   # k varied ids inside the vocabulary and the handle's room for n more tokens
         return [1 + (i * 131 + 7) % (mo.backend.vocab_size - 2) for i in range(min(k, (mo.backend.max_len - 2 * n) // 2))]
-    def turn(mo):   # turn 1 runs on past its snapshot; turn 2 (turn 1 + 16 tokens) restores it on this warm handle
-        t1 = prompt(mo, 512)
+    def turn(mo):   # turn 1 runs on past its snapshot, another conversation runs on the slot, then turn 2 (turn 1 + 16 tokens) restores turn 1
+        t1, r = prompt(mo, 512), mo.runner
+        t2, other = t1 + t1[:16], [1 + (x * 5 + 3) % (mo.backend.vocab_size - 2) for x in t1]
         try:
             mo.generate([t1], 2 * n, temperature=0.0)
-            return t1 + t1[:16], runs(mo, t1 + t1[:16], (None, 1))
+            mo.generate([other], 2 * n, temperature=0.0)
+            h = r.m["prefix_hit_tokens"]
+            got = runs(mo, t2, (None,))
+            if r.m["prefix_hit_tokens"] == h:
+                raise RuntimeError("turn 2 restored no snapshot after another conversation")
+            return t2, got + runs(mo, t2, SEEDS)
         except RuntimeError as e:
-            return t1 + t1[:16], e
+            return t2, e
     def cold(bid, d, B, warm):   # the restored turn continues as on a cold handle of its own (one model on the device at a time)
         with model(d, "invariant", B=B, prefix_cache=False) as c:
-            ok = not isinstance(warm[1], Exception) and warm[1] == runs(c, warm[0], (None, 1))
+            ok = not isinstance(warm[1], Exception) and warm[1] == runs(c, warm[0], (None,) + SEEDS)
         proof.setdefault(bid, {})["restore"] = ok
         if not ok:
             failures.append(f"{bid}: a turn restored from its snapshot continues unlike a cold one (state_restore)"
@@ -238,24 +245,24 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
                             bgot = batch_run(mo, bitems)
                         except RuntimeError as e:
                             bgot = e
-                    # rejection: a drafter's proposal is only ever kept as is or corrected to the target's own token, so a
-                    # T=0 greedy round must still match the target alone bit for bit; T=1 rounds sample a distribution, not
-                    # a transcript, so they are checked below for validity and for sampling being live, never for an exact match
+                    # a greedy (T=0) round keeps the target's argmax under either acceptance, so one sequence and a batch match the
+                    # target alone bit for bit at T=0 too; rejection's T=1 rounds sample a distribution, not a transcript, so they are
+                    # checked below for validity, live sampling and the distribution test, never for an exact match
                     got0, bgot0, dist = None, None, None
-                    if accept == "rejection":
+                    try:
+                        got0 = mo.generate([list(range(1, 9))], n, temperature=0.0, seed=None)[0]
+                    except RuntimeError as e:
+                        got0 = e
+                    if bitems is not None:
                         try:
-                            got0 = mo.generate([list(range(1, 9))], n, temperature=0.0, seed=None)[0]
+                            bgot0 = batch_run(mo, [(p, None) for p, _ in bitems], temperature=0.0)
                         except RuntimeError as e:
-                            got0 = e
+                            bgot0 = e
+                    if accept == "rejection":
                         try:
                             dist = paths(mo, range(1, draws + 1))
                         except RuntimeError as e:
                             dist = e
-                        if bitems is not None and not isinstance(bgot, Exception):
-                            try:
-                                bgot0 = batch_run(mo, [(p, None) for p, _ in bitems], temperature=0.0)
-                            except RuntimeError as e:
-                                bgot0 = e
                     # exact only where prefill is chunk invariant
                     restored = turn(mo) if numerics == "invariant" and mo.backend.caps["state_restore"] else None
                     spec_runs.append((b["id"], got, bitems, bgot, accept, got0, bgot0, mo.backend.vocab_size, dist))
@@ -280,11 +287,11 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
                 for p_i, s_i in base + [it for r in spec_runs for it in r[2] or []]:
                     if (tuple(p_i), s_i) not in ref_batch:
                         ref_batch[(tuple(p_i), s_i)] = mo.generate([p_i], n, temperature=1.0, seed=s_i)[0]
-                need0 = any(accept == "rejection" for _, _, _, _, accept, *_ in spec_runs)
-                ref0 = mo.generate([list(range(1, 9))], n, temperature=0.0, seed=None)[0] if need0 else None
-                ref_dist = paths(mo, range(draws + 1, 2 * draws + 1)) if need0 else None
-                for _, _, bitems, _, accept, *_ in spec_runs:
-                    for p_i, _ in (bitems or []) if accept == "rejection" else []:
+                ref0 = mo.generate([list(range(1, 9))], n, temperature=0.0, seed=None)[0] if spec_runs else None
+                need_d = any(accept == "rejection" for _, _, _, _, accept, *_ in spec_runs)
+                ref_dist = paths(mo, range(draws + 1, 2 * draws + 1)) if need_d else None
+                for _, _, bitems, *_ in spec_runs:
+                    for p_i, _ in bitems or []:
                         if tuple(p_i) not in ref_batch0:
                             ref_batch0[tuple(p_i)] = mo.generate([p_i], n, temperature=0.0, seed=None)[0]
         except P.PackError:
@@ -355,15 +362,19 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
             if t in pairs:
                 continue
             pairs.append(t)
+            if isinstance(got0, Exception):
+                failures.append(f"{t}: a greedy (T=0) request fails: {got0}")
+            elif got0 != ref0:
+                failures.append(f"{t}: greedy (T=0) output differs from its target alone's")
+            bref0 = None if bgot0 is None else [ref_batch0[tuple(p_i)] for p_i, _ in bitems]
+            if isinstance(bgot0, Exception):
+                failures.append(f"{t}: a batched greedy (T=0) request fails: {bgot0}")
+            elif bgot0 != bref0:
+                failures.append(f"{t}: batched greedy (T=0) differs from target alone (B={len(bitems)}, item {[g == r for g, r in zip(bgot0, bref0)].index(False)})")
             if accept == "rejection":
-                # probabilistic acceptance samples from the target's own distribution, not its transcript: T=0 greedy
-                # still has to pick the target's argmax (checked exactly), but T=1 rounds are checked only for staying
-                # in vocabulary, for sampling being live (distinct seeds differ) and for not collapsing where the
-                # target alone does not, never for matching a seeded transcript bit for bit
-                if isinstance(got0, Exception):
-                    failures.append(f"{t}: a greedy (T=0) request fails: {got0}")
-                elif got0 != ref0:
-                    failures.append(f"{t}: greedy (T=0) output differs from its target alone's (rejection sampling must stay exact at T=0)")
+                # probabilistic acceptance samples from the target's own distribution, not its transcript: T=1 rounds are checked only
+                # for staying in vocabulary, for sampling being live (distinct seeds differ) and for not collapsing where the target
+                # alone does not, never for matching a seeded transcript bit for bit
                 if isinstance(got, Exception):
                     failures.append(f"{t}: a sampled request fails: {got}")
                 else:
@@ -393,13 +404,6 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
                         bad = next((tid for seq in bgot for tid in seq if not (0 <= tid < vocab_size)), None)
                         if bad is not None:
                             failures.append(f"{t}: batched sampled output has out-of-vocab token id {bad} (B={len(bitems)})")
-                    if bgot0 is not None:
-                        bref0 = [ref_batch0[tuple(p_i)] for p_i, _ in bitems]
-                        if isinstance(bgot0, Exception):
-                            failures.append(f"{t}: a batched greedy (T=0) request fails: {bgot0}")
-                        elif bgot0 != bref0:
-                            bad_i = [g == r for g, r in zip(bgot0, bref0)].index(False)
-                            failures.append(f"{t}: batched greedy (T=0) differs from target alone (B={len(bitems)}, item {bad_i})")
                 continue
             if isinstance(got, Exception):
                 failures.append(f"{t}: a sampled request fails: {got}")
@@ -411,7 +415,7 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
                 proof.setdefault(t, {})["chained_rounds"] = got == ref
             if bitems is not None:
                 bref = [ref_batch[(tuple(p_i), s_i)] for p_i, s_i in bitems]
-                proof.setdefault(t, {})["batch"] = bgot == bref
+                proof.setdefault(t, {})["batch"] = bgot == bref and bgot0 == bref0
                 if isinstance(bgot, Exception):
                     failures.append(f"{t}: a batched sampled request (B={len(bitems)}) fails: {bgot}")
                 elif bgot != bref:

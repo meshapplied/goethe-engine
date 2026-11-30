@@ -52,8 +52,8 @@ struct gc_handle {
   int32_t *tok;
   int64_t *rpos;
   seqent seqs[MAXSEQ];
-  int32_t buf[SPECCTX], sbuf[2][SPECCTX];   /* sbuf: snapshot pages of the stream (GCK_MOCK_SPEC_STATE) */
-  uint32_t nbuf, rounds, snb[2];
+  int32_t buf[SPECCTX], sbuf[4][SPECCTX];   /* sbuf: snapshot pages of the stream (GCK_MOCK_SPEC_STATE) */
+  uint32_t nbuf, rounds, snb[4];
   async_slot q[MAX_Q];
   int q_head, q_tail, q_len;
   char err[256];
@@ -230,8 +230,8 @@ GC_API int gc_layout_get(gc_handle *h, gc_layout *o) {
     l.max_seqs = 1;
     l.max_ctx = SPECCTX;
     l.block_size = SPECCTX;
-    l.num_blocks = getenv("GCK_MOCK_SPEC_STATE") ? 2 : 1;
-    l.state_pages = getenv("GCK_MOCK_SPEC_STATE") ? 2 : 0;
+    l.num_blocks = getenv("GCK_MOCK_SPEC_STATE") ? 6 : 1;   /* room for a live turn beside two conversations' snapshots */
+    l.state_pages = getenv("GCK_MOCK_SPEC_STATE") ? (strcmp(getenv("GCK_MOCK_SPEC_STATE"), "2") ? 4 : 2) : 0;   /* "2": too few to keep a turn past another */
     l.spec_width = SPECW;
   } else {
     l.max_seqs = MAXSEQ;
@@ -590,7 +590,7 @@ GC_API int gc_copy_blocks(gc_handle *h, const uint32_t *src, const uint32_t *dst
 
 GC_API int gc_state_save(gc_handle *h, uint64_t sid, uint32_t snap) {
   (void)sid;
-  if (h && h->spec && getenv("GCK_MOCK_SPEC_STATE") && snap < 2) {
+  if (h && h->spec && getenv("GCK_MOCK_SPEC_STATE") && snap < 4) {
     memcpy(h->sbuf[snap], h->buf, h->nbuf * 4);
     h->snb[snap] = h->nbuf;
     return GC_OK;
@@ -600,8 +600,8 @@ GC_API int gc_state_save(gc_handle *h, uint64_t sid, uint32_t snap) {
 
 GC_API int gc_state_restore(gc_handle *h, uint32_t snap, uint64_t sid) {
   (void)sid;
-  if (h && h->spec && getenv("GCK_MOCK_SPEC_STATE") && snap < 2) {
-    memcpy(h->buf, h->sbuf[snap], h->snb[snap] * 4);
+  if (h && h->spec && getenv("GCK_MOCK_SPEC_STATE") && snap < 4) {
+    if (!getenv("GCK_MOCK_LAZY_RESTORE")) memcpy(h->buf, h->sbuf[snap], h->snb[snap] * 4);   /* lazy: trusts the slot's leftover rows */
     h->nbuf = h->snb[snap];
     if (getenv("GCK_MOCK_RESTORE_SKEW") && h->nbuf) h->buf[h->nbuf - 1] ^= 1;   /* a restore that silently corrupts a row */
     return GC_OK;

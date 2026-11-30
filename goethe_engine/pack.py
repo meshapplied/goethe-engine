@@ -1298,8 +1298,8 @@ check runs the signed pack's target alone with --weights TARGET (and the specula
 DRAFTER) and records in PACK.check.json, per arch, the targets and pairs it checked and their failures: the runtime serves at least each
 batch bucket's lanes, at invariant numerics a batch samples what each sequence alone samples and a chunked prefill continues as a whole one,
 and B new prompts in one step get their first tokens faster than B single prefills by build.PREFILL_GAIN (ttft {bucket: {lanes, gain}});
-the runtime serves exactly each pair's lanes and each samples at temperature 1 what its target alone samples (a tolerance pair
-that declares spec_caps.default_accept "rejection": greedy equals its target alone, sampling stays in the vocabulary and live, and its
+the runtime serves exactly each pair's lanes, each pair's greedy equals its target alone's (one sequence and a batch), and each samples at
+temperature 1 what its target alone samples (a tolerance pair that declares spec_caps.default_accept "rejection": sampling stays in the vocabulary and live, and its
 tokens 2-3 over 4096 seeds pass a chi-square test against the target alone's, recorded as chi2 {pair: {n, p}}); from minor 5 each checked
 target's invariant_over values are proved on its own handle (proved: per bucket the values that passed) and a declared max_beam above 1
 or checkpoints block, or turn without a restore proof, fails; index build lists a pack's paired targets (from minor 5 any target) only on arches it passed,
