@@ -126,12 +126,14 @@ def entries(path, tier="base", min_engine=__version__, trusted=None, left=None, 
     """The index entries of the pack at path, its signature (PATH.sig) checked against trusted: one per (arch, target variant), the model
     being that variant's source, with the drafters its speculative pairs name under model.with. Left out, each named in left: a variant
     whose sources pin no revision (nothing a client could download), a paired target on an arch without a passing pack check (with
-    untested, listed at tier "untested" instead, so a client can say so). Each entry carries its variant's max_ctx and lanes (pack plan), so a
-    client sizes the model before it downloads the pack. A pack left with no entry is refused. O(variants x buckets)."""
+    untested, listed at tier "untested" instead, so a client can say so), any variant on an arch whose pack check failed. Each entry
+    carries its variant's max_ctx and lanes (pack plan), so a client sizes the model before it downloads the pack. A pack left with no entry is refused. O(variants x buckets)."""
     f, _, _, size, raw, _, v = pack._open_signed(path, None, None, trusted)
     f.close()
     need(v == 3, f"{path}: pack {v}: this index lists pack 3")
     m = pack.check_manifest(raw)
+    # an engine older than a required feature ignores requires: the entry never offers the pack to it
+    min_engine = max([min_engine] + [pack.FEATURES[f] for f in m.get("requires", [])], key=lambda s: vtuple(s, "--min-engine"))
     sig = json.loads(pack.read_capped(path + ".sig", sign.MAX_SIG))
     by, out, ok = {b["id"]: b for b in m["buckets"]}, [], pack.checks(path, hashlib.sha256(raw).hexdigest())
     plan = {x["id"]: x for x in pack.plan(m)}
@@ -150,7 +152,7 @@ def entries(path, tier="base", min_engine=__version__, trusted=None, left=None, 
                         if drafters else {}))
         for arch in sorted({b["requires"]["arch"] for b in m["buckets"] if b["variant"] == vid}):
             c = ok.get(arch)
-            checked = not drafters or (c and c["pairs"] and not c["failures"])
+            checked = (c and c["pairs"] and not c["failures"]) if drafters else not (c and c["failures"])
             if not checked and (not untested or (c and c["failures"])):   # a failed check is never listed
                 left.append(f"{vid} on {arch}: no passing pack check")
                 continue

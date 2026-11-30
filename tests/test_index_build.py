@@ -6,18 +6,20 @@ import shutil
 
 import pytest
 
-from goethe_engine import build as B, index as I, pack as P
+from goethe_engine import build as B, index as I, pack as P, sign
 from test_build import spec_dir
 from toypack import parts, toy_pack
 
 EXPIRES = "2099-01-01T00:00:00Z"
 
 
-def spec_pack(tmp_path, key, lib, arches=(("mock", "sm_120a", "12.0"),), unpaired_target=False, attested=True, revision=None):
+def spec_pack(tmp_path, key, lib, arches=(("mock", "sm_120a", "12.0"),), unpaired_target=False, attested=True, revision=None, requires=None):
     """A built, signed pack with target q4 (a verify bucket accepting drafts), drafter d and one speculative pair, on arches;
-    unpaired_target adds target q8 with no pair (its source at revision when given)."""
+    unpaired_target adds target q8 with no pair (its source at revision when given); requires: the spec's requires list."""
     sp = spec_dir(str(tmp_path / "s"), lib)
     spec = json.load(open(sp))
+    if requires is not None:
+        spec["requires"] = requires
     spec["skus"] = [dict(spec["skus"][0], sku=s, arch=a, cc=cc) for s, a, cc in arches]
     spec["buckets"] = [dict(spec["buckets"][1], suffix="8v.256", io=dict(accept=True), batch=False),
                        dict(spec["buckets"][0], suffix="1.256", role="drafter", variant="d", ncol=1, batch=False)]
@@ -147,6 +149,14 @@ def test_a_spec_pack_is_listed_only_on_the_arches_its_check_passed(tmp_path, key
     assert [(e["arch"], e["tier"]) for e in I.entries(pack, trusted=(key.kid,), untested=True)] == [("sm_120a", "untested")], "a failed check is never listed"
 
 
+def test_min_engine_is_raised_to_the_first_engine_with_every_required_feature(tmp_path, key, mocklib):
+    f = sorted(P.FEATURES)[0]
+    assert {e["min_engine"] for e in I.entries(spec_pack(tmp_path / "a", key, mocklib, requires=[f])[0], trusted=(key.kid,), min_engine="0.3.0")} \
+        == {P.FEATURES[f]}, "an engine before the feature ignores requires: never offered the pack"
+    assert {e["min_engine"] for e in I.entries(spec_pack(tmp_path / "b", key, mocklib, requires=[])[0], trusted=(key.kid,), min_engine="0.3.0")} \
+        == {"0.3.0"}, "requires [] needs nothing"
+
+
 def test_min_engine_is_never_below_the_engine_that_ran_the_pack_check(tmp_path, key, mocklib):
     pack, _ = spec_pack(tmp_path, key, mocklib, attested=False)
     attest(pack, engine="0.3.12")
@@ -215,3 +225,39 @@ def test_pack_check_proves_a_chunked_prefill_and_a_declared_restore(tmp_path, ke
     p, w, dw = toy_pack(str(tmp_path), key, mocklib, spec=True, mutate=mutate)
     f = B.check(p, w, dw, trusted=(key.kid,), sku="mock")["failures"]
     assert (not f) if fails is None else any(fails in x for x in f), f
+
+
+@pytest.mark.parametrize("env,lanes,fails", [
+    ({}, None, None),
+    ({"GCK_MOCK_CHUNK_SKEW": "1"}, None, "16-token chunks"),
+    ({"GCK_MOCK_BATCH_SKEW": "1"}, None, "not batch invariant"),
+    ({}, 128, "lanes is 128, the runtime serves max_seqs=64"),
+])
+def test_pack_check_proves_a_pack_without_pairs_and_index_build_lists_it_only_when_it_passes(tmp_path, key, mocklib, monkeypatch, env, lanes, fails):
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    sp = spec_dir(str(tmp_path / "s"), mocklib)   # two batch targets (2 and 8 lanes), no drafter
+    if lanes:
+        spec = json.load(open(sp))
+        spec["buckets"][1]["lanes"] = lanes
+        json.dump(spec, open(sp, "w"))
+    pack = str(tmp_path / "toy.gcpack")
+    B.build(sp, pack, key.priv, cuda="12.8")
+    assert I.entries(pack, trusted=(key.kid,)), "a pack without pairs and without a record is listed, as before pack check covered it"
+    monkeypatch.setattr(sign, "TRUSTED_KEY_IDS", (key.kid,))
+    with pytest.raises(SystemExit) as done:
+        P.main(["check", pack, "--weights", str(tmp_path / "s" / "w.gguf"), "--sku", "mock"])
+    r = json.load(open(pack + ".check.json"))["arches"]["sm_120a"]
+    assert done.value.code == int(bool(fails)) and r["pairs"] == [] and r["targets"] == ["target.mock.K1.2.256", "target.mock.K1.8.256"], r
+    assert (not r["failures"]) if fails is None else any(fails in f for f in r["failures"]), r
+    if fails:
+        with pytest.raises(I.IndexError_, match="q4 on sm_120a: no passing pack check"):
+            I.entries(pack, trusted=(key.kid,), untested=True)
+    else:
+        assert [(e["arch"], e["tier"]) for e in I.entries(pack, trusted=(key.kid,))] == [("sm_120a", "base")]
+
+
+def test_pack_check_of_a_paired_pack_needs_its_drafter(tmp_path, key, mocklib):
+    pack, w, _ = toy_pack(str(tmp_path), key, mocklib, spec=True)
+    with pytest.raises(SystemExit, match="TARGET DRAFTER for a pack with speculative pairs"):
+        P.main(["check", pack, "--weights", w])

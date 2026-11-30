@@ -33,7 +33,7 @@ a v4 file with an abi 3 manifest, or the reverse, is refused, so a signature nev
 """
 import atexit, hashlib, json, lzma, os, re, shutil, stat, subprocess, sys, tempfile
 
-from . import numerics_kw as NK, sign, structure
+from . import __version__, numerics_kw as NK, sign, structure
 from .errors import OutOfMemory, Refused
 
 ABI = "3.0.0"                       # pack ABI semver: additive within a major
@@ -43,6 +43,12 @@ ABI4, MAGIC4, DOMAIN4 = "4.0.0", b"GCPACK4\n", b"gc-pack-4\n"   # pack 4: the sa
 MAX_HEADER = 64 << 20               # bytes of container header JSON
 SCHEMA = "gc-pack"
 RUNTIMES = {"gc-c": (1,)}           # runtime kinds this loader runs, with their versions
+FEATURES = {                        # manifest requires[]: the features this loader implements -> the first engine that does (index min_engine)
+    "batched_spec": "0.3.15",       # a speculative pair whose target serves several sequences a round
+    "default_accept": "0.3.15",     # spec_caps.default_accept: the acceptance a pair runs by default
+    "round_step": "0.3.15",         # spec_caps.round_step: sampled rounds chained on the device
+    "state_restore": "0.3.15",      # spec_caps.state_restore: a turn resumed from its snapshot
+}
 MAX_RAW = 4 << 30                   # bytes: no blob inflates past this (xz bombs are refused as the output grows)
 XZ_MEM = 64 << 20                   # bytes: xz decoder memory limit
 MAX_JSON = 16 << 20                 # bytes: larger manifests are refused before parsing
@@ -95,6 +101,12 @@ def validate(m, loader_abi=ABI):
          "model.weights: the list of weight files the gates ran on")
     need(pv[1] < 1 or isinstance(m["model"].get("name"), str) and m["model"]["name"],
          f"pack abi {m['abi']}: model.name (the model's identity) is required from minor 1 (3.1, 4.1)")
+    req = m.get("requires", None if pv[1] >= 3 else [])
+    need(isinstance(req, list) and all(isinstance(f, str) for f in req),
+         f"pack abi {m['abi']}: requires, the list of engine features the pack needs ([] for none), is required from minor 3 (3.3, 4.3)")
+    miss = sorted(set(req) - set(FEATURES))
+    need(not miss, f"the pack requires {miss}, which goethe-engine {__version__} does not implement (it has {sorted(FEATURES)}): "
+         "update goethe-engine")
     lim = m["model"].get("limits", [])
     need(isinstance(lim, list) and all(isinstance(x, dict) and isinstance(x.get("maxctx"), int) and isinstance(x.get("why"), str) for x in lim),
          "model.limits: [{maxctx, why}]")
@@ -125,6 +137,8 @@ def validate(m, loader_abi=ABI):
         need(b["requires"]["arch"] in arches(m), f"bucket {b['id']}: arch {b['requires']['arch']} not in {sorted(arches(m))}")
         need(isinstance(b.get("bodies", {}), dict), f"bucket {b['id']}: bodies is not a map")
         need(isinstance(b.get("platform", PLATFORM), str) and isinstance(b.get("kind", ""), str), f"bucket {b['id']}: platform / kind")
+        need(pv[1] < 4 and "lanes" not in b or isinstance(b.get("lanes"), int) and not isinstance(b["lanes"], bool) and b["lanes"] >= 1,
+             f"bucket {b['id']}: lanes, the sequences one step serves (an integer >= 1), is required from minor 4 (3.4, 4.4)")
         sc = b.get("spec_caps") or {}
         acc = sc.get("accept")
         if acc is not None:
@@ -232,6 +246,9 @@ def merge(m, raw, overlays):
                 b.setdefault("runtime", o["runtime"])
             out["buckets"].append(b)
         out["contracts"] += [c for c in o.get("contracts", []) if c not in out["contracts"]]
+        if "requires" in o:                    # an overlay's buckets may need features of their own
+            need(isinstance(o["requires"], list) and all(isinstance(f, str) for f in o["requires"]), "overlay requires: a list of feature names")
+            out["requires"] = sorted({*out.get("requires", []), *o["requires"]})
         out["spec"] = out.get("spec", []) + list(o.get("spec", []))
     return validate(out, out["abi"])
 
@@ -508,7 +525,7 @@ def _open_signed(path, sig, domain, trusted):
 
 
 def checks(path, manifest_sha256):
-    """{arch: {pairs, failures}} of PATH.check.json (pack check) for this manifest; {} when absent or of another manifest."""
+    """{arch: {pairs, targets, failures, ...}} of PATH.check.json (pack check) for this manifest; {} when absent or of another manifest."""
     try:
         r = json.loads(read_capped(path + ".check.json")) if os.path.lexists(path + ".check.json") else {}
     except ValueError:
@@ -797,8 +814,8 @@ def usable(m, b):
 
 
 def lanes(b):
-    """Streams one step of bucket b serves: its columns for a batch bucket, else one (a verify or single-stream bucket)."""
-    return b["ncol"] if b.get("batch") else 1
+    """Streams one step of bucket b serves: its lanes (required from minor 4); before minor 4 its columns for a batch bucket, else one."""
+    return b["lanes"] if "lanes" in b else b["ncol"] if b.get("batch") else 1
 
 
 def spec_pairs(m, *, sku=None, dev=None, contract=None, ctx=None, want=None):
@@ -1193,16 +1210,18 @@ runs (signature and manifest only: no blob, no weights, no model load) asks whet
 prints {"runs": true|false, "sku": the SKU it would run or null, "device": name, "sms": N, "why": the reason or null}: exit 0 runs, 3 not.
 build reads a pack SPEC (JSON, data only; goethe_engine/build.py) and writes the pack to --out, signed with --key when given; it prints
 {"manifest_sha256", "out", "variants", "buckets"}.
-check runs the signed pack's speculative pairs this device serves with --weights TARGET DRAFTER and records in PACK.check.json, per arch,
-whether each samples at temperature 1 what its target alone samples (a tolerance pair that declares spec_caps.default_accept "rejection":
-greedy equals its target alone, sampling stays in the vocabulary and live, and its tokens 2-3 over 4096 seeds pass a chi-square test against
-the target alone's, recorded as chi2 {pair: {n, p}}); index build lists a pack's paired targets only on arches it passed;
-exit 0 passed, 1 failed.
+check runs the signed pack's target alone with --weights TARGET (and the speculative pairs this device serves with --weights TARGET
+DRAFTER) and records in PACK.check.json, per arch, the targets and pairs it checked and their failures: the runtime serves at least each
+batch bucket's lanes, at invariant numerics a batch samples what each sequence alone samples and a chunked prefill continues as a whole one;
+the runtime serves exactly each pair's lanes and each samples at temperature 1 what its target alone samples (a tolerance pair
+that declares spec_caps.default_accept "rejection": greedy equals its target alone, sampling stays in the vocabulary and live, and its
+tokens 2-3 over 4096 seeds pass a chi-square test against the target alone's, recorded as chi2 {pair: {n, p}}); index build lists a pack's paired targets only on arches it passed,
+and no variant of an arch whose record failed; exit 0 passed, 1 failed.
 plan reads a PREFIX file and prints {"manifest_sha256", "variants": [{id, role, quant, source, files [{name, bytes}], max_ctx, runs, why}]}:
 what each variant downloads and whether the visible device runs it (runs null without a visible device); no weights needed.
 """)
     ap.add_argument("cmd", choices=("verify", "show", "need", "runs", "plan", "build", "sign", "check"))
-    ap.add_argument("--weights", nargs="+", help="check: the target model, then its drafter")
+    ap.add_argument("--weights", nargs="+", help="check: the target model, then its drafter (a pack with speculative pairs)")
     ap.add_argument("file")
     ap.add_argument("--sig")
     ap.add_argument("--store", help="pack 4 blob store directory (default $GOETHE_BLOB_STORE)")
@@ -1250,10 +1269,11 @@ def main(a):
             return
         if o.cmd == "check":
             from .build import check
-            need(o.weights and len(o.weights) == 2, "check takes --weights TARGET DRAFTER")
             with open(o.file, "rb") as f:
                 raw = read_container_v(f, os.path.getsize(o.file))[3]
-            r, rec = check(o.file, o.weights[0], o.weights[1], sku=o.sku), checks(o.file, hashlib.sha256(raw).hexdigest())
+            need(o.weights and len(o.weights) == 1 + bool(json.loads(raw).get("spec")),
+                 "check takes --weights TARGET DRAFTER for a pack with speculative pairs, else --weights TARGET")
+            r, rec = check(o.file, o.weights[0], o.weights[1] if len(o.weights) > 1 else None, sku=o.sku), checks(o.file, hashlib.sha256(raw).hexdigest())
             from . import __version__
             arch = r.pop("arch")
             rec[arch] = dict(r, engine=__version__)

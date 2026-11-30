@@ -52,7 +52,7 @@ ABI and the GPU before it loads anything, and refuses the pack if any check fail
 | `pack plan` | what each variant downloads, from a pack's first bytes | 0, 1, 2 |
 | `pack build` | build a pack from a declarative pack spec | 0, 1, 2 |
 | `pack sign` | sign a pack's manifest (writes `PACK.sig`) | 0, 1, 2 |
-| `pack check` | prove on a device that a pack's speculative pairs sample (writes `PACK.check.json`) | 0, 1, 2 |
+| `pack check` | prove on a device that a pack's targets and speculative pairs keep their claims (writes `PACK.check.json`) | 0, 1, 2 |
 
 ### `serve`
 
@@ -100,12 +100,12 @@ Writes `index.json` and `index.sig` into `--out` for the signed packs given with
 `--key`: one entry per (arch, target variant). An entry's `model` is that variant's `source` and files (name, bytes, sha256), its
 `structure` that variant's fingerprint, and `model.with` the drafters its speculative pairs name, each with its own source and files.
 With `--index F --sig F` (the current index) its entries for other pack files are kept, after it verifies, except those of each
-`--drop F` pack, and `--serial` must be above its own. A paired target is listed only on the arches its pack check passed, and a variant
-only when its sources pin a revision; what is left out is named in the output (`left_out`), and a pack with nothing to list is refused. The index is verified before anything is written. Exit 1: a pack older than abi minor 2, weights without sha256, files of two
+`--drop F` pack, and `--serial` must be above its own. A paired target is listed only on the arches its pack check passed, no variant on an arch
+whose pack check failed, and a variant only when its sources pin a revision; what is left out is named in the output (`left_out`), and a pack with nothing to list is refused. The index is verified before anything is written. Exit 1: a pack older than abi minor 2, weights without sha256, files of two
 formats in one variant, a current index that does not verify, a serial not above it.
 
 - `--pack F` (repeatable), `--serial N`, `--expires YYYY-MM-DDTHH:MM:SSZ`, `--key PEM`, `--out DIR` (all required), `--index F --sig F`
-  (the current index), `--drop F` (repeatable, with `--index`), `--untested` (an arch built but never checked is listed at tier `untested`; one whose check failed never is), `--tier T` (default base), `--min-engine V` (default this engine's version)
+  (the current index), `--drop F` (repeatable, with `--index`), `--untested` (an arch built but never checked is listed at tier `untested`; one whose check failed never is), `--tier T` (default base), `--min-engine V` (default this engine's version; raised to the first engine that implements every feature the pack `requires`)
 
     goethe-engine index build --pack model.gcpack --serial 9 --expires 2027-03-01T00:00:00Z --key index_key.pem --out site/
 ### `pack match`
@@ -123,7 +123,7 @@ Without `--partial`, extracts and hash-checks every blob. With `--partial`, chec
 chosen by `--model-dir` needs, and adds `"weights"` (the model files to pass to `serve` as weights) and, when the folder holds the
 pack's drafter (an MTP file beside the checkpoint, for example), `"drafter"`. Prints
 `{"ok", "manifest_sha256", "keyid", "abi", "arch", "runtime", "buckets", "variants"}`. Exit 1: signature missing or bad, key not pinned,
-container malformed, blob missing or not hashing to its name, ABI major not 3 or 4, runtime not run here, `--arch` differs, no variant has the model's structure.
+container malformed, blob missing or not hashing to its name, ABI major not 3 or 4, runtime not run here, a feature the manifest `requires` this engine lacks, `--arch` differs, no variant has the model's structure.
 
 - `FILE`, `--sig F` (default `FILE.sig`), `--overlay F` (repeatable), `--store DIR`, `--arch sm_XX`
 - `--partial`, `--model-dir DIR`, `--sku S`, `--numerics TIER`, `--act A`, `--kv K` (branch selection for `--partial`)
@@ -194,17 +194,21 @@ pack built and signed with one key is re-signed with another without a rebuild. 
 
 ### `pack check`
 
-Runs, on the visible device, each speculative pair of a signed pack the loader serves (per numerics tier) at temperature 1 with seeds 1, 2
-and 3: a pair passes when each seed samples what its target alone samples and the seeds differ (a tolerance pair that declares
-`spec_caps.default_accept` `rejection`: greedy equals its target alone, sampling stays in the vocabulary and live, and its sampled tokens 2-3
-over 4096 seeds are distributed as the target alone's by a two-sample chi-square at p 0.01, recorded with N and p as `chi2`). It also proves, at invariant numerics,
+Runs, on the visible device, the target of a signed pack alone, with or without speculative pairs: its runtime serves at least each
+batch bucket's `lanes` (its `max_seqs`) and, at invariant numerics, a concurrent seeded batch of a bucket's `lanes` samples what each
+sequence samples alone. Then it runs each speculative pair the loader serves (per numerics tier) at temperature 1 with seeds 1, 2
+and 3: a pair passes when its runtime serves exactly the target bucket's `lanes` (its `max_seqs`), each seed samples what its target alone
+samples and the seeds differ (a tolerance pair that declares `spec_caps.default_accept` `rejection`: greedy equals its target alone,
+sampling stays in the vocabulary and live, and its sampled tokens 2-3 over 4096 seeds are distributed as the target alone's by a
+two-sample chi-square at p 0.01, recorded with N and p as `chi2`). It also proves, at invariant numerics,
 that a prompt continues the same prefilled whole and in 16-token chunks, and, for an invariant pair whose bucket declares `spec_caps.state_restore`,
 that a turn restored from its snapshot (after the turn before ran on past it) continues as a cold one. A pair whose bucket declares
 `spec_caps.round_step` has its sampled rounds chained, so the seed check proves those too. Records the result per arch in
 `FILE.check.json`, bound to the manifest's sha256 (a run on another arch's device adds that arch). `index build` lists a paired
-target only on arches with a passing record. Prints `{"pairs", "failures"}`; exit 1 when a pair fails.
+target only on arches with a passing record, and no variant on an arch whose record failed. Prints `{"pairs", "targets", "failures"}`;
+exit 1 when a check fails.
 
-- `FILE`, `--weights TARGET DRAFTER` (required), `--sku S`
+- `FILE`, `--weights TARGET DRAFTER` (required; `--weights TARGET` for a pack without speculative pairs), `--sku S`
 
     goethe-engine pack check model.gcpack --weights ./model ./model/mtp.safetensors
 ### Numerics tiers
