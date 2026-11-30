@@ -214,6 +214,8 @@ def test_pack_check_passes_a_round_that_samples_and_fails_one_that_ignores_or_re
     ({"GCK_MOCK_CHUNK_SKEW": "1"}, False, "16-token chunks"),
     ({"GCK_MOCK_SPEC_STATE": "1"}, True, None),
     ({"GCK_MOCK_SPEC_STATE": "1", "GCK_MOCK_RESTORE_SKEW": "1"}, True, "restored"),
+    ({"GCK_MOCK_SPEC_STATE": "1", "GCK_MOCK_LAZY_RESTORE": "1"}, True, "continues unlike a cold one"),   # passes without another conversation between
+    ({"GCK_MOCK_SPEC_STATE": "2"}, True, "restored no snapshot"),   # two pages: the other conversation evicts turn 1's snapshot
 ])
 def test_pack_check_proves_a_chunked_prefill_and_a_declared_restore(tmp_path, key, mocklib, monkeypatch, env, declare, fails):
     for k, v in dict(env, GCK_MOCK_SPEC="sample").items():
