@@ -162,9 +162,11 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
     that bucket (batch: the batch above; chunk: a prefill in 16-token chunks, split before its last token and split at its last block boundary each continues as the target alone's whole one; restore: the
     restored-turn proof, for a target alone through its prefix cache; chained_rounds: the pair's seed check), and a declared max_beam
     above 1, checkpoints block, or checkpoints turn without a restore proof fails (no engine path exercises them); proved lists per
-    bucket the values whose proof passed. O(pairs x (seeds x n + draws) + lanes x (n + TTFT_REPS)) steps."""
+    bucket the values whose proof passed. O(pairs x (seeds x n + draws) + lanes x (n + TTFT_REPS)) steps. An encoder-decoder pack:
+    _check_transcribe."""
+    from .registry import pack_type
     with handles(pack, weights, trusted, sku) as model:
-        return _check(model, drafter, n, draws)
+        return _check_transcribe(model, n) if pack_type(pack) == "encoder-decoder" else _check(model, drafter, n, draws)
 
 
 @contextmanager
@@ -197,6 +199,54 @@ def handles(pack, weights, trusted, sku):
     finally:
         drop()
         print(f"goethe-engine: pack check opened the pack {len(opens)} times: {opens}", file=sys.stderr, flush=True)
+
+
+def _check_transcribe(model, n):
+    """An encoder-decoder pack, at each numerics it opens: a transcription of fixed frames sampled on the device, greedy and at temperature
+    1 with each seed, equals the same request sampled by the engine's host sampler over the handle's logits (sampling.py, the contract
+    gc.h names). A passing record lists its buckets as sampled, and serve accepts a transcription temperature only on those.
+    O(numerics x seeds x n) steps."""
+    import numpy as np
+    from .sampling import SamplingParams
+    targets, failures, arch, bs = [], [], None, ()
+    def run(mo, frames, seed):
+        r, out = mo.runner, []
+        r.add_request(0, [1, 2], SamplingParams(max_tokens=n, temperature=1.0 if seed else 0.0, seed=seed), frames=frames)
+        while r.has_work():
+            for o in r.step():
+                if o.finish_reason == "error":
+                    raise RuntimeError(o.error or "error")
+                out += o.token_ids
+        return out
+    for numerics in ("invariant", "tolerance"):
+        if bs and all(P.wanted("tolerance", single=s)(x) == P.wanted("invariant", single=s)(x) for x in bs for s in (False, True)):
+            break   # tolerance admits exactly the buckets invariant does
+        try:
+            with model(None, numerics) as mo:
+                be, bid, bs = mo.backend, mo.backend.bucket["id"], mo.backend.m["buckets"]
+                if bid in targets:
+                    continue
+                arch = mo.backend.bucket["requires"]["arch"]
+                targets.append(bid)
+                frames = np.array([[(i * 7 + j * 3) % 11 / 11 for j in range(be.enc_feat)] for i in range(min(8, be.enc_frames))], np.float32)
+                ds, be.sampled, be.device_sample = be.device_sample, True, False   # the proof samples; a runner made now draws on the host
+                try:
+                    host = mo.with_config(None)
+                finally:
+                    be.device_sample = ds
+                dev = mo.with_config(None)
+                for s in (None,) + SEEDS:
+                    try:
+                        if run(dev, frames, s) != run(host, frames, s):
+                            failures.append(f"{bid}: a transcription sampled on the device differs from the host sampler's ({f'seed {s}' if s else 'greedy'})")
+                            break
+                    except RuntimeError as e:
+                        failures.append(f"{bid}: a transcription request fails: {e}")
+                        break
+        except P.PackError:
+            continue
+    P.need(targets, "this device serves none of the pack's buckets: nothing to check")
+    return dict(arch=arch, pairs=[], targets=targets, failures=failures, proved={}, **({} if failures else {"sampled": targets}))
 
 
 def _check(model, drafter, n, draws):

@@ -3,7 +3,7 @@
 Routes: POST /v1/chat/completions, POST /v1/completions, POST /v1/messages (Anthropic) and /v1/messages/count_tokens, POST /v1/responses
 (OpenAI Responses, stateless) (JSON or SSE) for a text model; the last two are chat requests in another shape, translated at this door; POST /v1/embeddings for an embedding model;
 POST /v1/audio/transcriptions for an encoder-decoder (JSON {frames: [[f32] * F] * T, prompt: decoder ids, max_tokens}: the features the
-model's encoder takes); GET /v1/models, GET /health.
+model's encoder takes; greedy unless its pack check proved sampled transcription: then temperature and seed too); GET /v1/models, GET /health.
 Requests from many handler threads join one Engine; the engine thread steps it (continuous batching) and fans the
 token deltas out to per-request queues. Localhost by default."""
 import argparse
@@ -431,7 +431,7 @@ class Handler(BaseHTTPRequestHandler):
             prompt = body.get("prompt")
             if not (isinstance(prompt, list) and prompt and all(isinstance(t, int) for t in prompt)):
                 raise ValueError("prompt must be the decoder's start token ids")
-            params = sampling(dict({k: v for k, v in body.items() if k != "frames"}, temperature=0), s, len(prompt))
+            params = sampling(dict({k: v for k, v in body.items() if k != "frames"}, temperature=body.get("temperature", 0)), s, len(prompt))
             rid = uuid.uuid4().hex
             q = s.pending[rid] = queue.Queue()
             s.engine.add_request(rid, prompt, params, frames=frames)

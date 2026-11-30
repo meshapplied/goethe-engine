@@ -96,3 +96,65 @@ def test_v1_audio_transcriptions():
     finally:
         httpd.shutdown()
         s.stop = True
+
+
+def seq2seq_pack(tmp_path, key, mocklib, monkeypatch):
+    """An encoder-decoder toy pack on the mock (gc_encode hashes the frames into every row), a word-level tokenizer beside its weights."""
+    import os
+    from tokenizers import Tokenizer, models
+    from toypack import toy_pack
+    monkeypatch.setenv("GCK_MOCK_SEQ2SEQ", "1")
+    pack, w, _ = toy_pack(str(tmp_path), key, mocklib, mutate=lambda m: m["model"].update(type="encoder-decoder"))
+    d = os.path.dirname(w)
+    Tokenizer(models.WordLevel({f"t{i}": i for i in range(53)}, unk_token="t0")).save(os.path.join(d, "tokenizer.json"))
+    json.dump(dict(tokenizer_class="PreTrainedTokenizerFast", unk_token="t0"), open(os.path.join(d, "tokenizer_config.json"), "w"))
+    return pack, w
+
+
+@pytest.mark.parametrize("env,record", [({}, None), ({}, "passes"), ({"GCK_MOCK_SAMPLE_SKEW": "1"}, "fails")])
+def test_a_transcription_samples_only_where_pack_check_proved_it(tmp_path, key, mocklib, monkeypatch, env, record):
+    """pack check proves, on an encoder-decoder pack, that a transcription sampled on the device equals the engine's host sampler over
+    the same logits (greedy and each seed), and lists the bucket as sampled. serve then takes a transcription temperature (and seed):
+    its tokens are the host sampler's. Without a record, or with a failed one (a device sampler one step off), a temperature is
+    refused naming it; greedy always answers."""
+    import numpy as np
+    from goethe_engine import pack as P, sign
+    from goethe_engine.api import Model
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    pack, w = seq2seq_pack(tmp_path, key, mocklib, monkeypatch)
+    monkeypatch.setattr(sign, "TRUSTED_KEY_IDS", (key.kid,))
+    monkeypatch.setattr(P, "device", lambda i=None: dict(platform="cuda", name="toy", cc="12.0", sms=170, smem_block=1, cuda="12.8", arch_ok=P.cuda_arch_ok))
+    if record:
+        with pytest.raises(SystemExit) as done:
+            P.main(["check", pack, "--weights", w, "--sku", "mock"])
+        r = json.load(open(pack + ".check.json"))["arches"]["sm_120a"]
+        bid = r["targets"][0]
+        assert done.value.code == (record == "fails") and r.get("sampled") == ([bid] if record == "passes" else None), r
+        assert record == "passes" or r["failures"] == [f"{bid}: a transcription sampled on the device differs from the host sampler's (seed 1)"], r
+    f = np.array([[(i * 5 + j) % 7 / 7 for j in range(3)] for i in range(6)], np.float32)
+    with Model(pack, w, sku="mock") as mo:   # the host sampler's tokens: a runner without device sampling
+        mo.backend.device_sample, mo.backend.sampled = False, True
+        r = mo.with_config(None).runner
+        r.add_request(0, [1, 2], SamplingParams(max_tokens=8, temperature=1.0, seed=3), frames=f)
+        host = [t for _ in iter(r.has_work, False) for o in r.step() for t in o.token_ids]
+    args = serve.parser().parse_args(["--pack", pack, "--weights", w, "--port", "0", "--max-running-requests", "2"])
+    httpd, s = serve.make_server(args)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    def call(body):
+        req = urllib.request.Request(f"http://127.0.0.1:{httpd.server_address[1]}/v1/audio/transcriptions", data=json.dumps(body).encode())
+        try:
+            return 200, json.loads(urllib.request.urlopen(req, timeout=60).read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+    try:
+        body = dict(frames=f.tolist(), prompt=[1, 2], max_tokens=8)
+        assert call(body)[0] == 200 and call(dict(body, temperature=0))[0] == 200
+        st, got = call(dict(body, temperature=1.0, seed=3))
+        if record == "passes":
+            assert st == 200 and got["tokens"] == host, (got, host)
+        else:
+            assert st == 400 and (got["error"]["code"], got["error"]["param"]) == ("unsupported_parameter", "temperature"), got
+    finally:
+        httpd.shutdown()
+        s.stop = True

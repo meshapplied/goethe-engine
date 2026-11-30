@@ -1303,7 +1303,9 @@ and B requests decoding together against one, on that bucket's handle and on a p
 one_tok_s, batch_tok_s}}, and where that handle keeps a prefix cache B prompts behind one cached prefix against the same prompts without
 it: prefix {bucket: {lanes, gain, cold_ms, hit_ms, shared}}; and on each pair that serves exact acceptance the decode tokens/s at each batch
 size b with its rounds and without: spec {bucket: {b, on_tok_s, off_tok_s}}, the decode without rounds proved equal to its target alone's;
-a pair opened beside a passing record runs no round at the batch sizes its cell measured faster without);
+a pair opened beside a passing record runs no round at the batch sizes its cell measured faster without); an encoder-decoder pack instead
+proves a transcription sampled on the device equal to the host sampler's (greedy and each seed), sampled [bucket] in a passing record,
+the buckets serve takes a transcription temperature on;
 the runtime serves exactly each pair's lanes, each pair's greedy equals its target alone's (one sequence and a batch), and each samples at
 temperature 1 what its target alone samples, with every acceptance rule its handle serves per request (rejection: sampling stays in the vocabulary and live, and its
 tokens 2-3 over 4096 seeds pass a chi-square test against the target alone's, recorded as chi2 {pair: {n, p}}); from minor 5 each checked

@@ -228,7 +228,10 @@ against the same prompts without the cache, recorded as `prefix` per bucket (`la
 decode tokens/s at each batch size b (powers of two up to `lanes`, and `lanes`) with its speculative rounds and without them on the
 same handle, recorded as `spec` per bucket (`b`, `on_tok_s`, `off_tok_s`), and proves that the decode without rounds equals its
 target alone's (greedy and each seed). A pair opened beside a passing record runs no round in a step whose number of active sequences
-the cell measured faster without them (each size by the smallest measured b at or above it); both paths give the same tokens. Records
+the cell measured faster without them (each size by the smallest measured b at or above it); both paths give the same tokens. An encoder-decoder pack is checked
+for its transcription instead: a request sampled on the device, greedy and at temperature 1 with each seed, must equal the engine's host
+sampler over the same logits; a passing record lists its buckets as `sampled`, and `serve` takes a transcription `temperature` (and
+`seed`) only on those (elsewhere it refuses the parameter, `unsupported_parameter`). Records
 the result per arch in `FILE.check.json`, bound to the manifest's sha256 (a run on another arch's device adds that arch). `index build`
 lists a paired target (from minor 5 any target) only on arches with a passing record, and no variant on an arch whose record failed.
 Prints `{"pairs", "targets", "failures", "proved"}` (`proved`: per bucket the `invariant_over` values whose proof passed); exit 1 when
