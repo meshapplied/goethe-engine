@@ -358,6 +358,30 @@ def test_default_accept_rejection_reaches_the_runtime_policy(tmp_path, key, mock
     assert seen == [b"ar:3,accept=rejection", b"ar:3"]
 
 
+@pytest.mark.parametrize("mode", [None, "sample"])
+def test_a_pair_handle_runs_its_first_rounds_at_open_and_shows_nothing(tmp_path, key, mocklib, monkeypatch, mode):
+    """A pair handle prefills, runs a greedy round and, where its runtime samples on the device, a sampled one at open, then releases
+    them: the step count is zero and a request answers as on a handle that skipped them."""
+    from goethe_engine.api import Model
+    from toypack import toy_pack
+    if mode:
+        monkeypatch.setenv("GCK_MOCK_SPEC", mode)
+    seen, step = [], GcBackend.step
+    monkeypatch.setattr(GcBackend, "step", lambda self, work, pad_cols=0: seen.append([(w.spec, w.sample) for w in work]) or step(self, work, pad_cols))
+    pack, w, dw = toy_pack(str(tmp_path), key, mocklib, spec=True)
+    outs = []
+    for warm in (True, False):
+        if not warm:
+            monkeypatch.setattr(GcBackend, "_warm_round", lambda self: None)
+        seen.clear()
+        with Model(pack, w, drafter=dw, sku="mock", trusted=(key.kid,)) as mo:
+            assert mo.backend.spec and mo.backend.stats["steps"] == 0
+            opened = list(seen)
+            outs.append(mo.generate([list(range(1, 9))], 16, **(dict(temperature=1.0, seed=3) if mode else {}))[0])
+        assert opened == ([[(False, False)], [(True, False)]] + [[(True, True)]] * bool(mode) if warm else []), opened
+    assert outs[0] == outs[1] and len(outs[0]) == 16
+
+
 @pytest.mark.parametrize("mode,ok", [("reject", True), ("reject_p", False)])
 def test_pack_check_refuses_a_rejection_sampler_that_changes_the_distribution(tmp_path, key, mocklib, monkeypatch, mode, ok):
     """A rejection pair's sampled tokens follow its target alone's distribution (chi-square); a residual drawn from p instead of
