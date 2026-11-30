@@ -452,6 +452,7 @@ static int exec_step(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
       if (j + w->want >= w->n_tokens) {
         float lg[VOCAB];
         if (getenv("GCK_MOCK_CHUNK_SKEW") && w->n_tokens > 1) hh ^= w->n_tokens;   /* a prefill whose result depends on its chunk */
+        if (getenv("GCK_MOCK_BATCH_SKEW") && n > 1) hh ^= n;   /* a step whose result depends on its batch */
         for (int v = 0; v < VOCAB; v++) lg[v] = rowv(hh, v);
         if (force_nan) lg[0] = NAN;
         if (dev_tok) {
