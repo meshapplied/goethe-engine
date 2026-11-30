@@ -99,6 +99,7 @@ def manifest(spec, base, cuda=None):
 SEEDS = (1, 2, 3)
 DRAWS = 4096     # seeded continuations per side of a rejection pair's distribution test
 TTFT_REPS = 8    # timed single prefills and timed steps of B; each side keeps its fastest
+DECODE = (16, 3)   # decode cell: tokens per request after its first, runs per side; each side keeps its fastest
 
 
 def chi2_sf(x, k):
@@ -143,7 +144,10 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
     tested against the target alone's over as many other seeds by a two-sample chi-square (refused below p 0.01; chi2 records N and p per
     pair). Each target bucket alone with lanes B > 1 has a TTFT cell, a measurement and never a failure: B new prompts admitted together
     (one step) against B single prefills (ttft records per bucket lanes B, serial_ms for the B singles, batch_ms for the step, and gain
-    serial_ms / batch_ms: about 1 where the runtime serializes prefill, up to B where it batches).
+    serial_ms / batch_ms: about 1 where the runtime serializes prefill, up to B where it batches). Each of those, and each pair bucket with
+    lanes B > 1, also has a decode cell, a measurement and never a failure: the aggregate greedy decode tokens/s of B requests against one
+    request's on the same handle (decode records per bucket lanes B, one_tok_s, batch_tok_s and gain batch_tok_s / one_tok_s: about 1
+    where the runtime decodes its lanes in a serial loop, up to B where it batches).
     From minor 5 every checked target bucket's declarations are claims too: each invariant_over value has its proof on a handle of
     that bucket (batch: the batch above; chunk: a prefill in 16-token chunks continues as the target alone's whole one; restore: the
     restored-turn proof, for a target alone through its prefix cache; chained_rounds: the pair's seed check), and a declared max_beam
@@ -184,7 +188,7 @@ def handles(pack, weights, trusted, sku):
 
 def _check(model, drafter, n, draws):
     # ponytail: the pairs the loader picks per numerics, not every pair of the arch; check each when a pack serves a pair by policy
-    pairs, targets, failures, arch, chi2, ttft = [], [], [], None, {}, {}
+    pairs, targets, failures, arch, chi2, ttft, decode = [], [], [], None, {}, {}, {}
     proof, chunked, by = {}, {}, {}   # bucket id -> {invariant_over value: passed}; -> (prompt, its 16-token chunked continuation); -> bucket
     def runs(mo, prompt, seeds=SEEDS, accept=None):
         return [batch_run(mo, [(prompt, s)], 1.0 if s else 0.0, accept=accept)[0] for s in seeds]
@@ -221,6 +225,28 @@ def _check(model, drafter, n, draws):
         new = lambda: (lambda i: [1 + i % v, 1 + i // v % v] + [1 + (i * 7 + j * 13) % v for j in range(k - 2)])(next(c))
         one = lanes * min(first_tokens(mo, [new()]) for _ in range(TTFT_REPS))
         return one, min(first_tokens(mo, [new() for _ in range(lanes)]) for _ in range(TTFT_REPS))
+    def rate(mo, k):   # greedy tokens/s of k requests decoding together once each has its first token, the fastest of DECODE[1] runs
+        v, r, best = mo.backend.vocab_size - 2, mo.runner, 0.0
+        for rep in range(DECODE[1]):
+            for i in range(k):
+                r.add_request(i, [1 + (rep * 97 + i * 13 + j * 7) % v for j in range(8)], mo.sampling(max_tokens=DECODE[0] + 1, temperature=0.0))
+            first, t, toks = set(), None, 0
+            while r.has_work():
+                for o in r.step():
+                    if o.finish_reason == "error":
+                        raise RuntimeError(f"request {o.rid}: {o.error or 'error'}")
+                    toks += len(o.token_ids) if t else 0
+                    first |= {o.rid} if o.token_ids else set()
+                t = t or (len(first) == k and time.perf_counter())
+            best = max(best, toks / max(time.perf_counter() - t, 1e-9))
+        return best
+    def cell(mo, bid, lanes):   # the decode cell of a handle that serves lanes > 1
+        try:
+            one, both = rate(mo, 1), rate(mo, lanes)
+        except RuntimeError as e:
+            failures.append(f"{bid}: a decode request fails: {e}")
+        else:
+            decode[bid] = dict(lanes=lanes, gain=round(both / one, 3), one_tok_s=round(one, 1), batch_tok_s=round(both, 1))
     def prompt(mo, k):   # k varied ids inside the vocabulary and the handle's room for n more tokens
         return [1 + (i * 131 + 7) % (mo.backend.vocab_size - 2) for i in range(min(k, (mo.backend.max_len - 2 * n) // 2))]
     def turn(mo):   # turn 1 runs on past its snapshot, another conversation runs on the slot, then turn 2 (turn 1 + 16 tokens) restores turn 1
@@ -314,6 +340,8 @@ def _check(model, drafter, n, draws):
                         spec_runs.append((b["id"], got, bitems, bgot, accept, got0, bgot0, mo.backend.vocab_size, dist))
                     if numerics == "invariant" and "chunk" in b.get("invariant_over", ()):
                         chunk(mo, b["id"], prompt(mo, 600))
+                    if mo.backend.max_seqs == P.lanes(b) > 1:
+                        cell(mo, b["id"], P.lanes(b))
                     # exact only where prefill is chunk invariant
                     restored = turn(mo) if numerics == "invariant" and mo.backend.caps["state_restore"] else None
                 if restored:
@@ -384,6 +412,7 @@ def _check(model, drafter, n, draws):
                             failures.append(f"{t['id']}: a TTFT request fails: {e}")
                         else:
                             ttft[t["id"]] = dict(lanes=P.lanes(t), gain=round(one / both, 3), serial_ms=round(one * 1e3, 3), batch_ms=round(both * 1e3, 3))
+                        cell(mo, t["id"], P.lanes(t))
                     if numerics == "invariant" and ref is not None:
                         if "chunk" in t.get("invariant_over", ()):
                             chunk(mo, t["id"], long)
@@ -477,7 +506,7 @@ def _check(model, drafter, n, draws):
     P.need(targets, "this device serves none of the pack's target buckets: nothing to check")
     P.need(pairs or drafter is None, "this device serves none of the pack's speculative pairs: nothing to check")
     return dict(arch=arch, pairs=pairs, targets=targets, failures=failures, proved={k: sorted(x for x, ok in v.items() if ok) for k, v in sorted(proof.items())},
-                **({"chi2": chi2} if chi2 else {}), **({"ttft": ttft} if ttft else {}))
+                **({"chi2": chi2} if chi2 else {}), **({"ttft": ttft} if ttft else {}), **({"decode": decode} if decode else {}))
 
 
 def build(spec_path, out, key=None, cuda=None, store=None):

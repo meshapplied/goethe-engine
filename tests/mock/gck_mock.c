@@ -1,7 +1,9 @@
 /* Mock libgck: the whole gc.h ABI 1.3 (or 1.2 with -DGC_MOCK_ABI_12) on the CPU, deterministic, no model. Logits are a
  * hash of the KV rows a sequence sees (same function as tests/conftest.py), so a wrong block table, stale row, wrong
  * tree path, or broken GC_W_PREV_TOKEN changes tokens. A step with prefill items costs PREFILL_US once (a runtime that batches
- * prefill), or once per prefill item with GCK_MOCK_SERIAL_PREFILL (one that serializes it), so pack check's TTFT cell can time it. */
+ * prefill), or once per prefill item with GCK_MOCK_SERIAL_PREFILL (one that serializes it), so pack check's TTFT cell can time it;
+ * with GCK_MOCK_DECODE_US a step with decode items costs that once, or once per decode item with GCK_MOCK_SERIAL_DECODE (a serial
+ * loop), so its decode cell can time it. */
 #define _POSIX_C_SOURCE 199309L
 #include "../../abi/gc.h"
 #include <math.h>
@@ -413,8 +415,9 @@ static int exec_step(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
   }
   uint32_t prefills = 0;
   for (uint32_t i = 0; i < n; i++) prefills += iv[i].n_tokens > 1 && iv[i].want <= 1;   /* a prompt chunk, not a verify */
-  if (prefills) {
-    long ns = PREFILL_US * 1000L * (getenv("GCK_MOCK_SERIAL_PREFILL") ? prefills : 1);
+  long ns = prefills ? PREFILL_US * 1000L * (getenv("GCK_MOCK_SERIAL_PREFILL") ? prefills : 1) : 0;
+  if (n > prefills && getenv("GCK_MOCK_DECODE_US")) ns += atol(getenv("GCK_MOCK_DECODE_US")) * 1000L * (getenv("GCK_MOCK_SERIAL_DECODE") ? n - prefills : 1);
+  if (ns) {
     struct timespec ts = {ns / 1000000000L, ns % 1000000000L};
     nanosleep(&ts, NULL);
   }
