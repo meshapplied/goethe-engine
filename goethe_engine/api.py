@@ -6,6 +6,7 @@
   transcribe  model.type media (media rows into a decoder) or encoder-decoder (cross-attention): audio -> tokens
 
 capabilities(pack) reads the manifest only (no blob, no device). A new model is a pack: nothing here names one."""
+import copy
 import io
 import json
 import os
@@ -61,7 +62,11 @@ class Model:
             kw.update(B=B, ctx=ctx, plen=plen, act=act, kv=kv, drafter_weights=drafter and files(drafter))
         self.backend = R.open_backend(pack, files(weights), mesh=R.Mesh.single(device), sku=sku, trusted=trusted, store=store,
                                       numerics=numerics, **kw)
-        self.cfg = None
+        self._kv, self._eos_ids = kv, eos_ids
+        self._configure(config)
+
+    def _configure(self, config):
+        self.cfg, kv = None, self._kv
         if self.type in ("decoder", "encoder-decoder"):    # the media path stays torch free: a pinned body binds its own cuBLAS,
             from dataclasses import replace                 # and torch preloads the wheels' copies
             from .scheduler import Config
@@ -76,7 +81,13 @@ class Model:
             self.cfg = replace(Config(max_model_len=getattr(be, "max_len", None) or 4096,
                                       prefix_cache=getattr(be, "prefix_cache", None), kv_dtype=kv_dtype),
                                **{k: v for k, v in c.items() if v is not None})
-        self.runner = R.runner(self.backend, self.cfg, **({"eos_ids": eos_ids} if self.type == "decoder" else {}))
+        self.runner = R.runner(self.backend, self.cfg, **({"eos_ids": self._eos_ids} if self.type == "decoder" else {}))
+
+    def with_config(self, config):
+        """This handle with a fresh runner of config: the backend (the device open) is shared, so only one of the two is closed."""
+        m = copy.copy(self)
+        m._configure(config)
+        return m
 
     def _need(self, kind):
         w = {"generate": "a text", "embed": "an embedding", "transcribe": "a speech"}       # the words customers see

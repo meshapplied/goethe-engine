@@ -17,7 +17,9 @@ import math
 import os
 import re
 import subprocess
+import sys
 import time
+from contextlib import contextmanager
 from dataclasses import replace
 
 from . import __version__, pack as P, structure
@@ -147,11 +149,43 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
     restored-turn proof, for a target alone through its prefix cache; chained_rounds: the pair's seed check), and a declared max_beam
     above 1, checkpoints block, or checkpoints turn without a restore proof fails (no engine path exercises them); proved lists per
     bucket the values whose proof passed. O(pairs x (seeds x n + draws) + lanes x (n + TTFT_REPS)) steps."""
+    with handles(pack, weights, trusted, sku) as model:
+        return _check(model, drafter, n, draws)
+
+
+@contextmanager
+def handles(pack, weights, trusted, sku):
+    """model(drafter, numerics, B, **config): a context of the pack opened as a Model with a fresh runner of config. The open (device
+    seconds each) is kept while the next proof asks for the same (drafter, numerics, B), one handle on the device at a time, and is closed
+    when a proof leaves a request in flight; the open count is logged on stderr. O(1) per proof."""
     from .api import Model
+    held, opens = [], []
+    def drop():
+        while held:
+            held.pop()[1].__exit__(None, None, None)
+    @contextmanager
+    def model(d, numerics, B=1, **cfg):
+        if not held or held[0][0] != (d, numerics, B):
+            drop()
+            opens.append(("pair" if d else "alone", numerics, B))
+            held.append(((d, numerics, B), Model(pack, weights, drafter=d, B=B, numerics=numerics, trusted=trusted, sku=sku)))
+        mo = held[0][1].with_config(cfg or None)
+        try:
+            yield mo
+        finally:
+            if mo.runner.has_work():
+                drop()
+    try:
+        yield model
+    finally:
+        drop()
+        print(f"goethe-engine: pack check opened the pack {len(opens)} times: {opens}", file=sys.stderr, flush=True)
+
+
+def _check(model, drafter, n, draws):
     # ponytail: the pairs the loader picks per numerics, not every pair of the arch; check each when a pack serves a pair by policy
     pairs, targets, failures, arch, chi2, ttft = [], [], [], None, {}, {}
-    proof, opened, by = {}, {}, {}   # bucket id -> {invariant_over value: passed}; -> (drafter, B) of its invariant handle; -> bucket
-    model = lambda d, numerics, B=1, **cfg: Model(pack, weights, drafter=d, B=B, numerics=numerics, trusted=trusted, sku=sku, config=cfg or None)
+    proof, chunked, by = {}, {}, {}   # bucket id -> {invariant_over value: passed}; -> (prompt, its 16-token chunked continuation); -> bucket
     def runs(mo, prompt, seeds=SEEDS, accept=None):
         return [batch_run(mo, [(prompt, s)], 1.0 if s else 0.0, accept=accept)[0] for s in seeds]
     def batch_items(vocab, nb):
@@ -202,7 +236,17 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
             return t2, got + runs(mo, t2, SEEDS)
         except RuntimeError as e:
             return t2, e
-    def cold(bid, d, B, warm):   # the restored turn continues as on a cold handle of its own (one model on the device at a time)
+    def chunk(mo, bid, long):   # long prefilled in 16-token chunks on this handle, compared with the target alone's whole one below
+        if bid not in chunked:
+            try:
+                chunked[bid] = tuple(long), runs(mo.with_config(dict(prefix_cache=False, max_num_batched_tokens=16)), long, (None, 1))
+            except RuntimeError as e:
+                chunked[bid] = tuple(long), e
+    def ckpt(mo, bid):   # a target alone that declares checkpoints restores its turns through its prefix cache (a fresh runner)
+        fresh = mo.with_config(None)
+        if (by[bid].get("spec_caps") or {}).get("checkpoints") in P.CHECKPOINTS[1:] and fresh.runner.cfg.prefix_cache:
+            return turn(fresh)
+    def cold(bid, d, B, warm):   # the restored turn continues as a cold run: a fresh runner without the prefix cache on the same handle
         with model(d, "invariant", B=B, prefix_cache=False) as c:
             ok = not isinstance(warm[1], Exception) and warm[1] == runs(c, warm[0], (None,) + SEEDS)
         proof.setdefault(bid, {})["restore"] = ok
@@ -210,6 +254,8 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
             failures.append(f"{bid}: a turn restored from its snapshot continues unlike a cold one (state_restore)"
                             + (f": {warm[1]}" if isinstance(warm[1], Exception) else ""))
     for numerics in ("invariant", "tolerance"):
+        if numerics == "tolerance" and by and all(P.wanted("tolerance", single=s)(x) == P.wanted("invariant", single=s)(x) for x in by.values() for s in (False, True)):
+            break   # tolerance admits exactly the buckets invariant does: its handles would repeat the invariant pass
         spec_runs, ref, ref_batch, ref_id, ref_batch0, ref0 = [], None, {}, None, {}, None
         bs, bi = [1] if drafter else [], 0
         while bi < len(bs):
@@ -222,8 +268,6 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
                     b = mo.backend.bucket
                     arch = b["requires"]["arch"]
                     by.update((x["id"], x) for x in mo.backend.m["buckets"])
-                    if numerics == "invariant":
-                        opened.setdefault(b["id"], (drafter, B))
                     if B == 1:
                         wide = sorted({P.lanes(t) for t, *_ in P.spec_pairs(mo.backend.m, sku=b["sku"], want=P.wanted(numerics, single=False))
                                        if P.lanes(t) > 1 and t["id"] != b["id"] and t["id"] not in pairs})
@@ -268,6 +312,8 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
                             except RuntimeError as e:
                                 dist = e
                         spec_runs.append((b["id"], got, bitems, bgot, accept, got0, bgot0, mo.backend.vocab_size, dist))
+                    if numerics == "invariant" and "chunk" in b.get("invariant_over", ()):
+                        chunk(mo, b["id"], prompt(mo, 600))
                     # exact only where prefill is chunk invariant
                     restored = turn(mo) if numerics == "invariant" and mo.backend.caps["state_restore"] else None
                 if restored:
@@ -282,8 +328,6 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
                 arch, ref_id = arch or b["requires"]["arch"], b["id"]
                 by.update((x["id"], x) for x in m["buckets"])
                 ref = runs(mo, list(range(1, 9)))
-                if numerics == "invariant":
-                    opened.setdefault(ref_id, (None, 1))
                 want, paired = P.wanted(numerics, single=False), {s["target"] for s in m.get("spec", [])}
                 wide = [x for x in m["buckets"] if x["role"] == "target" and x.get("batch") and x["sku"] == b["sku"] and x["id"] not in paired and want(x)]
                 # each sequence of every batch below alone (item i of batch_items is the same for every width)
@@ -298,9 +342,19 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
                     for p_i, _ in bitems or []:
                         if tuple(p_i) not in ref_batch0:
                             ref_batch0[tuple(p_i)] = mo.generate([p_i], n, temperature=0.0, seed=None)[0]
+                warm = None
+                if numerics == "invariant":   # the target alone's whole prefill of every prompt a handle prefills in chunks
+                    long = prompt(mo, 600)
+                    chunk(mo, ref_id, long)
+                    whole = mo.with_config(dict(prefix_cache=False, max_num_batched_tokens=4096))
+                    wref = {x: runs(whole, list(x), (None, 1)) for x in {x for x, _ in chunked.values()}}
+                    warm = ckpt(mo, ref_id)
+            if warm:
+                cold(ref_id, None, 1, warm)
         except P.PackError:
             ref = None
         for w in sorted({x["ncol"] for x in wide if x["id"] not in targets}):   # each batch width of the target alone, one handle at a time
+            warm = None
             try:
                 with model(None, numerics, B=w) as mo:
                     t = mo.backend.ladder[-1]   # the widest bucket the handle opened (a narrower one when the device fits no wider)
@@ -308,8 +362,6 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
                     if t["id"] in targets:
                         continue
                     targets.append(t["id"])
-                    if numerics == "invariant":
-                        opened.setdefault(t["id"], (None, w))
                     if mo.backend.max_seqs < P.lanes(t):
                         failures.append(f"{t['id']}: the manifest's lanes is {P.lanes(t)}, the runtime serves max_seqs={mo.backend.max_seqs}")
                     elif numerics == "invariant" and P.lanes(t) > 1:
@@ -332,31 +384,21 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
                             failures.append(f"{t['id']}: a TTFT request fails: {e}")
                         else:
                             ttft[t["id"]] = dict(lanes=P.lanes(t), gain=round(one / both, 3), serial_ms=round(one * 1e3, 3), batch_ms=round(both * 1e3, 3))
+                    if numerics == "invariant" and ref is not None:
+                        if "chunk" in t.get("invariant_over", ()):
+                            chunk(mo, t["id"], long)
+                        warm = ckpt(mo, t["id"])
+                if warm:
+                    cold(t["id"], None, w, warm)
             except P.PackError:
                 continue                         # a width this device cannot open is not served here
         if ref is not None and ref_id not in targets:
             targets.append(ref_id)
         if numerics == "invariant" and ref is not None:
-            with model(None, numerics, prefix_cache=False, max_num_batched_tokens=4096) as whole:
-                long = prompt(whole, 600)
-                wref = runs(whole, long, (None, 1))
-            for bid, (d, B) in opened.items():   # the target alone, and every handle whose bucket declares chunk (minor 5)
-                if bid != ref_id and "chunk" not in by[bid].get("invariant_over", ()):
-                    continue
-                with model(d, numerics, B=B, prefix_cache=False, max_num_batched_tokens=16) as chunked:
-                    try:
-                        ok = runs(chunked, long, (None, 1)) == wref
-                    except RuntimeError:
-                        ok = False
-                proof.setdefault(bid, {})["chunk"] = ok
+            for bid, (x, got) in chunked.items():   # the target alone, and every handle whose bucket declares chunk (minor 5)
+                proof.setdefault(bid, {})["chunk"] = ok = got == wref[x]
                 if not ok:
                     failures.append(f"{bid}: a prompt continues differently whole and in 16-token chunks (invariant numerics)")
-            for bid, (d, B) in opened.items():   # a target alone that declares checkpoints restores its turns through its prefix cache
-                if d is None and (by[bid].get("spec_caps") or {}).get("checkpoints") in P.CHECKPOINTS[1:]:
-                    with model(None, numerics, B=B) as mo:
-                        warm = turn(mo) if mo.runner.cfg.prefix_cache else None
-                    if warm:
-                        cold(bid, None, B, warm)
         if ref is None:
             continue
         for t, got, bitems, bgot, accept, got0, bgot0, vocab_size, dist in spec_runs:

@@ -178,6 +178,9 @@ def test_pack_check_verifies_batched_spec_pass_and_fail(monkeypatch):
                 sp = self.sampling(max_tokens=max_tokens, **kw)
                 return [self.runner.generate([(p, sp)])[0][0] for p in prompts]
 
+            def with_config(self, config):   # pack check reuses one open across runner configs
+                return self
+
             def __enter__(self):
                 return self
 
@@ -318,6 +321,9 @@ def test_pack_check_tolerance_rejection_verifies_greedy_and_sampling(monkeypatch
                         queue.clear()
                         return out
                 return Runner()
+
+            def with_config(self, config):   # pack check reuses one open across runner configs
+                return self
 
             def __enter__(self):
                 return self
