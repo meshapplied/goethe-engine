@@ -167,6 +167,9 @@ GC_API uint32_t gc_abi_version(void) {
 #endif
 }
 
+static uint32_t last_state_pages;   /* the snapshot pages the last gc_open was asked for (a test reads it) */
+GC_API uint32_t gck_mock_last_state_pages(void) { return last_state_pages; }
+
 GC_API int gc_open(const gc_open_params *p, gc_handle **out) {
   *out = NULL;
   if (!p || p->size < sizeof(uint32_t) * 2 || !p->pack_dir || !out) return fail(NULL, GC_E_ARG, "bad params");
@@ -181,6 +184,7 @@ GC_API int gc_open(const gc_open_params *p, gc_handle **out) {
     else if (!(f = fopen(p->weights[i], "rb"))) return fail(NULL, GC_E_WEIGHTS, "weights unreadable");
     else fclose(f);
   int spec = (p->flags & GC_OPEN_SPEC) != 0;
+  last_state_pages = p->state_pages;
   if (p->n_buckets < 1 || (spec && p->n_buckets != 2)) return fail(NULL, GC_E_ARG, "buckets");
   if (p->pool_blocks > NBLK) return fail(NULL, GC_E_ARG, "pool_blocks above the pack's maximum");
   gc_handle *h = calloc(1, sizeof *h);

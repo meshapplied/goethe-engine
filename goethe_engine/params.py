@@ -73,8 +73,10 @@ def errors(sch, v, path):
 
 
 def check(task, req, bucket=None):
-    """req (dict) validated against the task schema and the bucket's declared names; returns a copy without None values."""
+    """req (dict) validated against the task schema, the bucket's declared names and its io.bounds (each a JSON Schema subset the pack
+    narrows a parameter by, e.g. top_k up to its sampler's candidate cap); returns a copy without None values."""
     sch, have = schema(task), declared(task, bucket)
+    lim = ((bucket or {}).get("io") or {}).get("bounds") or {}
     req = {k: v for k, v in (req or {}).items() if v is not None}
     for k in req:
         if k not in sch["properties"]:
@@ -82,7 +84,7 @@ def check(task, req, bucket=None):
         if k not in have:
             raise UnsupportedParameter(f"{k!r}: this pack does not support it for {task} (io.params: {sorted(have)})", k)
     for k, v in req.items():
-        bad = errors(sch["properties"][k], v, k)
+        bad = errors(sch["properties"][k], v, k) or errors(lim.get(k, {}), v, f"{k} (this pack's io.bounds)")
         if bad:
             raise InvalidParameter("; ".join(bad), k)
     return req

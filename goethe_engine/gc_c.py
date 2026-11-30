@@ -23,6 +23,23 @@ L_DEVICE_SAMPLE, L_DEVICE_BITMASK, L_ASYNC, L_FLAT = 1 << 6, 1 << 7, 1 << 8, 1 <
 W_GREEDY, W_SPEC, W_FEATS, W_SAMPLE, W_BITMASK, W_PREV_TOKEN = 1, 2, 4, 8, 16, 32
 S_HOST_LOGITS, S_FLAT = 1, 4
 KV_DTYPE = {0: "f16", 1: "fp8"}
+
+
+def declared(lo, bs, paged):
+    """The runtime's layout agrees with what its buckets declare, else refused: a KV dtype this engine knows (never read as another),
+    spec_caps.paged_kv, and kv_groups (the attention layer count; one group: its heads, head dim and element size). O(groups)."""
+    P.need(lo.kv_dtype in KV_DTYPE, f"the runtime's KV dtype {lo.kv_dtype} is not one this engine knows {KV_DTYPE} (refused)")
+    for b in bs:
+        sc, gs = b.get("spec_caps") or {}, b.get("kv_groups")
+        P.need(sc.get("paged_kv", paged) == paged, f"bucket {b['id']} declares paged_kv {sc.get('paged_kv')}; its runtime's KV is "
+               f"{'' if paged else 'not '}paged (refused)")
+        if gs is None:
+            continue
+        n = sum(len(g["layers"]) for g in gs)
+        P.need(n == lo.layers, f"bucket {b['id']}: kv_groups name {n} attention layers, its runtime has {lo.layers} (refused)")
+        got, want = (lo.kv_heads, lo.head_dim, P.KV_BYTES[KV_DTYPE[lo.kv_dtype]]), [(g["kv_heads"], g["head_dim"], P.KV_BYTES.get(g["dtype"])) for g in gs]
+        P.need(len(gs) != 1 or want[0] == got, f"bucket {b['id']}: its kv group (kv_heads, head_dim, element bytes) {want[0]} is not "
+               f"its runtime's {got} (refused)")
 P_ = C.POINTER
 _P_I32, _P_U32, _P_U64, _P_F32 = P_(C.c_int32), P_(C.c_uint32), P_(C.c_uint64), P_(C.c_float)
 _I32 = "i" if array.array("i").itemsize == 4 else "l"
@@ -305,6 +322,8 @@ class GcBackend:
         br = P.open_branch(self.stage, ws, pick, drafter_files=dws, sku=sku, ordinal=device, price=price, allow_broken=allow_broken)
         m, b, lad, pf, ids, pol = br.m, br.bucket, got["lad"], got["pf"], got["ids"], got["pol"]
         self.m, self.bucket, self.ladder, self.pf = m, b, lad, pf
+        if (b.get("spec_caps") or {}).get("checkpoints") == "none":
+            state_pages = 0   # a bucket that declares no checkpoints gets no snapshot pages: nothing restores its state
         if self.spec_note:
             self._say(self.spec_note)
         pol_s = (policy or self._policy(pol)) if self.spec else None
@@ -332,6 +351,7 @@ class GcBackend:
         self.paged = bool(lo.flags & L_PAGED)
         self.state_pages = lo.state_pages   # snapshot pages: ids num_blocks ..., only copy_blocks addresses them
         self.bounded = bool(lo.flags & L_BOUNDED)   # window ring or recurrent state in the sequence's slot: a prefix is not shareable by block
+        declared(lo, [x for x in m["buckets"] if x["id"] in ids and x["role"] == "target"], self.paged)
         restore = (b.get("spec_caps") or {}).get("state_restore") is True   # a pair whose pack declares snapshot restore keeps a prefix cache
         self.prefix_cache = (not self.spec or restore) and ((self.paged and not self.bounded) or self.state_pages > 0)
         self.vocab_size, self.max_seqs, self.max_len, self.feat_width = lo.vocab, lo.max_seqs, lo.max_ctx, lo.feat_width

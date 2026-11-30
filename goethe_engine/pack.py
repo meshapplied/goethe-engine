@@ -48,6 +48,7 @@ FEATURES = {                        # manifest requires[]: the features this loa
     "default_accept": "0.3.15",     # spec_caps.default_accept: the acceptance a pair runs by default
     "round_step": "0.3.15",         # spec_caps.round_step: sampled rounds chained on the device
     "state_restore": "0.3.15",      # spec_caps.state_restore: a turn resumed from its snapshot
+    "io_bounds": "0.3.16",          # buckets[].io.bounds: requests outside a parameter's bounds are refused
 }
 MAX_RAW = 4 << 30                   # bytes: no blob inflates past this (xz bombs are refused as the output grows)
 XZ_MEM = 64 << 20                   # bytes: xz decoder memory limit
@@ -63,6 +64,19 @@ PLATFORM = "cuda"                       # the platform of a bucket without the f
 KINDS = ("decode", "stream", "prefill", "verify", "encode")   # encode: a prefill-only graph (embedding, an encoder); never a decode bucket
 MESH_AXES = ("dp", "tp", "pp", "ep", "sp")  # data, tensor, pipeline, expert, sequence / context parallel
 MODEL_TYPE = "decoder"                  # model.type of a manifest without the field
+CHECKPOINTS = ("none", "turn", "block")  # spec_caps.checkpoints: where a sequence's state is saved for a restore
+KV_BYTES = {"f16": 2, "bf16": 2, "fp8": 1, "int8": 1}   # kv_groups[].dtype -> bytes per element unscaled; an open enum: appended, never reinterpreted
+BOUNDS = ("minimum", "exclusiveMinimum", "maximum")      # io.bounds: the JSON Schema subset a bucket narrows a parameter with
+_int = lambda v, lo=0: isinstance(v, int) and not isinstance(v, bool) and v >= lo
+_strs = lambda v: isinstance(v, list) and all(isinstance(x, str) for x in v)
+SPEC_CAPS = {   # spec_caps key -> its type; every key on every target bucket from minor 5 (3.5, 4.5): absent is never "supported"
+    "verify": _strs, "tree_mask": lambda v: isinstance(v, bool), "verify_widths": lambda v: isinstance(v, list) and all(_int(x, 1) for x in v),
+    "max_nodes": lambda v: _int(v, 1), "max_beam": lambda v: _int(v, 1), "recurrent_commit": _strs,
+    "accept": lambda v: isinstance(v, list) and all(a in ACCEPT for a in v), "round_step": lambda v: isinstance(v, bool),
+    "state_restore": lambda v: isinstance(v, bool), "paged_kv": lambda v: isinstance(v, bool), "checkpoints": lambda v: isinstance(v, str)}
+KV_GROUP = dict(layers=lambda v: isinstance(v, list) and v and all(_int(x) for x in v), kv_heads=lambda v: _int(v, 1),
+                head_dim=lambda v: _int(v, 1), dtype=lambda v: isinstance(v, str) and v, scale=lambda v: isinstance(v, str) and v,
+                window=_int, ring_rows=_int, bytes_per_token=lambda v: _int(v, 1))
 
 
 class PackError(Refused):
@@ -150,6 +164,12 @@ def validate(m, loader_abi=ABI):
             need(dacc != "rejection" or (b.get("determinism") == "tolerance" and "rejection" in (acc or ())),
                  f"bucket {b['id']}: spec_caps.default_accept 'rejection' needs determinism tolerance and 'rejection' in spec_caps.accept")
         mesh_key(b.get("mesh"), b["id"])
+        if pv[1] >= 5:
+            day_one(b)
+        if "bounds" in (b.get("io") or {}):
+            bounds(b, req)
+        if "kv_groups" in b:
+            kv_groups(b["kv_groups"], f"bucket {b['id']}")
         for rel, h in b["files"].items():
             need(HEX.match(h) and safe_rel(rel), f"bucket {b['id']}: bad file entry {rel!r}")
     for b in m["buckets"]:
@@ -171,6 +191,67 @@ def validate(m, loader_abi=ABI):
         need(pol["kind"] not in ("ar", "mtp") or 1 <= int(pol.get("K", 0)) < vw,
              f"spec {s}: {pol['kind']} K outside 1 .. {vw - 1}")
     return m
+
+
+INVARIANT_OVER = ("batch", "chunk", "restore", "chained_rounds")   # buckets[].invariant_over: what a bucket's determinism covers
+
+
+def invariant_over(b):
+    """What bucket b's determinism covers as this engine runs it: nothing at tolerance, else a chunked prefill, the batch when it serves
+    several lanes, a restored turn when it checkpoints, chained rounds when it steps sampled rounds on the device."""
+    sc, on = b.get("spec_caps") or {}, b.get("determinism") != "tolerance"
+    return [x for x, c in (("batch", lanes(b) > 1), ("chunk", True), ("restore", sc.get("checkpoints") in CHECKPOINTS[1:]),
+                           ("chained_rounds", sc.get("round_step") is True)) if on and c]
+
+
+def day_one(b):
+    """The fields a bucket declares from minor 5 (3.5, 4.5), each written by the builder (absent is never read as supported): platform and mesh; on a target
+    bucket every spec_caps key, invariant_over (its known values exactly invariant_over(b): a narrower coverage is a later minor),
+    io.bounds and kv_groups."""
+    w = f"bucket {b['id']}: from pack abi minor 5 (3.5, 4.5)"
+    need(isinstance(b.get("platform"), str) and isinstance(b.get("mesh"), dict), f"{w} platform and mesh ({{}} = one device) are required")
+    if b["role"] != "target":
+        return
+    sc = b.get("spec_caps")
+    bad = sorted(k for k, ok in SPEC_CAPS.items() if not isinstance(sc, dict) or k not in sc or not ok(sc[k]))
+    need(not bad, f"{w} spec_caps writes every key ({', '.join(SPEC_CAPS)}: false, [], 1 or none where the bucket has none); "
+         f"missing or mistyped: {bad}")
+    vw = max(sc["verify_widths"] or [b["ncol"]])
+    need(sc["max_beam"] <= sc["max_nodes"] <= vw, f"{w} spec_caps max_beam {sc['max_beam']} <= max_nodes {sc['max_nodes']} <= the verify width {vw}")
+    need(not sc["state_restore"] or sc["checkpoints"] != "none", f"{w} spec_caps.state_restore needs checkpoints turn or block, not none")
+    inv, want = b.get("invariant_over"), invariant_over(b)
+    need(_strs(inv) and len(set(inv)) == len(inv) and sorted(x for x in inv if x in INVARIANT_OVER) == sorted(want),
+         f"{w} invariant_over {inv!r} must be {want}: what its determinism covers as this engine runs it")
+    need("bounds" in (b.get("io") or {}), f"{w} io.bounds is required ({{}}: only the parameter schema's ranges)")
+    need("kv_groups" in b, f"{w} kv_groups is required ([] for a bucket without KV)")
+
+
+def bounds(b, req):
+    """A bucket's io.bounds {param in io.params: {minimum | exclusiveMinimum | maximum: number}}, which params.check applies on top of
+    the parameter schema; a pack that bounds a parameter requires io_bounds (an engine that ignores bounds refuses the pack)."""
+    io, w = b["io"], f"bucket {b['id']}: io.bounds"
+    bs, have = io["bounds"], io.get("params") or []
+    num = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool)
+    need(isinstance(bs, dict) and all(isinstance(r, dict) and r and all(k in BOUNDS and num(x) for k, x in r.items()) for r in bs.values()),
+         f"{w} {bs!r} must map parameters to {{{' | '.join(BOUNDS)}: number}}")
+    need(set(bs) <= set(have), f"{w} names {sorted(set(bs) - set(have))}, which io.params does not list")
+    need(not bs or "io_bounds" in req, f"{w}: a pack that bounds a parameter lists io_bounds in requires")
+
+
+def kv_groups(gs, what):
+    """A per-group KV table checked: every field typed, each attention layer in exactly one group (ids 0 .. N-1),
+    an unscaled group of a known dtype sized K + V over its layers, a ring only on a window and holding it. O(layers)."""
+    need(isinstance(gs, list) and all(isinstance(g, dict) and all(k in g and ok(g[k]) for k, ok in KV_GROUP.items()) for g in gs),
+         f"{what}: kv_groups is a list of {{{', '.join(KV_GROUP)}}} ([] for no KV)")
+    ids = sorted(x for g in gs for x in g["layers"])
+    need(ids == list(range(len(ids))), f"{what}: kv_groups layers {ids} must name each attention layer 0 .. N-1 exactly once")
+    for g in gs:
+        e = KV_BYTES.get(g["dtype"]) if g["scale"] == "none" else None   # another dtype or a scale layout: sized by its builder
+        need(e is None or g["bytes_per_token"] == 2 * len(g["layers"]) * g["kv_heads"] * g["head_dim"] * e,
+             f"{what}: a kv group's bytes_per_token {g['bytes_per_token']} is not K + V of its {len(g['layers'])} layers "
+             f"x {g['kv_heads']} heads x {g['head_dim']} x {e} B ({g['dtype']})")
+        need(not g["ring_rows"] or g["window"] and g["ring_rows"] >= g["window"],
+             f"{what}: a kv group's ring_rows {g['ring_rows']} needs a window it holds (window {g['window']})")
 
 
 def arches(m):
@@ -803,13 +884,16 @@ def need_bucket(m, sku, want, what):
 
 
 def usable(m, b):
-    """Why this loader cannot run bucket b ("" if it can): a runtime or role it does not know. Contract and body labels
+    """Why this loader cannot run bucket b ("" if it can): a runtime, role or spec_caps.checkpoints value it does not know. Contract and body labels
     are opaque strings the pack declares: matched by exact string, never enumerated here."""
     rt = b.get("runtime") or m["runtime"]
     if rt.get("kind") not in RUNTIMES or rt.get("version") not in RUNTIMES[rt.get("kind")]:
         return f"runtime {rt.get('kind')} {rt.get('version')}"
     if b["role"] not in ROLES:
         return f"role {b['role']}"
+    ck = (b.get("spec_caps") or {}).get("checkpoints", "none")
+    if ck not in CHECKPOINTS:
+        return f"checkpoints {ck}"
     return ""
 
 
@@ -1215,7 +1299,9 @@ DRAFTER) and records in PACK.check.json, per arch, the targets and pairs it chec
 batch bucket's lanes, at invariant numerics a batch samples what each sequence alone samples and a chunked prefill continues as a whole one;
 the runtime serves exactly each pair's lanes and each samples at temperature 1 what its target alone samples (a tolerance pair
 that declares spec_caps.default_accept "rejection": greedy equals its target alone, sampling stays in the vocabulary and live, and its
-tokens 2-3 over 4096 seeds pass a chi-square test against the target alone's, recorded as chi2 {pair: {n, p}}); index build lists a pack's paired targets only on arches it passed,
+tokens 2-3 over 4096 seeds pass a chi-square test against the target alone's, recorded as chi2 {pair: {n, p}}); from minor 5 each checked
+target's invariant_over values are proved on its own handle (proved: per bucket the values that passed) and a declared max_beam above 1
+or checkpoints block, or turn without a restore proof, fails; index build lists a pack's paired targets (from minor 5 any target) only on arches it passed,
 and no variant of an arch whose record failed; exit 0 passed, 1 failed.
 plan reads a PREFIX file and prints {"manifest_sha256", "variants": [{id, role, quant, source, files [{name, bytes}], max_ctx, runs, why}]}:
 what each variant downloads and whether the visible device runs it (runs null without a visible device); no weights needed.

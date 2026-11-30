@@ -175,7 +175,13 @@ device). No weights are needed; compare `manifest_sha256` with the index entry's
 Builds a pack from a pack SPEC (JSON, data only; the format is in `goethe_engine/build.py`): SKUs with their built library and
 `requires`, variants with `quant`, `source` and their model files, plan blobs, bucket templates (expanded per SKU), speculative pairs and
 measured bench rows. A template is named `contract.suffix` (its bucket id is `role.sku.contract.suffix`); `spec` and `measured` name
-templates that way, and a name used twice is refused. The builder reads what a build can read: structure from the model files, weight
+templates that way, and a name used twice is refused. From pack ABI minor 5 a template writes `platform` and `mesh` (`{}`: one
+device), and a target template every `spec_caps` key (`verify`, `tree_mask`, `verify_widths`, `max_nodes`, `max_beam`,
+`recurrent_commit`, `accept`, `round_step`, `state_restore`, `paged_kv`, `checkpoints` none | turn | block; false, `[]`, 1 or none where it
+has none), `invariant_over` (what its determinism covers: `[]` at tolerance, else `chunk`, `batch` when `lanes` > 1, `restore` when it
+checkpoints, `chained_rounds` with `round_step`), `io.bounds` (`{param: {minimum, exclusiveMinimum, maximum}}` narrowing `io.params`;
+a pack with a bound lists `io_bounds` in `requires`) and `kv_groups` (`[{layers, kv_heads, head_dim, dtype, scale, window, ring_rows,
+bytes_per_token}]`, each attention layer in one group; `[]` without KV), each checked against the runtime's layout when it opens. The builder reads what a build can read: structure from the model files, weight
 sizes and sha256, `cuda` from `nvcc`; `step_us` and the hw record hash only from `measured`. It writes through `pack.write` and prints `{"manifest_sha256", "out", "variants", "buckets"}`.
 Exit 1: a library not built, a manifest `pack.write` refuses, no `nvcc`.
 
@@ -203,10 +209,14 @@ sampling stays in the vocabulary and live, and its sampled tokens 2-3 over 4096 
 two-sample chi-square at p 0.01, recorded with N and p as `chi2`). It also proves, at invariant numerics,
 that a prompt continues the same prefilled whole and in 16-token chunks, and, for an invariant pair whose bucket declares `spec_caps.state_restore`,
 that a turn restored from its snapshot (after the turn before ran on past it) continues as a cold one. A pair whose bucket declares
-`spec_caps.round_step` has its sampled rounds chained, so the seed check proves those too. Records the result per arch in
-`FILE.check.json`, bound to the manifest's sha256 (a run on another arch's device adds that arch). `index build` lists a paired
-target only on arches with a passing record, and no variant on an arch whose record failed. Prints `{"pairs", "targets", "failures"}`;
-exit 1 when a check fails.
+`spec_caps.round_step` has its sampled rounds chained, so the seed check proves those too. From pack ABI minor 5 each checked target
+bucket's declarations are claims too: every `invariant_over` value is proved on a handle of that bucket (`batch` by the batch check,
+`chunk` by the 16-token chunk check, `restore` by the restored turn, for a target alone through its prefix cache, `chained_rounds` by
+the seed check), and `spec_caps.max_beam` above 1, `checkpoints` `block`, or `checkpoints` `turn` without a restore proof fail. Records
+the result per arch in `FILE.check.json`, bound to the manifest's sha256 (a run on another arch's device adds that arch). `index build`
+lists a paired target (from minor 5 any target) only on arches with a passing record, and no variant on an arch whose record failed.
+Prints `{"pairs", "targets", "failures", "proved"}` (`proved`: per bucket the `invariant_over` values whose proof passed); exit 1 when
+a check fails.
 
 - `FILE`, `--weights TARGET DRAFTER` (required; `--weights TARGET` for a pack without speculative pairs), `--sku S`
 

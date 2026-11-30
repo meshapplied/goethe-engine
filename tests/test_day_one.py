@@ -1,0 +1,148 @@
+"""Pack ABI minor 5: the day-one fields every bucket writes (platform, mesh; on targets every spec_caps key, invariant_over, io.bounds,
+kv_groups), refused when absent or inconsistent, honoured by params.check and checked against the runtime's layout at open."""
+import pytest
+
+from goethe_engine import gc_c, pack as P, params
+from goethe_engine.errors import InvalidParameter
+from goethe_engine.gc_c import GcBackend
+from test_pack import minor_fields
+from toypack import toy_pack
+
+
+def caps(**kw):
+    return lambda b: b["spec_caps"].update(kw)
+
+
+def group(**kw):
+    return lambda b: b["kv_groups"][0].update(kw)
+
+
+def io(**kw):
+    return lambda b: b["io"].update(kw)
+
+
+def drop(k, sub=None):
+    return lambda b: (b[sub] if sub else b).pop(k)
+
+
+@pytest.mark.parametrize("edit,refused", [
+    (lambda b: None, None),
+    (drop("platform"), "platform and mesh"),
+    (drop("mesh"), "platform and mesh"),
+    (drop("paged_kv", "spec_caps"), r"missing or mistyped: \['paged_kv'\]"),
+    (caps(max_nodes="1"), r"missing or mistyped: \['max_nodes'\]"),
+    (caps(checkpoints=None), r"missing or mistyped: \['checkpoints'\]"),
+    (caps(max_nodes=3), "max_nodes 3 <= the verify width 2"),
+    (caps(max_beam=2), "max_beam 2 <= max_nodes 1"),
+    (caps(state_restore=True), "state_restore needs checkpoints turn or block"),
+    (lambda b: b.update(invariant_over=["chunk"]), r"must be \['batch', 'chunk'\]"),       # narrower than the engine runs it
+    (lambda b: b.update(invariant_over=["batch", "chunk", "restore"]), r"must be \['batch', 'chunk'\]"),   # restore without checkpoints
+    (lambda b: b.update(invariant_over=["batch", "chunk", "a_later_minor"]), None),      # a value this engine does not know: ignored
+    (lambda b: b.update(determinism="tolerance"), r"must be \[\]"),                       # a tolerance bucket covers nothing
+    (lambda b: (b["spec_caps"].update(checkpoints="turn"), b["invariant_over"].append("restore")), None),
+    (drop("bounds", "io"), "io.bounds is required"),
+    (drop("kv_groups"), "kv_groups is required"),
+    (lambda b: b.update(kv_groups=[]), None),                                              # no KV declared: refused at open, below
+    (group(layers=[1]), "each attention layer 0 .. N-1 exactly once"),
+    (lambda b: b["kv_groups"].append(dict(b["kv_groups"][0])), "each attention layer 0 .. N-1 exactly once"),
+    (group(bytes_per_token=3), "not K \\+ V of its 1 layers"),
+    (group(kv_heads=0), "kv_groups is a list of"),
+    (group(dtype="a_later_dtype", bytes_per_token=3), None),                               # an open enum: never sized as another dtype
+    (group(ring_rows=8), "needs a window it holds"),
+    (group(window=16, ring_rows=8), "needs a window it holds"),
+    (io(params=["top_k"], bounds={"top_k": {"maximum": 4096}}), "lists io_bounds in requires"),
+    (io(bounds={"top_k": {"maximum": 4096}}), r"names \['top_k'\], which io.params does not list"),
+    (io(params=["top_k"], bounds={"top_k": {"max": 4096}}), "must map parameters"),
+    (io(params=["top_k"], bounds={"top_k": {}}), "must map parameters"),
+])
+def test_minor_5_refuses_a_bucket_without_its_day_one_fields(tmp_path, key, mocklib, edit, refused):
+    def fields(m):
+        minor_fields(m)
+        edit(m["buckets"][0])
+    pack, _, _ = toy_pack(str(tmp_path), key, mocklib, abi="3.5.0", mutate=fields)
+    if refused is None:
+        P.verify(pack, trusted=(key.kid,))
+    else:
+        with pytest.raises(P.PackError, match=refused):
+            P.verify(pack, trusted=(key.kid,))
+
+
+def test_a_minor_5_drafter_writes_platform_and_mesh_only_and_an_older_minor_needs_none(tmp_path, key, mocklib):
+    def fields(m):
+        minor_fields(m)
+        m["buckets"][1].pop("platform")
+    pack, _, _ = toy_pack(str(tmp_path / "a"), key, mocklib, abi="3.5.0", spec=True, mutate=fields)
+    with pytest.raises(P.PackError, match="drafter.mock.K1.1.256: from pack abi minor 5"):
+        P.verify(pack, trusted=(key.kid,))
+    pack, _, _ = toy_pack(str(tmp_path / "b"), key, mocklib, abi="3.5.0", spec=True, mutate=minor_fields)
+    assert P.verify(pack, trusted=(key.kid,))["buckets"][1].get("spec_caps") is not None
+
+
+def test_a_bucket_whose_checkpoints_value_this_engine_does_not_know_is_skipped(tmp_path, key, mocklib):
+    def fields(m):
+        minor_fields(m)
+        m["buckets"][1]["spec_caps"]["checkpoints"] = "a_later_minor"
+    pack, _, _ = toy_pack(str(tmp_path), key, mocklib, abi="3.5.0", mutate=fields)
+    m = P.verify(pack, trusted=(key.kid,))
+    assert P.usable(m, m["buckets"][1]) == "checkpoints a_later_minor" and P.select(m, sku="mock", B=2)["ncol"] == 2
+    with pytest.raises(P.PackError, match="checkpoints a_later_minor"):
+        P.select(m, sku="mock", B=8)
+
+
+@pytest.mark.parametrize("req,bad", [
+    (dict(top_k=4096, top_p=1.0), None),
+    (dict(top_k=4097), r"top_k \(this pack's io.bounds\): <= 4096"),
+    (dict(top_p=0.0), "top_p: > 0"),                 # the parameter schema still applies first
+    (dict(temperature=0.5), None),
+    (dict(temperature=2.5), r"temperature \(this pack's io.bounds\): <= 2"),
+])
+def test_io_bounds_narrow_a_parameter_beyond_its_schema(req, bad):
+    b = dict(io=dict(params=["top_k", "top_p", "temperature"], bounds={"top_k": {"maximum": 4096}, "temperature": {"maximum": 2}}))
+    if bad is None:
+        assert params.check("generate", req, b) == req
+    else:
+        with pytest.raises(InvalidParameter, match=bad):
+            params.check("generate", req, b)
+
+
+@pytest.mark.parametrize("spec,edit,refused", [
+    (False, lambda b: None, None),
+    (True, lambda b: None, None),                                        # a pair's runtime KV is not paged, as its target declares
+    (False, caps(paged_kv=False), "declares paged_kv False; its runtime's KV is paged"),
+    (True, caps(paged_kv=True), "declares paged_kv True; its runtime's KV is not paged"),
+    (False, group(layers=[0, 1], bytes_per_token=8), "kv_groups name 2 attention layers, its runtime has 1"),
+    (False, lambda b: b.update(kv_groups=[]), "kv_groups name 0 attention layers, its runtime has 1"),
+    (False, group(kv_heads=2, bytes_per_token=8), r"\(kv_heads, head_dim, element bytes\) \(2, 1, 2\) is not its runtime's \(1, 1, 2\)"),
+    (False, group(dtype="fp8", bytes_per_token=2), r"\(1, 1, 1\) is not its runtime's \(1, 1, 2\)"),
+    (False, group(dtype="bf16"), None),                                  # a 16-bit KV either way: same bytes, no reinterpretation
+])
+def test_the_runtime_layout_must_match_what_the_buckets_declare(tmp_path, key, mocklib, spec, edit, refused):
+    def fields(m):
+        minor_fields(m)
+        edit(m["buckets"][0])
+    pack, w, dw = toy_pack(str(tmp_path), key, mocklib, abi="3.5.0", spec=spec, mutate=fields)
+    kw = dict(drafter_weights=dw, B=1) if spec else dict(B=2)
+    if refused is None:
+        GcBackend(pack, w, sku="mock", trusted=(key.kid,), **kw).close()
+    else:
+        with pytest.raises(P.PackError, match=refused):
+            GcBackend(pack, w, sku="mock", trusted=(key.kid,), **kw)
+
+
+def test_a_kv_dtype_this_engine_does_not_know_is_refused_never_read_as_another(toy, key, monkeypatch):
+    monkeypatch.setattr(gc_c, "KV_DTYPE", {1: "fp8"})     # the mock reports GC_KV_F16 (0): unknown to this table
+    with pytest.raises(P.PackError, match="KV dtype 0 is not one this engine knows"):
+        GcBackend(toy[0], toy[1], sku="mock", trusted=(key.kid,), B=2)
+
+
+@pytest.mark.parametrize("checkpoints,pages", [("none", 0), ("turn", 4)])
+def test_a_bucket_without_checkpoints_gets_no_snapshot_pages(tmp_path, key, mocklib, checkpoints, pages):
+    def fields(m):
+        minor_fields(m)
+        for b in m["buckets"]:
+            b["spec_caps"]["checkpoints"] = checkpoints
+            b["invariant_over"] = P.invariant_over(b)
+    pack, w, _ = toy_pack(str(tmp_path), key, mocklib, abi="3.5.0", mutate=fields)
+    be = GcBackend(pack, w, sku="mock", trusted=(key.kid,), B=2)
+    assert be.L.gck_mock_last_state_pages() == pages
+    be.close()
