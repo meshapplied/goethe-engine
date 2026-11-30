@@ -139,11 +139,12 @@ def test_pair_selection_fit_and_flat_pack_for_batched_spec(tmp_path, key, mockli
 
 
 def test_pack_check_verifies_batched_spec_pass_and_fail(monkeypatch):
-    def make_fake_model(corrupt_batch):
+    def make_fake_model(corrupt_batch, seqs=4, **typed):
         b1 = dict(id="target.mock.K1.4v.256", role="target", contract="K1", sku="mock", ncol=4, batch=False, maxctx=256,
                   determinism="batch_invariant", act="a8", kv="f16", requires=dict(arch="sm_120a"), spec_caps=dict(state_restore=False))
         b4 = dict(id="target.mock.K1.4b4v.256", role="target", contract="K1", sku="mock", ncol=4, batch=True, maxctx=256,
                   determinism="batch_invariant", act="a8", kv="f16", requires=dict(arch="sm_120a"), spec_caps=dict(state_restore=False))
+        b4.update(typed)
         bd = dict(id="drafter.mock.K1.1.256", role="drafter", contract="K1", sku="mock", ncol=1, batch=False, maxctx=256,
                   determinism="batch_invariant", act="a8", kv="f16", requires=dict(arch="sm_120a"), spec_caps=dict())
         manifest = dict(
@@ -161,7 +162,7 @@ def test_pack_check_verifies_batched_spec_pass_and_fail(monkeypatch):
                     raise P.PackError("no tolerance")
                 is_spec = drafter is not None
                 b = (b4 if B > 1 else b1) if is_spec else b1
-                be = FakeBatchedSpecBackend(max_seqs=4 if (is_spec and B > 1) else 1,
+                be = FakeBatchedSpecBackend(max_seqs=seqs if (is_spec and B > 1) else 1,
                                             spec_width=4 if is_spec else 0,
                                             corrupt_batch=corrupt_batch and is_spec and B > 1)
                 be.spec = is_spec
@@ -194,6 +195,14 @@ def test_pack_check_verifies_batched_spec_pass_and_fail(monkeypatch):
     monkeypatch.setattr(api_mod, "Model", make_fake_model(corrupt_batch=True))
     res_bad = B.check("toy.gcpack", "w", "d", n=8)
     assert any("batched sample differs" in f for f in res_bad["failures"])
+
+    # typed lanes (minor 4): the check reads the field, never ncol or batch
+    monkeypatch.setattr(api_mod, "Model", make_fake_model(corrupt_batch=False, batch=False, lanes=4))
+    res_typed = B.check("toy.gcpack", "w", "d", n=8)
+    assert res_typed["failures"] == [] and "target.mock.K1.4b4v.256" in res_typed["pairs"], res_typed
+    monkeypatch.setattr(api_mod, "Model", make_fake_model(corrupt_batch=False, seqs=2))
+    res_seqs = B.check("toy.gcpack", "w", "d", n=8)
+    assert any("lanes is 4, the runtime serves max_seqs=2" in f for f in res_seqs["failures"]), res_seqs
 
 
 def test_pack_fit_batched_spec_counts_target_slots_and_combined_kv():

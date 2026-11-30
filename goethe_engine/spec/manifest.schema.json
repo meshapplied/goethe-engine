@@ -1,7 +1,7 @@
 {
  "$schema": "https://json-schema.org/draft/2020-12/schema",
  "title": "gc-pack manifest (pack ABI 3.x / 4.x)",
- "description": "Versioning: abi is MAJOR.MINOR.PATCH; a minor only adds optional fields and enum values (readers ignore unknown fields and skip buckets with unknown enum values); a major may change anything and a reader refuses another major. model.name is required from minor 1; requires from minor 3 (the engine features the pack needs, goethe_engine.pack.FEATURES; [] for none; a loader that lacks one refuses the pack, at any minor). Signed: the digest is sha256(domain + manifest bytes), domain gc-pack-3 or gc-pack-4 by the container magic.",
+ "description": "Versioning: abi is MAJOR.MINOR.PATCH; a minor only adds optional fields and enum values (readers ignore unknown fields and skip buckets with unknown enum values); a major may change anything and a reader refuses another major. model.name is required from minor 1; requires from minor 3 (the engine features the pack needs, goethe_engine.pack.FEATURES; [] for none; a loader that lacks one refuses the pack, at any minor); buckets[].lanes from minor 4 (before it lanes is derived: a batch bucket's ncol, else 1). Signed: the digest is sha256(domain + manifest bytes), domain gc-pack-3 or gc-pack-4 by the container magic.",
  "type": "object",
  "required": ["schema", "abi", "compiler", "model", "arch", "cuda", "runtime", "contracts", "buckets", "variants"],
  "properties": {
@@ -53,6 +53,7 @@
      "id": {"type": "string"}, "role": {"enum": ["target", "drafter"]}, "variant": {"type": "string"}, "sku": {"type": "string"},
      "contract": {"type": "string"}, "contract_rev": {"type": "integer", "minimum": 1},
      "ncol": {"type": "integer", "minimum": 1}, "batch": {"type": "boolean"}, "maxctx": {"type": "integer", "minimum": 1},
+     "lanes": {"type": "integer", "minimum": 1, "description": "sequences one step serves: a batch bucket's columns, a pair target's sequences; a runtime reads it from manifest.json, never from the bucket id"},
      "weights": {"type": "integer", "minimum": 0},
      "files": {"type": "object", "additionalProperties": {"type": "string", "pattern": "[0-9a-f]{64}"}},
      "lib": {"type": "string"}, "plan": {"type": "string"},

@@ -110,7 +110,7 @@ typedef struct gc_layout {
   uint32_t flags;              /* GC_L_* */
   uint32_t vocab;
   uint32_t max_cols;           /* most tokens one gc_step accepts across all work items (spec: verify width) */
-  uint32_t max_seqs;           /* live sequences (slots) */
+  uint32_t max_seqs;           /* live sequences (slots); a speculative pair: its target bucket's manifest lanes, never derived from an id */
   uint32_t max_ctx;            /* longest sequence, tokens */
   uint32_t block_size;         /* KV rows per block (paged); max_ctx for slot-contiguous KV */
   uint32_t num_blocks;         /* blocks in the pool */
