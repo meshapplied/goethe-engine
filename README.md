@@ -208,12 +208,12 @@ and 3, and greedy: a pair passes when its runtime serves exactly the target buck
 alone (one sequence and, for `lanes` > 1, a batch), each seed samples what its target alone
 samples and the seeds differ, each with every acceptance rule the handle serves per request (a rejection rule: sampling stays in the vocabulary and live, and its sampled tokens 2-3 over 4096 seeds are distributed as the target alone's by a
 two-sample chi-square at p 0.01, recorded with N and p as `chi2`). It also proves, at invariant numerics,
-that a prompt continues the same prefilled whole and in 16-token chunks, and, for an invariant pair whose bucket declares `spec_caps.state_restore`,
+that a prompt continues the same prefilled whole, in 16-token chunks, split before its last token and split at its last block boundary, and, for an invariant pair whose bucket declares `spec_caps.state_restore`,
 that a turn restored from its snapshot (after the turn before ran on past it and another conversation ran on the handle) continues
 as a cold one, greedy and with each seed, and that the turn hit a snapshot at all. A pair whose bucket declares
 `spec_caps.round_step` has its sampled rounds chained, so the seed check proves those too. From pack ABI minor 5 each checked target
 bucket's declarations are claims too: every `invariant_over` value is proved on a handle of that bucket (`batch` by the batch check,
-`chunk` by the 16-token chunk check, `restore` by the restored turn, for a target alone through its prefix cache, `chained_rounds` by
+`chunk` by the chunk and split checks, `restore` by the restored turn, for a target alone through its prefix cache, `chained_rounds` by
 the seed check), and `spec_caps.max_beam` above 1, `checkpoints` `block`, or `checkpoints` `turn` without a restore proof fail. For
 each target bucket alone with `lanes` B > 1 it measures, and never fails on, a TTFT cell: B new prompts admitted in one step against
 B single prefills, recorded as `ttft` per bucket (`lanes`, `serial_ms`, `batch_ms` and `gain`, their ratio); for those and each pair

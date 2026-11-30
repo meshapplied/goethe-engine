@@ -31,6 +31,7 @@ typedef struct {
   int32_t last_tok;
   int has_last;
   int used;
+  int after_chunk;   /* its last item was a prompt chunk that wanted no row */
 } seqent;
 
 typedef struct {
@@ -436,6 +437,8 @@ static int exec_step(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
     e->nb = w->n_blocks;
     e->blocks = malloc(w->n_blocks * 4);
     memcpy(e->blocks, w->blocks, w->n_blocks * 4);
+    int tail = w->n_tokens == 1 && w->pos > 0 && e->after_chunk;   /* a prompt's 1-token last chunk */
+    e->after_chunk = w->want == 0;
     int dep[4096];
     if (w->n_tokens > 4096) return fail(h, GC_E_ARG, "too many tokens");
     for (uint32_t j = 0; j < w->n_tokens; j++) {
@@ -473,6 +476,9 @@ static int exec_step(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
         float lg[VOCAB];
         if (getenv("GCK_MOCK_CHUNK_SKEW") && w->n_tokens > 1) hh ^= w->n_tokens;   /* a prefill whose result depends on its chunk */
         if (getenv("GCK_MOCK_BATCH_SKEW") && n > 1) hh ^= n;   /* a step whose result depends on its batch */
+        if (getenv("GCK_MOCK_TAIL_SKEW") && tail) hh ^= 1;   /* a 1-token last chunk read wrong */
+        if (getenv("GCK_MOCK_EDGE_SKEW") && w->n_tokens > 1 && w->n_tokens <= BSZ && w->pos && w->pos % BSZ == 0)
+          hh ^= 2;   /* a last chunk of at most one block that starts on a block boundary read wrong */
         for (int v = 0; v < VOCAB; v++) lg[v] = rowv(hh, v);
         if (force_nan) lg[0] = NAN;
         if (dev_tok) {

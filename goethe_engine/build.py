@@ -149,7 +149,7 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
     request's on the same handle (decode records per bucket lanes B, one_tok_s, batch_tok_s and gain batch_tok_s / one_tok_s: about 1
     where the runtime decodes its lanes in a serial loop, up to B where it batches).
     From minor 5 every checked target bucket's declarations are claims too: each invariant_over value has its proof on a handle of
-    that bucket (batch: the batch above; chunk: a prefill in 16-token chunks continues as the target alone's whole one; restore: the
+    that bucket (batch: the batch above; chunk: a prefill in 16-token chunks, split before its last token and split at its last block boundary each continues as the target alone's whole one; restore: the
     restored-turn proof, for a target alone through its prefix cache; chained_rounds: the pair's seed check), and a declared max_beam
     above 1, checkpoints block, or checkpoints turn without a restore proof fails (no engine path exercises them); proved lists per
     bucket the values whose proof passed. O(pairs x (seeds x n + draws) + lanes x (n + TTFT_REPS)) steps."""
@@ -189,7 +189,7 @@ def handles(pack, weights, trusted, sku):
 def _check(model, drafter, n, draws):
     # ponytail: the pairs the loader picks per numerics, not every pair of the arch; check each when a pack serves a pair by policy
     pairs, targets, failures, arch, chi2, ttft, decode = [], [], [], None, {}, {}, {}
-    proof, chunked, by = {}, {}, {}   # bucket id -> {invariant_over value: passed}; -> (prompt, its 16-token chunked continuation); -> bucket
+    proof, chunked, by = {}, {}, {}   # bucket id -> {invariant_over value: passed}; -> (prompt, {split: its continuation}); -> bucket
     def runs(mo, prompt, seeds=SEEDS, accept=None):
         return [batch_run(mo, [(prompt, s)], 1.0 if s else 0.0, accept=accept)[0] for s in seeds]
     def batch_items(vocab, nb):
@@ -262,12 +262,19 @@ def _check(model, drafter, n, draws):
             return t2, got + runs(mo, t2, SEEDS)
         except RuntimeError as e:
             return t2, e
-    def chunk(mo, bid, long):   # long prefilled in 16-token chunks on this handle, compared with the target alone's whole one below
-        if bid not in chunked:
+    def chunk(mo, bid, long):   # long prefilled in 16-token chunks, split before its last token and at its last block boundary on this
+        if bid in chunked:      # handle, each compared with the target alone's whole one below
+            return
+        n, bs, outs, ks = len(long), mo.backend.geometry.block_size, {}, set()
+        for split, k in (("in 16-token chunks", 16), ("split before its last token", n - 1), ("split at its last block boundary", (n - 1) // bs * bs)):
+            if not 0 < k < n or k in ks:   # a token budget of k prefills chunks of k, k, ...: the last two make one split each
+                continue
+            ks.add(k)
             try:
-                chunked[bid] = tuple(long), runs(mo.with_config(dict(prefix_cache=False, max_num_batched_tokens=16)), long, (None, 1))
+                outs[split] = runs(mo.with_config(dict(prefix_cache=False, max_num_batched_tokens=k)), long, (None, 1))
             except RuntimeError as e:
-                chunked[bid] = tuple(long), e
+                outs[split] = e
+        chunked[bid] = tuple(long), outs
     def ckpt(mo, bid):   # a target alone that declares checkpoints restores its turns through its prefix cache (a fresh runner)
         fresh = mo.with_config(None)
         if (by[bid].get("spec_caps") or {}).get("checkpoints") in P.CHECKPOINTS[1:] and fresh.runner.cfg.prefix_cache:
@@ -424,10 +431,10 @@ def _check(model, drafter, n, draws):
         if ref is not None and ref_id not in targets:
             targets.append(ref_id)
         if numerics == "invariant" and ref is not None:
-            for bid, (x, got) in chunked.items():   # the target alone, and every handle whose bucket declares chunk (minor 5)
-                proof.setdefault(bid, {})["chunk"] = ok = got == wref[x]
-                if not ok:
-                    failures.append(f"{bid}: a prompt continues differently whole and in 16-token chunks (invariant numerics)")
+            for bid, (x, outs) in chunked.items():   # the target alone, and every handle whose bucket declares chunk (minor 5)
+                bad = [split for split, got in outs.items() if got != wref[x]]
+                proof.setdefault(bid, {})["chunk"] = not bad
+                failures += [f"{bid}: a prompt continues differently whole and {split} (invariant numerics)" for split in bad]
         if ref is None:
             continue
         for t, got, bitems, bgot, accept, got0, bgot0, vocab_size, dist in spec_runs:

@@ -375,3 +375,16 @@ def test_pack_check_reopens_a_handle_a_proof_left_with_a_request_in_flight(monke
             with model(None, "invariant"):
                 pass
     assert opened == [1, 1]
+
+
+@pytest.mark.parametrize("env,split", [({"GCK_MOCK_TAIL_SKEW": "1"}, "split before its last token"),
+                                       ({"GCK_MOCK_EDGE_SKEW": "1"}, "split at its last block boundary")])
+def test_pack_check_splits_a_prompt_before_its_last_token_and_at_its_last_block_boundary(tmp_path, key, mocklib, monkeypatch, env, split):
+    """A runtime that reads a 1-token last chunk, or a last chunk of at most one block starting on a block boundary, wrong passes the
+    16-token chunks and fails the split that runs that chunk."""
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    pack, w, _ = day_one_pack(tmp_path, key, mocklib)
+    r = B.check(pack, w, trusted=(key.kid,), sku="mock")
+    split = [f"{t}: a prompt continues differently whole and {split} (invariant numerics)" for t in r["targets"]]
+    assert set(split) <= set(r["failures"]) and not any("16-token chunks" in f for f in r["failures"]), r
