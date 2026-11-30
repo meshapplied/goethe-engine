@@ -15,8 +15,10 @@ index.json (signed by index.sig, sign.py scheme, detached over the exact bytes):
                 "sig": {gc-sig-1 object},                             #   domain prefix of pack.py) and what a range fetch is checked against
                 "size": int bytes of the file, "min_engine": "MAJOR.MINOR.PATCH",
                 "max_ctx": int, "lanes": int,                         # optional: pack plan's numbers for the variant
-                "ttft": {"lanes": int >= 2, "gain": number, "serial_ms": number, "batch_ms": number}}]}   # optional: pack check's widest
-                                                              #   TTFT cell of the variant on that arch (a measurement, never a gate)
+                "ttft": {"lanes": int >= 2, "gain": number, "serial_ms": number, "batch_ms": number},     # optional: pack check's widest
+                "decode": {"lanes": int >= 2, "gain": number, "one_tok_s": number, "batch_tok_s": number},   # TTFT, decode and
+                "prefix": {"lanes": int >= 2, "gain": number, "cold_ms": number, "hit_ms": number}}]}   # shared-prefix cells of
+                                                              #   the variant on that arch (measurements, never a gate)
 Unknown extra keys are ignored; any other "version" is refused."""
 import argparse
 import glob
@@ -33,6 +35,7 @@ SCHEMA, VERSION = "gc-pack-index", 3
 HEX = re.compile(r"^[0-9a-f]{64}$")
 SLUG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.gcpack$")
 RT_PREF = {"gc-c": 0}   # when several entries match: ranked by runtime, then tier, then manifest hash
+CELLS = {"ttft": ("serial_ms", "batch_ms"), "decode": ("one_tok_s", "batch_tok_s"), "prefix": ("cold_ms", "hit_ms")}   # pack check cells an entry may carry: their numbers
 
 
 class IndexError_(Exception):
@@ -87,10 +90,11 @@ def validate_entry(e, i):
     need(isinstance(e.get("size"), int) and e["size"] >= 0, f"{w}: size")
     vtuple(e.get("min_engine"), f"{w}: min_engine")
     need(all(e.get(k) is None or (isinstance(e[k], int) and e[k] >= 1) for k in ("max_ctx", "lanes")), f"{w}: max_ctx and lanes are integers >= 1")
-    t = e.get("ttft")
-    need(t is None or (isinstance(t, dict) and isinstance(t.get("lanes"), int) and t["lanes"] >= 2
-                       and all(type(t.get(k)) in (int, float) and t[k] >= 0 for k in ("gain", "serial_ms", "batch_ms"))),
-         f"{w}: ttft is {{lanes >= 2, gain, serial_ms, batch_ms}}")
+    for c, ks in CELLS.items():
+        t = e.get(c)
+        need(t is None or (isinstance(t, dict) and isinstance(t.get("lanes"), int) and t["lanes"] >= 2
+                           and all(type(t.get(k)) in (int, float) and t[k] >= 0 for k in ("gain",) + ks)),
+             f"{w}: {c} is {{lanes >= 2, gain, {', '.join(ks)}}}")
 
 
 def verify(raw, sig, last_serial=0, now=None, trusted=None):
@@ -132,10 +136,11 @@ def source(m, vid):
 def entries(path, tier="base", min_engine=__version__, trusted=None, left=None, untested=False):
     """The index entries of the pack at path, its signature (PATH.sig) checked against trusted: one per (arch, target variant), the model
     being that variant's source, with the drafters its speculative pairs name under model.with. Left out, each named in left: a variant
-    whose sources pin no revision (nothing a client could download), a paired target (from minor 5 any target) on an arch without a passing pack check (with
+    whose sources pin no revision (nothing a client could download), a paired target (from minor 5 any target) on an arch without a passing pack check
+    of every pair of that variant on that arch (with
     untested, listed at tier "untested" instead, so a client can say so), any variant on an arch whose pack check failed. Each entry
-    carries its variant's max_ctx and lanes (pack plan), so a client sizes the model before it downloads the pack, and its widest TTFT
-    cell on that arch when pack check measured one (ttft). A pack left with no entry is refused. O(variants x buckets)."""
+    carries its variant's max_ctx and lanes (pack plan), so a client sizes the model before it downloads the pack, and its widest cell
+    of each kind (CELLS: ttft, decode, prefix) on that arch when pack check measured one. A pack left with no entry is refused. O(variants x buckets)."""
     f, _, _, size, raw, _, v = pack._open_signed(path, None, None, trusted)
     f.close()
     need(v == 3, f"{path}: pack {v}: this index lists pack 3")
@@ -161,19 +166,22 @@ def entries(path, tier="base", min_engine=__version__, trusted=None, left=None, 
                         if drafters else {}))
         for arch in sorted({b["requires"]["arch"] for b in m["buckets"] if b["variant"] == vid}):
             c = ok.get(arch)
-            # a paired target, and from minor 5 (whose buckets declare what pack check proves) any target, needs a passing record
-            checked = (c and c["pairs"] and not c["failures"]) if drafters else (c and not c["failures"]) if day_one else not (c and c["failures"])
+            # a paired target, and from minor 5 (whose buckets declare what pack check proves) any target, needs a passing record; a
+            # paired variant needs every pair of the arch checked (a client's loader may pick any of them)
+            unchecked = sorted({s["target"] for s in m.get("spec", []) if s.get("target") in by and by[s["target"]]["variant"] == vid
+                                and by[s["target"]]["requires"]["arch"] == arch} - set((c or {}).get("pairs", ())))
+            checked = (c and c["pairs"] and not c["failures"] and not unchecked) if drafters else (c and not c["failures"]) if day_one else not (c and c["failures"])
             if not checked and (not untested or (c and c["failures"])):   # a failed check is never listed
-                left.append(f"{vid} on {arch}: no passing pack check")
+                left.append(f"{vid} on {arch}: no passing pack check" + (f" of pair {', '.join(unchecked)}" if c and unchecked else ""))
                 continue
             if c and c.get("engine"):   # a pack runs on the engine that checked it; an older one is a claim nothing proved
                 need(vtuple(min_engine, "--min-engine") >= vtuple(c["engine"], "pack check engine"),
                      f"{path}: --min-engine {min_engine} is below goethe-engine {c['engine']}, which ran its pack check on {arch}")
-            cells = [(c or {}).get("ttft", {}).get(b["id"]) for b in m["buckets"] if b["variant"] == vid and b["requires"]["arch"] == arch]
-            cells = [x for x in cells if x]
+            ids = [b["id"] for b in m["buckets"] if b["variant"] == vid and b["requires"]["arch"] == arch]
+            cells = {k: max(xs, key=lambda x: x["lanes"]) for k in CELLS if (xs := [x for x in map((c or {}).get(k, {}).get, ids) if x])}
             out.append(dict(model=model, arch=arch, abi_major=3, runtime=m["runtime"], tier=tier if checked else "untested", file=os.path.basename(path),
                             manifest_sha256=hashlib.sha256(raw).hexdigest(), sig=sig, size=size, min_engine=min_engine,
-                            max_ctx=plan[vid]["max_ctx"], lanes=plan[vid]["lanes"], **({"ttft": max(cells, key=lambda x: x["lanes"])} if cells else {})))
+                            max_ctx=plan[vid]["max_ctx"], lanes=plan[vid]["lanes"], **cells))
     need(out, f"{path}: nothing to list ({'; '.join(left)}): pin the sources' revisions, or run pack check on a device of an arch")
     return out
 

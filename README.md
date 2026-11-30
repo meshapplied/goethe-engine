@@ -100,9 +100,9 @@ Writes `index.json` and `index.sig` into `--out` for the signed packs given with
 `--key`: one entry per (arch, target variant). An entry's `model` is that variant's `source` and files (name, bytes, sha256), its
 `structure` that variant's fingerprint, and `model.with` the drafters its speculative pairs name, each with its own source and files.
 With `--index F --sig F` (the current index) its entries for other pack files are kept, after it verifies, except those of each
-`--drop F` pack, and `--serial` must be above its own. A paired target is listed only on the arches its pack check passed, no variant on an arch
+`--drop F` pack, and `--serial` must be above its own. A paired target is listed only on the arches its pack check passed and ran every pair of that variant on, no variant on an arch
 whose pack check failed, and a variant only when its sources pin a revision; an entry carries its variant's `max_ctx` and `lanes`
-(`pack plan`) and, when pack check measured one on that arch, its widest TTFT cell (`ttft`); what is left out is named in the output (`left_out`), and a pack with nothing to list is refused. The index is verified before anything is written. Exit 1: a pack older than abi minor 2, weights without sha256, files of two
+(`pack plan`) and, when pack check measured one on that arch, its widest TTFT, decode and shared-prefix cells (`ttft`, `decode`, `prefix`); what is left out is named in the output (`left_out`), and a pack with nothing to list is refused. The index is verified before anything is written. Exit 1: a pack older than abi minor 2, weights without sha256, files of two
 formats in one variant, a current index that does not verify, a serial not above it.
 
 - `--pack F` (repeatable), `--serial N`, `--expires YYYY-MM-DDTHH:MM:SSZ`, `--key PEM`, `--out DIR` (all required), `--index F --sig F`
@@ -203,20 +203,28 @@ pack built and signed with one key is re-signed with another without a rebuild. 
 
 Runs, on the visible device, the target of a signed pack alone, with or without speculative pairs: its runtime serves at least each
 batch bucket's `lanes` (its `max_seqs`) and, at invariant numerics, a concurrent seeded batch of a bucket's `lanes` samples what each
-sequence samples alone. Then it runs each speculative pair the loader serves (per numerics tier) at temperature 1 with seeds 1, 2
+sequence samples alone. Then it runs every speculative pair of the device's SKU (per numerics tier; the one the loader picks, then each other one opened by its target bucket) at temperature 1 with seeds 1, 2
 and 3, and greedy: a pair passes when its runtime serves exactly the target bucket's `lanes` (its `max_seqs`), greedy equals its target
 alone (one sequence and, for `lanes` > 1, a batch), each seed samples what its target alone
 samples and the seeds differ, each with every acceptance rule the handle serves per request (a rejection rule: sampling stays in the vocabulary and live, and its sampled tokens 2-3 over 4096 seeds are distributed as the target alone's by a
 two-sample chi-square at p 0.01, recorded with N and p as `chi2`). It also proves, at invariant numerics,
-that a prompt continues the same prefilled whole and in 16-token chunks, and, for an invariant pair whose bucket declares `spec_caps.state_restore`,
+that a prompt continues the same prefilled whole, in 16-token chunks, split before its last token and split at its last block boundary,
+that on each handle with a prefix cache (a target alone, each batch width, each pair) a request that hits a cached prefix of whole
+blocks continues as the same request cold, greedy and with each seed, alone and as B = min(8, `lanes`) requests sharing that prefix,
+and, for an invariant pair whose bucket declares `spec_caps.state_restore`,
 that a turn restored from its snapshot (after the turn before ran on past it and another conversation ran on the handle) continues
 as a cold one, greedy and with each seed, and that the turn hit a snapshot at all. A pair whose bucket declares
 `spec_caps.round_step` has its sampled rounds chained, so the seed check proves those too. From pack ABI minor 5 each checked target
 bucket's declarations are claims too: every `invariant_over` value is proved on a handle of that bucket (`batch` by the batch check,
-`chunk` by the 16-token chunk check, `restore` by the restored turn, for a target alone through its prefix cache, `chained_rounds` by
+`chunk` by the chunk and split checks, `restore` by the restored turn, for a target alone through its prefix cache, `chained_rounds` by
 the seed check), and `spec_caps.max_beam` above 1, `checkpoints` `block`, or `checkpoints` `turn` without a restore proof fail. For
 each target bucket alone with `lanes` B > 1 it measures, and never fails on, a TTFT cell: B new prompts admitted in one step against
-B single prefills, recorded as `ttft` per bucket (`lanes`, `serial_ms`, `batch_ms` and `gain`, their ratio). Records
+B single prefills, recorded as `ttft` per bucket (`lanes`, `serial_ms`, `batch_ms` and `gain`, their ratio); for those and each pair
+bucket with `lanes` B > 1, a decode cell: the greedy decode tokens/s of B requests together against one request's on the same handle,
+recorded as `decode` per bucket (`lanes`, `one_tok_s`, `batch_tok_s` and `gain`, their ratio: about 1 for a serial loop); for each of
+those whose handle keeps a prefix cache, a shared-prefix cell: B prompts behind one cached prefix (up to 256 tokens) admitted together
+against the same prompts without the cache, recorded as `prefix` per bucket (`lanes`, `cold_ms`, `hit_ms`, `gain`, their ratio, and
+`shared`, the fewest cached tokens any of the B hit). Records
 the result per arch in `FILE.check.json`, bound to the manifest's sha256 (a run on another arch's device adds that arch). `index build`
 lists a paired target (from minor 5 any target) only on arches with a passing record, and no variant on an arch whose record failed.
 Prints `{"pairs", "targets", "failures", "proved"}` (`proved`: per bucket the `invariant_over` values whose proof passed); exit 1 when

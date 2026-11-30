@@ -14,17 +14,22 @@ from toypack import parts, toy_pack
 EXPIRES = "2099-01-01T00:00:00Z"
 
 
-def spec_pack(tmp_path, key, lib, arches=(("mock", "sm_120a", "12.0"),), unpaired_target=False, attested=True, revision=None, requires=None):
+def spec_pack(tmp_path, key, lib, arches=(("mock", "sm_120a", "12.0"),), unpaired_target=False, attested=True, revision=None, requires=None,
+              alone=False, second_pair=False):
     """A built, signed pack with target q4 (a verify bucket accepting drafts), drafter d and one speculative pair, on arches;
-    unpaired_target adds target q8 with no pair (its source at revision when given); requires: the spec's requires list."""
+    unpaired_target adds target q8 with no pair (its source at revision when given); requires: the spec's requires list; alone: a
+    2-lane q4 batch target alone (pack check runs it); second_pair: a second q4 pair on another target, after the first (a loader picks the first)."""
     sp = spec_dir(str(tmp_path / "s"), lib)
     spec = json.load(open(sp))
     if requires is not None:
         spec["requires"] = requires
     spec["skus"] = [dict(spec["skus"][0], sku=s, arch=a, cc=cc) for s, a, cc in arches]
     spec["buckets"] = [dict(spec["buckets"][1], suffix="8v.256", io=dict(accept=True), batch=False),
-                       dict(spec["buckets"][0], suffix="1.256", role="drafter", variant="d", ncol=1, batch=False)]
+                       dict(spec["buckets"][0], suffix="1.256", role="drafter", variant="d", ncol=1, batch=False)] + ([spec["buckets"][0]] if alone else [])
     spec["spec"] = [dict(name="ar", target="K1.8v.256", drafter="K1.1.256", policy=dict(kind="ar", K="3"))]
+    if second_pair:
+        spec["buckets"].append(dict(spec["buckets"][0], suffix="8w.256"))
+        spec["spec"].append(dict(spec["spec"][0], name="ar2", target="K1.8w.256"))
     if unpaired_target:
         q4 = next(v for v in spec["variants"] if v["id"] == "q4")
         spec["variants"].append(dict(q4, id="q8", quant="q8_0", files=[q4["files"][0].replace("w.gguf", "w8.gguf")],
@@ -236,6 +241,8 @@ def test_pack_check_proves_a_chunked_prefill_and_a_declared_restore(tmp_path, ke
     ({"GCK_MOCK_BATCH_SKEW": "1"}, None, "not batch invariant"),
     ({}, 128, "lanes is 128, the runtime serves max_seqs=64"),
     ({"GCK_MOCK_SERIAL_PREFILL": "1"}, None, None),   # a speed measurement, never a failure: listed with its low gain
+    ({"GCK_MOCK_DECODE_US": "2000"}, None, None),
+    ({"GCK_MOCK_DECODE_US": "2000", "GCK_MOCK_SERIAL_DECODE": "1"}, None, None),   # a serial decode loop: recorded, never a failure
 ])
 def test_pack_check_proves_a_pack_without_pairs_and_index_build_lists_it_only_when_it_passes(tmp_path, key, mocklib, monkeypatch, env, lanes, fails):
     for k, v in env.items():
@@ -259,12 +266,22 @@ def test_pack_check_proves_a_pack_without_pairs_and_index_build_lists_it_only_wh
     serial = "GCK_MOCK_SERIAL_PREFILL" in env
     assert lanes or sorted(r["ttft"]) == r["targets"] and all((x["gain"] < 1.5) == serial and x["gain"] == pytest.approx(x["serial_ms"] / x["batch_ms"], abs=0.01)
                                                               for x in r["ttft"].values()), r
+    # the decode cell: a decode step of 2 ms once per step (batched, gain about B) or once per sequence (a serial loop, gain about 1)
+    timed, serial = "GCK_MOCK_DECODE_US" in env, "GCK_MOCK_SERIAL_DECODE" in env
+    assert lanes or sorted(r["decode"]) == r["targets"] and all(x["lanes"] in (2, 8) and (not timed or (x["gain"] < 1.5) == serial)
+                                                                and x["gain"] == pytest.approx(x["batch_tok_s"] / x["one_tok_s"], abs=0.01)
+                                                                for x in r["decode"].values()), r
+    # the shared-prefix cell: B prompts behind one cached prefix, every one a hit of its whole blocks (the mock's are 4 rows)
+    assert lanes or sorted(r["prefix"]) == r["targets"] and all(x["shared"] >= 8 and x["shared"] % 4 == 0
+                                                                and x["gain"] == pytest.approx(x["cold_ms"] / x["hit_ms"], abs=0.01)
+                                                                for x in r["prefix"].values()), r
     if fails:
         with pytest.raises(I.IndexError_, match="q4 on sm_120a: no passing pack check"):
             I.entries(pack, trusted=(key.kid,), untested=True)
     else:
         es = I.entries(pack, trusted=(key.kid,))
-        assert [(e["arch"], e["tier"], e["ttft"]) for e in es] == [("sm_120a", "base", r["ttft"]["target.mock.K1.8.256"])], "the widest cell"
+        assert [(e["arch"], e["tier"], e["ttft"], e["decode"], e["prefix"]) for e in es] == [
+            ("sm_120a", "base", r["ttft"]["target.mock.K1.8.256"], r["decode"]["target.mock.K1.8.256"], r["prefix"]["target.mock.K1.8.256"])], "the widest cells"
         I.validate_entry(es[0], 0)
 
 
@@ -331,3 +348,100 @@ def test_a_minor_5_pack_without_pairs_is_listed_only_where_its_check_passed(tmp_
         I.entries(pack, trusted=(key.kid,))
     attest(pack)
     assert [e["arch"] for e in I.entries(pack, trusted=(key.kid,))] == ["sm_120a"]
+
+
+@pytest.mark.parametrize("spec,env,caps", [(True, {"GCK_MOCK_SPEC": "sample", "GCK_MOCK_SPEC_STATE": "1"}, dict(state_restore=True, checkpoints="turn")),
+                                           (False, {}, dict(checkpoints="turn"))])
+def test_pack_check_opens_the_pack_once_per_drafter_numerics_and_lanes(tmp_path, key, mocklib, monkeypatch, capsys, spec, env, caps):
+    """Each open costs device seconds: the chunk and restore proofs reuse the handle their (drafter, numerics, B) opened, and a pack
+    without tolerance buckets gets no tolerance pass (it would open the same buckets again)."""
+    from goethe_engine import api
+    seen, init = [], api.Model.__init__
+    monkeypatch.setattr(api.Model, "__init__", lambda self, *a, **k: seen.append((k["drafter"], k["numerics"], k["B"])) or init(self, *a, **k))
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    pack, w, dw = day_one_pack(tmp_path, key, mocklib, spec=spec, **caps)
+    r = B.check(pack, w, dw if spec else None, trusted=(key.kid,), sku="mock")
+    assert not r["failures"] and len(seen) == len(set(seen)) and {x[1] for x in seen} == {"invariant"} and f"opened the pack {len(seen)} times" in capsys.readouterr().err, seen
+
+
+def test_pack_check_reopens_a_handle_a_proof_left_with_a_request_in_flight(monkeypatch):
+    from goethe_engine import api
+    opened = []
+
+    class Handle:
+        def __init__(self, *a, **k):
+            opened.append(k["B"])
+            self.runner, self.busy = self, False
+        has_work = lambda self: self.busy
+        with_config = lambda self, config: self
+        __exit__ = lambda self, *a: None
+    monkeypatch.setattr(api, "Model", Handle)
+    with B.handles("p", "w", None, None) as model:
+        with model(None, "invariant") as mo:
+            mo.busy = True   # a failed proof's requests stay queued on this handle's runner
+        for _ in range(2):
+            with model(None, "invariant"):
+                pass
+    assert opened == [1, 1]
+
+
+@pytest.mark.parametrize("env,split", [({"GCK_MOCK_TAIL_SKEW": "1"}, "split before its last token"),
+                                       ({"GCK_MOCK_EDGE_SKEW": "1"}, "split at its last block boundary")])
+def test_pack_check_splits_a_prompt_before_its_last_token_and_at_its_last_block_boundary(tmp_path, key, mocklib, monkeypatch, env, split):
+    """A runtime that reads a 1-token last chunk, or a last chunk of at most one block starting on a block boundary, wrong passes the
+    16-token chunks and fails the split that runs that chunk."""
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    pack, w, _ = day_one_pack(tmp_path, key, mocklib)
+    r = B.check(pack, w, trusted=(key.kid,), sku="mock")
+    split = [f"{t}: a prompt continues differently whole and {split} (invariant numerics)" for t in r["targets"]]
+    assert set(split) <= set(r["failures"]) and not any("16-token chunks" in f for f in r["failures"]), r
+
+
+@pytest.mark.parametrize("second,bad", [(False, False), (True, False), (True, True)])
+def test_pack_check_runs_every_pair_of_the_arch_and_a_broken_second_pair_fails(tmp_path, key, mocklib, monkeypatch, second, bad):
+    """pack check runs the pair the loader picks, then every other pair of the arch opened by its target, so one check lists a variant
+    whose client may get either; a second pair whose runtime is wrong (the loader never picks it) fails the check itself."""
+    monkeypatch.setenv("GCK_MOCK_SPEC", "sample")
+    if bad:
+        monkeypatch.setenv("GCK_MOCK_BAD_BUCKET", "target.mock.K1.8w.256")
+    monkeypatch.setattr(sign, "TRUSTED_KEY_IDS", (key.kid,))
+    pack, d = spec_pack(tmp_path, key, mocklib, attested=False, alone=True, second_pair=second)
+    with pytest.raises(SystemExit) as done:
+        P.main(["check", pack, "--weights", str(d / "w.gguf"), str(d / "d.gguf"), "--sku", "mock"])
+    r = json.load(open(pack + ".check.json"))["arches"]["sm_120a"]
+    assert r["pairs"] == ["target.mock.K1.8v.256"] + ["target.mock.K1.8w.256"] * second, r
+    assert done.value.code == bad and bool(r["failures"]) == bad and all(f.startswith("target.mock.K1.8w.256: ") for f in r["failures"]), r
+    if bad:
+        with pytest.raises(I.IndexError_, match="q4 on sm_120a: no passing pack check"):
+            I.entries(pack, trusted=(key.kid,))
+    else:
+        assert [e["arch"] for e in I.entries(pack, trusted=(key.kid,))] == ["sm_120a"]
+    if second and not bad:   # a record that ran only the loader's pick (an engine before every pair was opened) lists nothing of the variant
+        rec = json.load(open(pack + ".check.json"))
+        rec["arches"]["sm_120a"]["pairs"] = ["target.mock.K1.8v.256"]
+        json.dump(rec, open(pack + ".check.json", "w"))
+        with pytest.raises(I.IndexError_, match="q4 on sm_120a: no passing pack check of pair target.mock.K1.8w.256"):
+            I.entries(pack, trusted=(key.kid,))
+
+
+def test_a_pair_opens_by_its_target_bucket_and_a_bucket_that_is_no_target_is_refused(tmp_path, key, mocklib):
+    from goethe_engine.api import Model, manifest
+    pack, d = spec_pack(tmp_path, key, mocklib, attested=False, alone=True, second_pair=True)
+    m, w, dw = manifest(pack), str(d / "w.gguf"), str(d / "d.gguf")
+    alone = next(b["id"] for b in m["buckets"] if b["role"] == "target" and b["id"] not in {s["target"] for s in m["spec"]})
+    with Model(pack, w, drafter=dw, sku="mock", trusted=(key.kid,), bucket="target.mock.K1.8w.256") as mo:
+        assert mo.backend.spec and mo.backend.bucket["id"] == "target.mock.K1.8w.256"
+    with pytest.raises(P.PackError, match=f"no pair of target {alone} opens"):
+        Model(pack, w, drafter=dw, sku="mock", trusted=(key.kid,), bucket=alone)
+
+
+def test_pack_check_proves_a_prefix_hit_continues_as_cold(tmp_path, key, mocklib, monkeypatch):
+    """A runtime that reads a sequence's cached prefix rows wrong passes every cold proof and fails the prefix-hit proof of each
+    target, at B=1 and at B = min(8, lanes), with the first differing run named."""
+    monkeypatch.setenv("GCK_MOCK_HIT_SKEW", "1")
+    pack, w, _ = day_one_pack(tmp_path, key, mocklib)
+    r = B.check(pack, w, trusted=(key.kid,), sku="mock")
+    hit = {f"target.mock.K1.{n}.256: a request that hits a cached prefix continues unlike it cold (B={b}, greedy)" for n in (2, 8) for b in (1, n)}
+    assert hit <= set(r["failures"]) and not any("16-token chunks" in f or "split" in f for f in r["failures"]), r

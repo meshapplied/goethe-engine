@@ -247,3 +247,28 @@ def test_a_batch_of_rounds_chains_exactly_and_a_finished_sequence_drains(sp, be)
     assert got == dict(a=ref[0], b=ref[1][:k + 1], c=ref[2]) and why == dict(a="length", b="stop", c="length"), (got, why)
     assert {3, 2} <= {n for (w, _), n in zip(be.begun, be.sizes) if w.prev_token}, "rounds of all three chained, then of the two left"
     assert be.q == [] and e._inflight is None and not e._discard and len(e.kv.pool.free) == e.backend.geometry.num_blocks
+
+
+@pytest.mark.parametrize("kw", [dict(), dict(temperature=1.0, seed=5)])
+def test_a_runtime_pair_of_four_lanes_chains_its_rounds_exactly(tmp_path, key, mocklib, monkeypatch, kw):
+    """Through the C ABI (the mock libgck): a 4-lane pair that declares prev_token queues each round of all four sequences with
+    GC_W_PREV_TOKEN before the last is read, and every sequence's tokens equal those of the same pair run unchained (greedy, and
+    sampled where it declares round_step)."""
+    from goethe_engine.api import Model
+    from goethe_engine.gc_c import GcBackend
+    from toypack import toy_pack
+    monkeypatch.setenv("GCK_MOCK_SPEC", "sample")
+    monkeypatch.setenv("GCK_MOCK_SPEC_LANES", "4")
+    sizes, begin = [], GcBackend.step_begin
+    monkeypatch.setattr(GcBackend, "step_begin", lambda self, work, pad_cols=0: sizes.append(sum(w.prev_token for w in work)) or begin(self, work, pad_cols))
+    ps, outs = [[1 + (i * 7 + j) % 40 for j in range(6 + i)] for i in range(4)], {}
+    for chain in (True, False):
+        def lanes(m):
+            m["buckets"][0].update(lanes=4, spec_caps=dict(m["buckets"][0]["spec_caps"], prev_token=chain, round_step=True))
+        pack, w, dw = toy_pack(str(tmp_path / str(chain)), key, mocklib, spec=True, mutate=lanes)
+        sizes.clear()
+        with Model(pack, w, drafter=dw, B=4, sku="mock", trusted=(key.kid,)) as mo:
+            assert mo.backend.max_seqs == 4 and mo.backend.spec_prev_token == chain
+            outs[chain] = mo.generate(ps, 40, **kw)
+        assert (4 in sizes) == chain and (max(sizes) == 0) != chain, sizes
+    assert outs[True] == outs[False] and all(len(x) == 40 for x in outs[True])

@@ -157,14 +157,14 @@ def test_pack_check_verifies_batched_spec_pass_and_fail(monkeypatch):
         )
 
         class FakeModel:
-            def __init__(self, pack, weights, *, drafter=None, B=1, numerics="invariant", **kw):
+            def __init__(self, pack, weights, *, drafter=None, B=1, numerics="invariant", bucket=None, **kw):
                 if numerics == "tolerance":
                     raise P.PackError("no tolerance")
                 is_spec = drafter is not None
-                b = (b4 if B > 1 else b1) if is_spec else b1
-                be = FakeBatchedSpecBackend(max_seqs=seqs if (is_spec and B > 1) else 1,
+                b = b4 if is_spec and bucket == b4["id"] else b1   # the loader picks the single pair; pack check opens the other by its target
+                be = FakeBatchedSpecBackend(max_seqs=seqs if b is b4 else 1,
                                             spec_width=4 if is_spec else 0,
-                                            corrupt_batch=corrupt_batch and is_spec and B > 1, corrupt_greedy=corrupt_greedy if is_spec else 0)
+                                            corrupt_batch=corrupt_batch and b is b4, corrupt_greedy=corrupt_greedy if is_spec else 0)
                 be.spec = is_spec
                 be.bucket = b
                 be.m = manifest
@@ -177,6 +177,9 @@ def test_pack_check_verifies_batched_spec_pass_and_fail(monkeypatch):
             def generate(self, prompts, max_tokens=64, **kw):
                 sp = self.sampling(max_tokens=max_tokens, **kw)
                 return [self.runner.generate([(p, sp)])[0][0] for p in prompts]
+
+            def with_config(self, config):   # pack check reuses one open across runner configs
+                return self
 
             def __enter__(self):
                 return self
@@ -191,6 +194,7 @@ def test_pack_check_verifies_batched_spec_pass_and_fail(monkeypatch):
     res_ok = B.check("toy.gcpack", "w", "d", n=8)
     assert res_ok["failures"] == []
     assert set(res_ok["pairs"]) == {"target.mock.K1.4v.256", "target.mock.K1.4b4v.256"}
+    assert [(k, x["lanes"]) for k, x in res_ok["decode"].items()] == [("target.mock.K1.4b4v.256", 4)], "a batched pair's decode cell"
 
     monkeypatch.setattr(api_mod, "Model", make_fake_model(corrupt_batch=True))
     res_bad = B.check("toy.gcpack", "w", "d", n=8)
@@ -318,6 +322,9 @@ def test_pack_check_tolerance_rejection_verifies_greedy_and_sampling(monkeypatch
                         queue.clear()
                         return out
                 return Runner()
+
+            def with_config(self, config):   # pack check reuses one open across runner configs
+                return self
 
             def __enter__(self):
                 return self

@@ -1294,15 +1294,19 @@ runs (signature and manifest only: no blob, no weights, no model load) asks whet
 prints {"runs": true|false, "sku": the SKU it would run or null, "device": name, "sms": N, "why": the reason or null}: exit 0 runs, 3 not.
 build reads a pack SPEC (JSON, data only; goethe_engine/build.py) and writes the pack to --out, signed with --key when given; it prints
 {"manifest_sha256", "out", "variants", "buckets"}.
-check runs the signed pack's target alone with --weights TARGET (and the speculative pairs this device serves with --weights TARGET
-DRAFTER) and records in PACK.check.json, per arch, the targets and pairs it checked and their failures: the runtime serves at least each
-batch bucket's lanes, at invariant numerics a batch samples what each sequence alone samples and a chunked prefill continues as a whole one
-(and, measured and never a failure, B new prompts in one step against B single prefills: ttft {bucket: {lanes, gain, serial_ms, batch_ms}});
+check runs the signed pack's target alone with --weights TARGET (and every speculative pair this device serves, each opened by its target
+bucket, with --weights TARGET DRAFTER) and records in PACK.check.json, per arch, the targets and pairs it checked and their failures: the runtime serves at least each
+batch bucket's lanes, at invariant numerics a batch samples what each sequence alone samples and a prefill in 16-token chunks, split
+before its last token and split at its last block boundary continues as a whole one, and on a handle with a prefix cache a request
+that hits a cached prefix continues as it cold (greedy and each seed, at B=1 and B = min(8, lanes)) (and, measured and never a failure, B new prompts in one step against B single prefills: ttft {bucket: {lanes, gain, serial_ms, batch_ms}},
+and B requests decoding together against one, on that bucket's handle and on a pair's with lanes B > 1: decode {bucket: {lanes, gain,
+one_tok_s, batch_tok_s}}, and where that handle keeps a prefix cache B prompts behind one cached prefix against the same prompts without
+it: prefix {bucket: {lanes, gain, cold_ms, hit_ms, shared}});
 the runtime serves exactly each pair's lanes, each pair's greedy equals its target alone's (one sequence and a batch), and each samples at
 temperature 1 what its target alone samples, with every acceptance rule its handle serves per request (rejection: sampling stays in the vocabulary and live, and its
 tokens 2-3 over 4096 seeds pass a chi-square test against the target alone's, recorded as chi2 {pair: {n, p}}); from minor 5 each checked
 target's invariant_over values are proved on its own handle (proved: per bucket the values that passed) and a declared max_beam above 1
-or checkpoints block, or turn without a restore proof, fails; index build lists a pack's paired targets (from minor 5 any target) only on arches it passed,
+or checkpoints block, or turn without a restore proof, fails; index build lists a pack's paired targets (from minor 5 any target) only on arches it passed (a paired variant: having run each of its pairs there),
 and no variant of an arch whose record failed; exit 0 passed, 1 failed.
 plan reads a PREFIX file and prints {"manifest_sha256", "variants": [{id, role, quant, source, files [{name, bytes}], max_ctx, runs, why}]}:
 what each variant downloads and whether the visible device runs it (runs null without a visible device); no weights needed.
