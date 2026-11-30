@@ -52,6 +52,7 @@ class Engine:
         if cfg.max_model_len > getattr(backend, "max_len", cfg.max_model_len):
             raise ValueError(f"max_model_len exceeds the backend's {backend.max_len}")
         self.caps = caps_of(backend)
+        self.accepts = tuple(getattr(backend, "accepts", None) or ("exact",))
         if self.caps["recurrent"] and cfg.prefix_cache and not pages:
             raise ValueError("backend has recurrent state: a prefix-cache hit would skip the rows that build it")
         if drafter is not None:
@@ -90,9 +91,12 @@ class Engine:
             raise ValueError("prompt must be non-empty token ids inside the vocabulary")
         if len(prompt) >= self.cfg.max_model_len:
             raise ValueError("prompt does not fit max_model_len")
-        if params.accept == "rejection" and params.temperature > 0:
-            if not self.caps["logits"]:
-                raise ValueError("rejection acceptance refused: needs target logits, backend returns device tokens only")
+        acc = params.accept or self.accepts[0]   # a device pair's rounds accept per request what its runtime serves (accepts)
+        if params.temperature > 0 and (acc not in self.accepts if self.width else acc == "rejection" and not self.caps["logits"]):
+            raise UnsupportedParameter(f"accept {acc!r} refused: " + (f"this pair's device rounds accept {', '.join(self.accepts)}" if self.width else
+                                       "rejection needs target logits, backend returns device tokens only"), "accept")
+        if params.accept is None:
+            params = replace(params, accept=acc)
         # The host sampler applies these to the request's logits, so a speculative walk samples each node from the processed target row
         # with that node's history (exact and rejection acceptance stay exact); a backend without logits (device rounds) refuses them.
         h = params.host_only
@@ -238,7 +242,8 @@ class Engine:
                 elif ds:
                     use_samp = True
             work.append(Work(s.sid, it.tokens, s.computed, s.blocks, want, greedy, it.spec, it.parents, feats_on,
-                             use_samp, p.temperature, p.top_p, p.top_k, s.seed, s.nout, bm, False, s.blocks_ver))
+                             use_samp, p.temperature, p.top_p, p.top_k, s.seed, s.nout, bm, False, s.blocks_ver,
+                             it.spec and use_samp and p.temperature > 0 and p.accept == "rejection"))
         return work, total_want
 
     def _validate(self, work, total_want, logits):
@@ -305,7 +310,7 @@ class Engine:
             next_work.append(Work(s.sid, [0], pos, s.blocks, 1, w.greedy, it.spec, None, False,
                                   w.sample, w.temperature, w.top_p, w.top_k, w.seed,
                                   pos - s.nprompt + 1 if self.width else w.step_idx + 1,   # a pair's step follows its placeholder position
-                                  None, True, s.blocks_ver))
+                                  None, True, s.blocks_ver, w.reject))
         return next_items, next_work
 
     def _complete(self, items, work, total_want, handle, skip_rids=None, skip_sids=None):

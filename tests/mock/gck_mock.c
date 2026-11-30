@@ -52,6 +52,7 @@ struct gc_handle {
   int32_t *tok;
   int64_t *rpos;
   seqent seqs[MAXSEQ];
+  int policy_reject;                        /* the open policy said accept=rejection */
   int32_t buf[SPECCTX], sbuf[4][SPECCTX];   /* sbuf: snapshot pages of the stream (GCK_MOCK_SPEC_STATE) */
   uint32_t nbuf, rounds, snb[4];
   async_slot q[MAX_Q];
@@ -193,6 +194,7 @@ GC_API int gc_open(const gc_open_params *p, gc_handle **out) {
   if (p->pool_blocks > NBLK) return fail(NULL, GC_E_ARG, "pool_blocks above the pack's maximum");
   gc_handle *h = calloc(1, sizeof *h);
   h->spec = spec;
+  h->policy_reject = p->spec_policy && strstr(p->spec_policy, "accept=rejection");
   h->nblk = p->pool_blocks ? p->pool_blocks : NBLK;
   h->tok = calloc(NBLK * BSZ, sizeof(int32_t));
   h->rpos = malloc(NBLK * BSZ * sizeof(int64_t));
@@ -264,10 +266,10 @@ static seqent *seq_of(gc_handle *h, uint64_t sid, int make) {
 
 static int spec_step(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
   const gc_work *w = in->work[0];
-  const char *mode = getenv("GCK_MOCK_SPEC");   /* sample: a seeded draw per row; reject (reject_p: broken residual): rounds rejection
-                                                  sample from a drafter; argmax: ignores GC_W_SAMPLE; unset: refuses it */
+  const char *mode = getenv("GCK_MOCK_SPEC");   /* sample or reject: a seeded draw per row, a GC_W_REJECT round rejection samples from a
+                                                  drafter (reject_p: broken residual); argmax: ignores GC_W_SAMPLE; unset: refuses it */
   int samp = (w->flags & GC_W_SAMPLE) && mode && (!strcmp(mode, "sample") || !strncmp(mode, "reject", 6));
-  int rej = samp && mode[0] == 'r' && (w->flags & GC_W_SPEC);
+  int rej = samp && (w->flags & GC_W_SPEC) && (getenv("GCK_MOCK_ACCEPT_POLICY") ? h->policy_reject : (w->flags & GC_W_REJECT) != 0);
   if (in->n_work != 1 || !((w->flags & GC_W_GREEDY) || ((w->flags & GC_W_SAMPLE) && mode)))
     return fail(h, GC_E_UNSUPPORTED, "spec pack runs one greedy sequence");
   if (w->pos > h->nbuf || w->pos + w->n_tokens > SPECCTX) return fail(h, GC_E_STATE, "position not contiguous");

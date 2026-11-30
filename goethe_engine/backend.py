@@ -36,6 +36,7 @@ class Work:
     bitmask: object = None  # optional contiguous uint32[ceil(vocab/32)] packed token bitmask
     prev_token: bool = False  # ABI 1.3 GC_W_PREV_TOKEN: read tokens[0] from device last_token[sid]; with spec, pos is a lower bound and the backend (spec_prev_token) uses its own
     blocks_ver: int = -1  # monotonic version of blocks (< 0: compare by value)
+    reject: bool = False  # ABI 1.4 GC_W_REJECT: this sampled spec round accepts its drafts by rejection sampling, else exact
 
 
 class Backend(Protocol):
@@ -62,4 +63,4 @@ class Backend(Protocol):
 # spec_width (> 0: the backend drafts and verifies on its own, see Work.spec), caps (spec.CAPS keys: verify width,
 # tree, taps, recurrent, logits, drafters), commit(sid, base, path): after a verify, the rows base + path[j] become
 # rows base + j and the recurrent state is the one after token path[-1] (path[0] = 0; called for every item that
-# carried drafts).
+# carried drafts), accepts (a pair: the acceptance rules a request may pick, its default first; absent: ("exact",)).

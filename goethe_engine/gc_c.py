@@ -15,12 +15,12 @@ from . import pack as P
 from .backend import KVGeometry, Work as W
 from .pack_backend import caps_of_bucket, numerics_of
 
-ABI_MAJOR, ABI_MINOR = 1, 0   # 1.1 adds state_pages, 1.2 embed/seq2seq, 1.3 device sample/bitmask/async/flat
+ABI_MAJOR, ABI_MINOR = 1, 0   # 1.1 adds state_pages, 1.2 embed/seq2seq, 1.3 device sample/bitmask/async/flat, 1.4 per-item accept
 OK, E_DEVICE, E_CAPACITY = 0, -4, -7
 OPEN_SPEC, OPEN_NO_CHECK = 1, 2
 L_PAGED, L_DEVICE_ARGMAX, L_SPEC, L_BOUNDED = 1, 2, 4, 8
 L_DEVICE_SAMPLE, L_DEVICE_BITMASK, L_ASYNC, L_FLAT = 1 << 6, 1 << 7, 1 << 8, 1 << 9
-W_GREEDY, W_SPEC, W_FEATS, W_SAMPLE, W_BITMASK, W_PREV_TOKEN = 1, 2, 4, 8, 16, 32
+W_GREEDY, W_SPEC, W_FEATS, W_SAMPLE, W_BITMASK, W_PREV_TOKEN, W_REJECT = 1, 2, 4, 8, 16, 32, 64
 S_HOST_LOGITS, S_FLAT = 1, 4
 KV_DTYPE = {0: "f16", 1: "fp8"}
 
@@ -371,6 +371,12 @@ class GcBackend:
         if lim:
             self.max_len, self.limit = min(self.max_len, lim[0]), lim   # the engine refuses longer sequences (max_model_len)
         self.caps = caps_of_bucket(b, dict(kind=pol["kind"]) if self.spec else None)
+        # a pair's acceptance rules a request may pick, its default first: every declared one where the runtime reads GC_W_REJECT per item
+        # (1.4), else the one its open policy fixes
+        sc, per_item = b.get("spec_caps") or {}, (self.L.gc_abi_version() & 0xFFFF) >= 4
+        dflt = sc.get("default_accept") or "exact"
+        self.accepts = (dflt,) + tuple(a for a in sc.get("accept") or () if per_item and a != dflt) if self.spec else None
+        self.reject_bit = W_REJECT if per_item else 0
         self.numerics = numerics_of(m, b)
         self.stats = dict(steps=0)
         self._init_bufs()
@@ -475,7 +481,7 @@ class GcBackend:
             return fl
         if not w.want or (w.greedy and w.bitmask is None):
             return fl | W_GREEDY
-        fl |= W_SAMPLE if w.temperature > 0 else W_GREEDY
+        fl |= W_SAMPLE | (self.reject_bit if w.reject else 0) if w.temperature > 0 else W_GREEDY
         if w.bitmask is not None:
             fl |= W_BITMASK
         return fl

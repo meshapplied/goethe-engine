@@ -337,8 +337,8 @@ def test_device_round_backend_refuses_host_drafters_and_rejection():
                drafter=NgramDrafter())
     e = Engine(FakeSpec(), Config(max_num_seqs=1, prefix_cache=False, max_model_len=150))
     assert e.spec_algorithms()["dflash"] is None and e.spec_algorithms()["eagle2"]
-    with pytest.raises(ValueError, match="device tokens"):
-        e.add_request("a", [1, 2], P(temperature=1.0, accept="rejection"))
+    with pytest.raises(ValueError, match="accept .rejection. refused: this pair.s device rounds accept exact"):
+        e.add_request("a", [1, 2], P(temperature=1.0, accept="rejection"))   # its rounds accept exact only
     from goethe_engine.errors import UnsupportedParameter
     for kw in (dict(min_p=0.1), dict(repetition_penalty=1.1), dict(presence_penalty=0.5), dict(frequency_penalty=0.5),
                dict(logit_bias=((3, 1.0),)), dict(logprobs=0)):
