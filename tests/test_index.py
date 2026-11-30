@@ -89,7 +89,10 @@ def test_bad_signature_and_entries_refused(key):
                 dict(entries=[dict(e, tier="Bad Tier")]), dict(version=2), dict(version=4),
                 dict(entries=[dict(e, file="../m.gcpack")]), dict(entries=[dict(e, file="m.bin")]), dict(entries=[dict(e, file="mödel.gcpack")]),
                 dict(entries=[dict(e, manifest_sha256="zz")]), dict(entries=[dict(e, abi_major=2)]),
-                dict(entries=[dict(e, model=dict(e["model"], structure=[]))]), dict(entries=[{k: v for k, v in e.items() if k != "size"}])):
+                dict(entries=[dict(e, model=dict(e["model"], structure=[]))]), dict(entries=[{k: v for k, v in e.items() if k != "size"}]),
+                dict(entries=[dict(e, ttft=dict(lanes=1, gain=1.0, serial_ms=5.0, batch_ms=5.0))]),
+                dict(entries=[dict(e, ttft=dict(lanes=2, gain=True, serial_ms=5.0, batch_ms=5.0))]),
+                dict(entries=[dict(e, ttft=dict(lanes=2, gain=1.0, serial_ms=5.0))])):
         raw, sig = signed(key, dict(index(), **bad))
         with pytest.raises(I.IndexError_):
             I.verify(raw, sig, 0, NOW, (key.kid,))

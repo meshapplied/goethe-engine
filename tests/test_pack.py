@@ -7,7 +7,7 @@ import pytest
 from goethe_engine import pack as P
 from goethe_engine import sign
 from goethe_engine.pack_backend import caps_of_bucket, numerics_of
-from toypack import toy_pack
+from toypack import day1, toy_pack
 
 
 def test_loader_is_the_pinned_abi():
@@ -31,16 +31,19 @@ def test_other_majors_refused_newer_minor_read():
 
 
 def minor_fields(m):
-    """The fields every published minor requires (model.name from 1, desc.quant and source from 2, requires from 3, buckets' lanes from 4)."""
+    """The fields every published minor requires (model.name from 1, desc.quant and source from 2, requires from 3, buckets' lanes from 4,
+    the day-one fields from 5)."""
     m["model"]["name"] = "toy"
     for v in m["variants"].values():
         v.update(desc=dict(quant="q4_0"), source=dict(hf_repo="org/toy", revision="0" * 40))
     m["requires"] = []
     for b in m["buckets"]:
         b["lanes"] = P.lanes(b)
+    if P.semver(m["abi"])[1] >= 5:
+        day1(m)
 
 
-@pytest.mark.parametrize("abi", ["3.0.0", "3.1.0", "3.2.0", "3.3.0", "3.4.0"])
+@pytest.mark.parametrize("abi", ["3.0.0", "3.1.0", "3.2.0", "3.3.0", "3.4.0", "3.5.0"])
 def test_every_published_abi_minor_still_loads(tmp_path, key, mocklib, abi):
     """Each ABI 3 minor a published pack uses (a new published minor is added here); a reader that stops loading one fails."""
     pack, _, _ = toy_pack(str(tmp_path), key, mocklib, abi=abi, mutate=minor_fields)

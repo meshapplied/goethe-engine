@@ -139,3 +139,18 @@ def toy_pack(d, key, lib, *, spec=False, runtime="gc-c", abi="3.0.0", arch="sm_1
     if sign:
         key.sign_pack(pack)
     return pack, w, dw
+
+
+KV1 = [dict(layers=[0], kv_heads=1, head_dim=1, dtype="f16", scale="none", window=0, ring_rows=0, bytes_per_token=4)]   # the mock's KV
+
+
+def day1(m):
+    """The fields a builder writes on every bucket from pack abi minor 5, for the mock runtime (its KV: 1 layer, 1 head, head dim 1, f16;
+    paged unless opened as a pair): platform, mesh, and on targets every spec_caps key, invariant_over, io.bounds and kv_groups."""
+    pairs = {s["target"] for s in m.get("spec", [])}
+    for b in m["buckets"]:
+        b.update(platform="cuda", mesh={})
+        if b["role"] == "target":
+            b["spec_caps"] = dict(dict(max_nodes=1, max_beam=1, round_step=False, state_restore=False, checkpoints="none"),
+                                  paged_kv=b["id"] not in pairs, **(b.get("spec_caps") or {}))
+            b.update(invariant_over=P.invariant_over(b), io=dict(b.get("io") or {}, bounds={}), kv_groups=[dict(g) for g in KV1])

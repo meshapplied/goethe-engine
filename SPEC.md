@@ -27,8 +27,9 @@ Policies build proposals and nothing else; no algorithm name appears in the engi
 
 | what | rule |
 |---|---|
-| capabilities | the target bucket's `spec_caps` map to `spec.CAPS` (`pack_backend.caps_of_bucket`); `spec.check` refuses with the first failing requirement and `Engine.spec_algorithms()` lists every algorithm with None or its reason |
+| capabilities | the target bucket's `spec_caps` (every key written from pack ABI minor 5, `pack.day_one`) map to `spec.CAPS` (`pack_backend.caps_of_bucket`); `spec.check` refuses with the first failing requirement and `Engine.spec_algorithms()` lists every algorithm with None or its reason |
 | lanes | a bucket's `lanes` (required from pack ABI minor 4) is the number of sequences one step serves: a batch bucket's columns, a pair target's sequences; the engine and a runtime read it from the manifest, never from a bucket id, and `pack check` proves a pair's runtime `max_seqs` equals it and a batch bucket's is at least it |
 | device acceptance | a speculative pair loads only if its target bucket advertises it: `io.accept`, or for gc-c buckets a non-empty `spec_caps.accept` |
 | acceptance sampling | exact: accept a draft only when it equals the target's seeded sample (a function of its logits and `splitmix64(seed, i)`); rejection: multi-step speculative sampling on the exact sampler distribution, residual relu(target - draft) |
+| acceptance per request | `SamplingParams.accept` (unset: the pair's `spec_caps.default_accept`, else exact); a device pair serves every rule its `spec_caps.accept` lists when its runtime reads `GC_W_REJECT` per item (gc ABI 1.4), else only the one its open policy fixes; any other is refused |
 | commit | accepted rows move forward in one pass (`path[j] >= j`), recurrent state of the last accepted node, KV blocks of the computed rows into the radix tree |

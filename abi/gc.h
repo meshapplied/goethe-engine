@@ -30,7 +30,7 @@ extern "C" {
 #endif
 
 #define GC_ABI_MAJOR 1
-#define GC_ABI_MINOR 3
+#define GC_ABI_MINOR 4
 #define GC_ABI_VERSION ((GC_ABI_MAJOR << 16) | GC_ABI_MINOR)
 
 #if defined(__GNUC__)
@@ -82,7 +82,7 @@ GC_API uint32_t gc_abi_version(void);
  * and the text is in gc_last_error(NULL). */
 GC_API int gc_open(const gc_open_params *p, gc_handle **out);
 
-/* gc_layout.kv_dtype */
+/* gc_layout.kv_dtype: an open enum, values appended and never reinterpreted; the engine refuses a value it does not know */
 enum { GC_KV_F16 = 0, GC_KV_FP8 = 1 };
 
 /* gc_layout.flags */
@@ -145,7 +145,11 @@ enum {
   GC_W_FEATS = 1u << 2,        /* also return the tap features of every token row */
   GC_W_SAMPLE = 1u << 3,       /* 1.3: sample wanted rows on device via temperature/top_p/top_k/seed/step_idx into out->tokens */
   GC_W_BITMASK = 1u << 4,      /* 1.3: apply packed LSB-first uint32 bitmask before argmax or sampling */
-  GC_W_PREV_TOKEN = 1u << 5    /* 1.3, GC_L_ASYNC: 1-token decode reads tokens[0] from device last_token[sid] of prior step */
+  GC_W_PREV_TOKEN = 1u << 5,   /* 1.3, GC_L_ASYNC: 1-token decode reads tokens[0] from device last_token[sid] of prior step */
+  GC_W_REJECT = 1u << 6        /* 1.4, with GC_W_SPEC and GC_W_SAMPLE: this item's round accepts its drafts by rejection sampling (its
+                                  tokens are distributed as the target's); clear: exact (each token is the target's own seeded sample).
+                                  Read per item, in a batch of any size up to max_seqs, mixed with exact items; it overrides an accept=
+                                  in the open policy. Set only where the target bucket lists the rule in spec_caps.accept */
 };
 
 /* One sequence's tokens for a step: a decode (1 token), a prefill chunk (n tokens), or a spec verify (anchor and

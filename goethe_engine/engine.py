@@ -7,8 +7,9 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 
 from .backend import Work
+from .errors import InvalidParameter, UnsupportedParameter
 from .kv import KVManager
-from .sampling import SamplingParams, dist, mix, sample
+from .sampling import SamplingParams, dist, logprobs, mix, sample
 from .scheduler import Config, Item, Scheduler, Sequence, _EMPTY_TREE, strict
 from .spec import Tree, caps_of, check, compatible, mss
 
@@ -22,6 +23,7 @@ class RequestOutput:
     finish_reason: str | None = None  # stop | length | abort | error
     error: str | None = None
     stats: dict = field(default_factory=dict)  # on finish: prompt_tokens, completion_tokens, cached_tokens, computed_prefill_tokens, preemptions, seed
+    logprobs: list | None = None  # params.logprobs: per token of token_ids (its log-probability, [(token, log-probability)] top n)
 
 
 class Engine:
@@ -50,6 +52,7 @@ class Engine:
         if cfg.max_model_len > getattr(backend, "max_len", cfg.max_model_len):
             raise ValueError(f"max_model_len exceeds the backend's {backend.max_len}")
         self.caps = caps_of(backend)
+        self.accepts = tuple(getattr(backend, "accepts", None) or ("exact",))
         if self.caps["recurrent"] and cfg.prefix_cache and not pages:
             raise ValueError("backend has recurrent state: a prefix-cache hit would skip the rows that build it")
         if drafter is not None:
@@ -88,9 +91,20 @@ class Engine:
             raise ValueError("prompt must be non-empty token ids inside the vocabulary")
         if len(prompt) >= self.cfg.max_model_len:
             raise ValueError("prompt does not fit max_model_len")
-        if params.accept == "rejection" and params.temperature > 0:
-            if not self.caps["logits"]:
-                raise ValueError("rejection acceptance refused: needs target logits, backend returns device tokens only")
+        acc = params.accept or self.accepts[0]   # a device pair's rounds accept per request what its runtime serves (accepts)
+        if params.temperature > 0 and (acc not in self.accepts if self.width else acc == "rejection" and not self.caps["logits"]):
+            raise UnsupportedParameter(f"accept {acc!r} refused: " + (f"this pair's device rounds accept {', '.join(self.accepts)}" if self.width else
+                                       "rejection needs target logits, backend returns device tokens only"), "accept")
+        if params.accept is None:
+            params = replace(params, accept=acc)
+        # The host sampler applies these to the request's logits, so a speculative walk samples each node from the processed target row
+        # with that node's history (exact and rejection acceptance stay exact); a backend without logits (device rounds) refuses them.
+        h = params.host_only
+        if h and not self.caps["logits"]:
+            raise UnsupportedParameter(f"{h}: the engine applies it to the request's logits, and this backend returns device tokens only "
+                                       "(a speculative pair samples on the device)", h)
+        if any(t >= self.backend.vocab_size for t, _ in params.logit_bias):
+            raise InvalidParameter("logit_bias names a token outside the vocabulary", "logit_bias")
         if params.n > self.cfg.max_num_seqs:
             raise ValueError("n exceeds max_num_seqs")
         limit = min(params.max_tokens, self.cfg.max_model_len - len(prompt))
@@ -149,11 +163,13 @@ class Engine:
                 for s in list(self.live.get(x, [])):
                     self._finish(s, "abort")
 
-    def _emit(self, s, toks, reason=None, error=None):
+    def _emit(self, s, toks, reason=None, error=None, lp=None):
         o = self._out.get(s.sid)
         if o is None:
             o = self._out[s.sid] = RequestOutput(s.rid, s.index, [])
         o.token_ids += toks
+        if lp is not None:
+            o.logprobs = (o.logprobs or []) + [lp]
         if reason:
             o.finished, o.finish_reason, o.error = True, reason, error
             o.stats = dict(prompt_tokens=s.nprompt, completion_tokens=s.nout, cached_tokens=s.hit or 0,
@@ -215,9 +231,10 @@ class Engine:
         for it in items:
             s, p, want = it.seq, it.seq.params, it.want
             total_want += want
-            greedy = p.temperature == 0 and s.grammar is None
+            host = p.host_only    # its rows come back as logits: the device samples none of these parameters
+            greedy = p.temperature == 0 and s.grammar is None and not host
             bm, use_samp = None, False
-            if want and not greedy and not s.forks and not (strict(s) and it.tree.tokens):
+            if want and not greedy and not host and not s.forks and not (strict(s) and it.tree.tokens):
                 if s.grammar is not None:
                     if want == 1 and db and hasattr(s.grammar, "bitmask") and (p.temperature == 0 or ds):
                         bm = s.grammar.bitmask()
@@ -225,7 +242,8 @@ class Engine:
                 elif ds:
                     use_samp = True
             work.append(Work(s.sid, it.tokens, s.computed, s.blocks, want, greedy, it.spec, it.parents, feats_on,
-                             use_samp, p.temperature, p.top_p, p.top_k, s.seed, s.nout, bm, False, s.blocks_ver))
+                             use_samp, p.temperature, p.top_p, p.top_k, s.seed, s.nout, bm, False, s.blocks_ver,
+                             it.spec and use_samp and p.temperature > 0 and p.accept == "rejection"))
         return work, total_want
 
     def _validate(self, work, total_want, logits):
@@ -249,7 +267,7 @@ class Engine:
             return False
         if self.drafter is not None or self.feats:
             return False
-        if self.width and not (self._spec_chain and len(items) == 1):
+        if self.width and not self._spec_chain:   # each item of a chained round takes its own token and position from the device
             return False
         bs, pool, cache = self.kv.bs, self.kv.pool, self.kv.cache
         need_free = 0
@@ -292,7 +310,7 @@ class Engine:
             next_work.append(Work(s.sid, [0], pos, s.blocks, 1, w.greedy, it.spec, None, False,
                                   w.sample, w.temperature, w.top_p, w.top_k, w.seed,
                                   pos - s.nprompt + 1 if self.width else w.step_idx + 1,   # a pair's step follows its placeholder position
-                                  None, True, s.blocks_ver))
+                                  None, True, s.blocks_ver, w.reject))
         return next_items, next_work
 
     def _complete(self, items, work, total_want, handle, skip_rids=None, skip_sids=None):
@@ -571,7 +589,8 @@ class Engine:
                     idx = [active[k][1] + active[k][3] for k in ex]
                     rows_in = res if len(idx) == len(res) and all(a == b for a, b in enumerate(idx)) else res[idx]
                     got = sample(rows_in, [ss[k].params for k in ex], [ss[k].seed for k in ex],
-                                 [ss[k].nout for k in ex], [ss[k].grammar.mask() if ss[k].grammar else None for k in ex])
+                                 [ss[k].nout for k in ex], [ss[k].grammar.mask() if ss[k].grammar else None for k in ex],
+                                 [(ss[k].tokens, ss[k].nprompt) for k in ex])
                     for k, t in zip(ex, got):
                         toks[k] = t
             nxt = []
@@ -580,7 +599,7 @@ class Engine:
                 hit = None
                 ku = kids[u]
                 if t is None:
-                    p = dist(res[o + u], s.params, s.grammar.mask() if s.grammar else None)
+                    p = dist(res[o + u], s.params, s.grammar.mask() if s.grammar else None, (s.tokens, s.nprompt))
                     q = it.tree.q
                     t, r = mss(p, [(it.tree.tokens[c - 1], q[c - 1] if q else None) for c in ku], s.seed, s.nout)
                     hit = ku[r] if r is not None else None
@@ -589,8 +608,9 @@ class Engine:
                 if t < 0:
                     reason[s.sid] = "error"
                     continue
+                lp = None if s.params.logprobs is None else logprobs(res[o + u], t, s.params.logprobs)
                 r = self._append(s, t)
-                self._emit(s, [t])
+                self._emit(s, [t], lp=lp)
                 self.m["generation_tokens"] += 1
                 if r:
                     reason[s.sid] = r

@@ -15,7 +15,7 @@ from toypack import DRAFT, TARGET, gguf
 class FakeBatchedSpecBackend:
     """Deterministic toy batched-spec backend emitting 1..spec_width tokens per stream from (sid, pos, seed)."""
 
-    def __init__(self, *, max_seqs=4, spec_width=4, num_blocks=64, block_size=4, vocab=64, corrupt_batch=False):
+    def __init__(self, *, max_seqs=4, spec_width=4, num_blocks=64, block_size=4, vocab=64, corrupt_batch=False, corrupt_greedy=0):
         self.vocab_size, self.max_seqs, self.max_len = vocab, max_seqs, 256
         self.spec_width = spec_width
         self.paged, self.bounded, self.state_pages = True, False, 0
@@ -24,7 +24,7 @@ class FakeBatchedSpecBackend:
         self.geometry = KVGeometry(block_size, num_blocks, 1, 1, 4, "f16")
         self.caps = dict(verify=spec_width, tree=False, taps={}, recurrent=None, logits=False,
                          round="walk", drafters=None, state_restore=False, round_step=False)
-        self.corrupt_batch = corrupt_batch
+        self.corrupt_batch, self.corrupt_greedy = corrupt_batch, corrupt_greedy   # corrupt_greedy: greedy rounds of a step of at least this many
         self.step_sizes = []
         self.seen_block_caps = []
 
@@ -44,7 +44,7 @@ class FakeBatchedSpecBackend:
                 # Emit deterministic variable accepted count in 1..spec_width per stream
                 k = 1 + ((w.pos + int(w.sid)) % self.spec_width)
                 toks = [self._tok(w.pos + j, w.seed, w.temperature) for j in range(k)]
-                if self.corrupt_batch and len(work) > 1:
+                if (self.corrupt_batch and len(work) > 1) or (w.temperature == 0 and len(work) >= self.corrupt_greedy > 0):
                     toks[0] = (toks[0] % (self.vocab_size - 2)) + 1
                 out.append(toks)
             elif w.want:
@@ -139,7 +139,7 @@ def test_pair_selection_fit_and_flat_pack_for_batched_spec(tmp_path, key, mockli
 
 
 def test_pack_check_verifies_batched_spec_pass_and_fail(monkeypatch):
-    def make_fake_model(corrupt_batch, seqs=4, **typed):
+    def make_fake_model(corrupt_batch, seqs=4, corrupt_greedy=0, **typed):
         b1 = dict(id="target.mock.K1.4v.256", role="target", contract="K1", sku="mock", ncol=4, batch=False, maxctx=256,
                   determinism="batch_invariant", act="a8", kv="f16", requires=dict(arch="sm_120a"), spec_caps=dict(state_restore=False))
         b4 = dict(id="target.mock.K1.4b4v.256", role="target", contract="K1", sku="mock", ncol=4, batch=True, maxctx=256,
@@ -164,7 +164,7 @@ def test_pack_check_verifies_batched_spec_pass_and_fail(monkeypatch):
                 b = (b4 if B > 1 else b1) if is_spec else b1
                 be = FakeBatchedSpecBackend(max_seqs=seqs if (is_spec and B > 1) else 1,
                                             spec_width=4 if is_spec else 0,
-                                            corrupt_batch=corrupt_batch and is_spec and B > 1)
+                                            corrupt_batch=corrupt_batch and is_spec and B > 1, corrupt_greedy=corrupt_greedy if is_spec else 0)
                 be.spec = is_spec
                 be.bucket = b
                 be.m = manifest
@@ -203,6 +203,11 @@ def test_pack_check_verifies_batched_spec_pass_and_fail(monkeypatch):
     monkeypatch.setattr(api_mod, "Model", make_fake_model(corrupt_batch=False, seqs=2))
     res_seqs = B.check("toy.gcpack", "w", "d", n=8)
     assert any("lanes is 4, the runtime serves max_seqs=2" in f for f in res_seqs["failures"]), res_seqs
+    # greedy rounds are checked too (sampled seeds alone once passed a greedy-only failure): one sequence, and a batch
+    for at, want in ((1, "target.mock.K1.4v.256: greedy (T=0) output differs"), (2, "target.mock.K1.4b4v.256: batched greedy (T=0) differs")):
+        monkeypatch.setattr(api_mod, "Model", make_fake_model(corrupt_batch=False, corrupt_greedy=at))
+        r = B.check("toy.gcpack", "w", "d", n=8)
+        assert any(want in f for f in r["failures"]) and not any("seeded sample differs" in f or "batched sample" in f for f in r["failures"]), r
 
 
 def test_pack_fit_batched_spec_counts_target_slots_and_combined_kv():
@@ -358,22 +363,102 @@ def test_default_accept_rejection_reaches_the_runtime_policy(tmp_path, key, mock
     assert seen == [b"ar:3,accept=rejection", b"ar:3"]
 
 
-@pytest.mark.parametrize("mode,ok", [("reject", True), ("reject_p", False)])
-def test_pack_check_refuses_a_rejection_sampler_that_changes_the_distribution(tmp_path, key, mocklib, monkeypatch, mode, ok):
-    """A rejection pair's sampled tokens follow its target alone's distribution (chi-square); a residual drawn from p instead of
-    max(0, p - q) passes greedy and liveness but fails the test."""
+@pytest.mark.parametrize("mode", [None, "sample"])
+def test_a_pair_handle_runs_its_first_rounds_at_open_and_shows_nothing(tmp_path, key, mocklib, monkeypatch, mode):
+    """A pair handle prefills, runs a greedy round and, where its runtime samples on the device, a sampled one at open, then releases
+    them: the step count is zero and a request answers as on a handle that skipped them."""
+    from goethe_engine.api import Model
     from toypack import toy_pack
-    monkeypatch.setenv("GCK_MOCK_SPEC", mode)
+    if mode:
+        monkeypatch.setenv("GCK_MOCK_SPEC", mode)
+    seen, step = [], GcBackend.step
+    monkeypatch.setattr(GcBackend, "step", lambda self, work, pad_cols=0: seen.append([(w.spec, w.sample) for w in work]) or step(self, work, pad_cols))
+    pack, w, dw = toy_pack(str(tmp_path), key, mocklib, spec=True)
+    outs = []
+    for warm in (True, False):
+        if not warm:
+            monkeypatch.setattr(GcBackend, "_warm_round", lambda self: None)
+        seen.clear()
+        with Model(pack, w, drafter=dw, sku="mock", trusted=(key.kid,)) as mo:
+            assert mo.backend.spec and mo.backend.stats["steps"] == 0
+            opened = list(seen)
+            outs.append(mo.generate([list(range(1, 9))], 16, **(dict(temperature=1.0, seed=3) if mode else {}))[0])
+        assert opened == ([[(False, False)], [(True, False)]] + [[(True, True)]] * bool(mode) if warm else []), opened
+    assert outs[0] == outs[1] and len(outs[0]) == 16
+
+
+def rejection_pack(tmp_path, key, mocklib):
+    """A tolerance pair that declares accept [exact, rejection], default rejection, beside a 2-lane batch target."""
+    from toypack import toy_pack
     def rej(m):
         for b in m["buckets"]:
             b["determinism"] = "tolerance"
         t = m["buckets"][0]
         t["spec_caps"] = dict(t["spec_caps"], accept=["exact", "rejection"], default_accept="rejection")
         m["buckets"].append(dict(t, id="target.mock.K1.2.256", ncol=2, batch=True, io=None))
-    p, w, dw = toy_pack(str(tmp_path), key, mocklib, spec=True, mutate=rej)
+    return toy_pack(str(tmp_path), key, mocklib, spec=True, mutate=rej)
+
+
+def request(mo, prompt, kw, accept=None):
+    """The tokens of one request on the handle's engine, its acceptance rule set (None: the handle's default)."""
+    from dataclasses import replace
+    sp = mo.sampling(**kw)
+    mo.runner.add_request("r", prompt, sp if accept is None else replace(sp, accept=accept))
+    out = []
+    while mo.runner.has_work():
+        for o in mo.runner.step():
+            out += o.token_ids
+    return out
+
+
+@pytest.mark.parametrize("per_item", [True, False])
+def test_a_request_picks_its_acceptance_where_the_runtime_reads_it_per_item(tmp_path, key, mocklib, monkeypatch, per_item):
+    """On a gc ABI 1.4 runtime a pair serves every rule its pack declares, per request: unset takes default_accept (GC_W_REJECT set),
+    exact clears the flag and samples what the target alone samples. A 1.3 runtime keeps the open policy's rule: exact is refused and
+    the flag is never sent."""
+    from goethe_engine import gc_c
+    from goethe_engine.api import Model
+    from goethe_engine.errors import UnsupportedParameter
+    monkeypatch.setenv("GCK_MOCK_SPEC", "sample")
+    if not per_item:   # a runtime before 1.4 rejection samples by its open policy alone
+        monkeypatch.setenv("GCK_MOCK_ACCEPT_POLICY", "1")
+        bind = gc_c.bind
+        def bind13(path):
+            L = bind(path)
+            L.gc_abi_version = lambda: 1 << 16 | 3
+            return L
+        monkeypatch.setattr(gc_c, "bind", bind13)
+    flags, item_flags = [], GcBackend._item_flags
+    monkeypatch.setattr(GcBackend, "_item_flags", lambda self, w, dev_tok: flags.append(item_flags(self, w, dev_tok)) or flags[-1])
+    p, w, dw = rejection_pack(tmp_path, key, mocklib)
+    prompt, kw = list(range(1, 9)), dict(max_tokens=16, temperature=1.0, seed=5)
+    with Model(p, w, numerics="tolerance", sku="mock", trusted=(key.kid,)) as mo:
+        ref = mo.generate([prompt], **kw)[0]
+    with Model(p, w, drafter=dw, numerics="tolerance", sku="mock", trusted=(key.kid,)) as mo:
+        assert mo.backend.accepts == (("rejection", "exact") if per_item else ("rejection",))
+        flags.clear()
+        assert request(mo, prompt, kw) != ref and any(f & gc_c.W_REJECT for f in flags) == per_item
+        if per_item:
+            flags.clear()
+            assert request(mo, prompt, kw, "exact") == ref and not any(f & gc_c.W_REJECT for f in flags)
+        else:
+            with pytest.raises(UnsupportedParameter, match="accept 'exact' refused: this pair's device rounds accept rejection"):
+                request(mo, prompt, kw, "exact")
+
+
+@pytest.mark.parametrize("mode,policy,fails", [("reject", False, None), ("reject_p", False, "chi-square"),
+                                               ("reject", True, "a seeded sample differs from its target alone's")])
+def test_pack_check_refuses_a_rejection_sampler_that_changes_the_distribution(tmp_path, key, mocklib, monkeypatch, mode, policy, fails):
+    """A rejection pair's sampled tokens follow its target alone's distribution (chi-square); a residual drawn from p instead of
+    max(0, p - q) passes greedy and liveness but fails the test. A pair that also declares exact serves it per request on the same
+    handle (gc ABI 1.4): a runtime that keeps its open policy's rejection for an exact request fails the seeded check."""
+    monkeypatch.setenv("GCK_MOCK_SPEC", mode)
+    if policy:
+        monkeypatch.setenv("GCK_MOCK_ACCEPT_POLICY", "1")
+    p, w, dw = rejection_pack(tmp_path, key, mocklib)
     r = B.check(p, w, dw, trusted=(key.kid,), sku="mock")
     assert r["pairs"] == ["target.mock.K1.4v.256"] and r["chi2"]["target.mock.K1.4v.256"]["n"] == B.DRAWS, r
-    assert (not r["failures"]) if ok else any("chi-square" in f for f in r["failures"]), r
+    assert (not r["failures"]) if fails is None else any(fails in f for f in r["failures"]), r
 
 
 def test_chi2_matches_known_quantiles_and_merges_rare_paths():

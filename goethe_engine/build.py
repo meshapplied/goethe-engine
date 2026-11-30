@@ -17,6 +17,8 @@ import math
 import os
 import re
 import subprocess
+import time
+from dataclasses import replace
 
 from . import __version__, pack as P, structure
 
@@ -94,6 +96,7 @@ def manifest(spec, base, cuda=None):
 
 SEEDS = (1, 2, 3)
 DRAWS = 4096     # seeded continuations per side of a rejection pair's distribution test
+TTFT_REPS = 8    # timed single prefills and timed steps of B; each side keeps its fastest
 
 
 def chi2_sf(x, k):
@@ -124,42 +127,88 @@ def chi2_two_sample(a, b):
 
 
 def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS):
-    """{arch, pairs, targets, failures} on this device, each a claim the pack makes proved by running it. Any pack (drafter None: one
+    """{arch, pairs, targets, failures, proved} on this device, each a claim the pack makes proved by running it. Any pack (drafter None: one
     without pairs): its target alone runs on a runtime that serves at least each batch bucket's lanes (max_seqs), and at invariant numerics
     a concurrent seeded batch of a bucket's lanes samples what each sequence alone samples and a prompt continues the same whole and
     chunked; targets lists the target buckets so checked. A speculative pair the loader serves (per numerics) runs on a runtime that serves
     exactly its target's lanes (max_seqs), samples at temperature 1 what its target alone samples, seed by seed, and the seeds differ (and
-    for a batched pair with lanes > 1, a concurrent multi-sequence sampled batch matches each sequence's target-alone output); a pair that
-    declares state_restore continues a restored turn as a cold one. A tolerance pair with spec_caps.default_accept "rejection" samples
-    from the target's distribution rather than its transcript, so it is checked differently: greedy (T=0) still has to match the target
-    alone bit for bit, and sampled (T=1) rounds are checked for staying in vocabulary and for live, non-degenerate sampling instead of an
-    exact seeded match, and its sampled tokens 2 and 3 (the first the pair verifies: token 1 is the target's own) over `draws` seeds are
+    for a batched pair with lanes > 1, a concurrent multi-sequence sampled batch matches each sequence's target-alone output); at
+    greedy (T=0) every pair, one sequence and a batch, matches its target alone bit for bit; a pair that declares state_restore continues
+    a restored turn, after another conversation ran on the handle, as a cold one (greedy and each seed), and fails when that turn hit no
+    snapshot. Each acceptance rule the handle serves per request (backend.accepts, its default first; one where its runtime predates gc ABI
+    1.4) is checked on that one handle. Rejection samples from the target's distribution rather than its transcript, so its sampled
+    rounds are checked for staying in vocabulary and for live, non-degenerate sampling instead of an exact seeded match, and its sampled tokens 2 and 3 (the first the pair verifies: token 1 is the target's own) over `draws` seeds are
     tested against the target alone's over as many other seeds by a two-sample chi-square (refused below p 0.01; chi2 records N and p per
-    pair). O(pairs x (seeds x n + draws) + lanes x n) steps."""
+    pair). Each target bucket alone with lanes B > 1 has a TTFT cell, a measurement and never a failure: B new prompts admitted together
+    (one step) against B single prefills (ttft records per bucket lanes B, serial_ms for the B singles, batch_ms for the step, and gain
+    serial_ms / batch_ms: about 1 where the runtime serializes prefill, up to B where it batches).
+    From minor 5 every checked target bucket's declarations are claims too: each invariant_over value has its proof on a handle of
+    that bucket (batch: the batch above; chunk: a prefill in 16-token chunks continues as the target alone's whole one; restore: the
+    restored-turn proof, for a target alone through its prefix cache; chained_rounds: the pair's seed check), and a declared max_beam
+    above 1, checkpoints block, or checkpoints turn without a restore proof fails (no engine path exercises them); proved lists per
+    bucket the values whose proof passed. O(pairs x (seeds x n + draws) + lanes x (n + TTFT_REPS)) steps."""
     from .api import Model
     # ponytail: the pairs the loader picks per numerics, not every pair of the arch; check each when a pack serves a pair by policy
-    pairs, targets, failures, arch, chi2 = [], [], [], None, {}
+    pairs, targets, failures, arch, chi2, ttft = [], [], [], None, {}, {}
+    proof, opened, by = {}, {}, {}   # bucket id -> {invariant_over value: passed}; -> (drafter, B) of its invariant handle; -> bucket
     model = lambda d, numerics, B=1, **cfg: Model(pack, weights, drafter=d, B=B, numerics=numerics, trusted=trusted, sku=sku, config=cfg or None)
-    def runs(mo, prompt, seeds=SEEDS):
-        return [mo.generate([prompt], n, temperature=1.0 if s else 0.0, seed=s)[0] for s in seeds]
+    def runs(mo, prompt, seeds=SEEDS, accept=None):
+        return [batch_run(mo, [(prompt, s)], 1.0 if s else 0.0, accept=accept)[0] for s in seeds]
     def batch_items(vocab, nb):
         m = max(2, min(16, vocab - 2))
         return [([1 + (i * 7 + j) % m for j in range(6 + i)], i + 1) for i in range(nb)]
-    def batch_run(mo, items, temperature=1.0, max_tokens=n):
+    def batch_run(mo, items, temperature=1.0, max_tokens=n, accept=None):   # accept: the request's acceptance rule (None: the handle's default)
         r, out = mo.runner, {}
         for i, (p, s) in enumerate(items):
-            r.add_request(i, list(p), mo.sampling(max_tokens=max_tokens, temperature=temperature, seed=s))
+            sp = mo.sampling(max_tokens=max_tokens, temperature=temperature, seed=s)
+            r.add_request(i, list(p), sp if accept is None else replace(sp, accept=accept))
         while r.has_work():
             for o in r.step():
                 if o.finish_reason == "error":
                     raise RuntimeError(f"request {o.rid}: {o.error or 'error'}")
                 out.setdefault(o.rid, []).extend(o.token_ids)
         return [out.get(i, []) for i in range(len(items))]
-    def paths(mo, seeds):   # tokens 2 and 3 of each seeded T=1 continuation, queued a few lane widths at a time (a bounded waiting queue)
+    def paths(mo, seeds, accept=None):   # tokens 2 and 3 of each seeded T=1 continuation, queued a few lane widths at a time (a bounded queue)
         c, seeds = 4 * max(1, mo.backend.max_seqs), list(seeds)
-        return [tuple(x[1:3]) for i in range(0, len(seeds), c) for x in batch_run(mo, [(list(range(1, 9)), s) for s in seeds[i:i + c]], max_tokens=3)]
+        return [tuple(x[1:3]) for i in range(0, len(seeds), c)
+                for x in batch_run(mo, [(list(range(1, 9)), s) for s in seeds[i:i + c]], max_tokens=3, accept=accept)]
+    def first_tokens(mo, prompts):   # wall seconds until each prompt has its first token, all admitted at once
+        r, t = mo.runner, time.perf_counter()
+        for i, p in enumerate(prompts):
+            r.add_request(i, p, mo.sampling(max_tokens=1, temperature=0.0))
+        while r.has_work():
+            for o in r.step():
+                if o.finish_reason == "error":
+                    raise RuntimeError(f"request {o.rid}: {o.error or 'error'}")
+        return time.perf_counter() - t
+    def gain(mo, lanes):   # (B x the fastest single prefill, the fastest step of B), TTFT_REPS each; every prompt new to the prefix cache
+        v, c, g = mo.backend.vocab_size - 2, iter(range(1 << 30)), mo.backend.geometry
+        k = max(2, min(32, mo.runner.cfg.max_num_batched_tokens // lanes, (g.num_blocks // lanes - 1) * g.block_size))   # B fit one step and the pool
+        new = lambda: (lambda i: [1 + i % v, 1 + i // v % v] + [1 + (i * 7 + j * 13) % v for j in range(k - 2)])(next(c))
+        one = lanes * min(first_tokens(mo, [new()]) for _ in range(TTFT_REPS))
+        return one, min(first_tokens(mo, [new() for _ in range(lanes)]) for _ in range(TTFT_REPS))
     def prompt(mo, k):   # k varied ids inside the vocabulary and the handle's room for n more tokens
         return [1 + (i * 131 + 7) % (mo.backend.vocab_size - 2) for i in range(min(k, (mo.backend.max_len - 2 * n) // 2))]
+    def turn(mo):   # turn 1 runs on past its snapshot, another conversation runs on the slot, then turn 2 (turn 1 + 16 tokens) restores turn 1
+        t1, r = prompt(mo, 512), mo.runner
+        t2, other = t1 + t1[:16], [1 + (x * 5 + 3) % (mo.backend.vocab_size - 2) for x in t1]
+        try:
+            mo.generate([t1], 2 * n, temperature=0.0)
+            mo.generate([other], 2 * n, temperature=0.0)
+            h = r.m["prefix_hit_tokens"]
+            got = runs(mo, t2, (None,))
+            if r.m["prefix_hit_tokens"] == h:
+                raise RuntimeError("turn 2 restored no snapshot after another conversation")
+            return t2, got + runs(mo, t2, SEEDS)
+        except RuntimeError as e:
+            return t2, e
+    def cold(bid, d, B, warm):   # the restored turn continues as on a cold handle of its own (one model on the device at a time)
+        with model(d, "invariant", B=B, prefix_cache=False) as c:
+            ok = not isinstance(warm[1], Exception) and warm[1] == runs(c, warm[0], (None,) + SEEDS)
+        proof.setdefault(bid, {})["restore"] = ok
+        if not ok:
+            failures.append(f"{bid}: a turn restored from its snapshot continues unlike a cold one (state_restore)"
+                            + (f": {warm[1]}" if isinstance(warm[1], Exception) else ""))
     for numerics in ("invariant", "tolerance"):
         spec_runs, ref, ref_batch, ref_id, ref_batch0, ref0 = [], None, {}, None, {}, None
         bs, bi = [1] if drafter else [], 0
@@ -172,60 +221,57 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
                         break
                     b = mo.backend.bucket
                     arch = b["requires"]["arch"]
+                    by.update((x["id"], x) for x in mo.backend.m["buckets"])
+                    if numerics == "invariant":
+                        opened.setdefault(b["id"], (drafter, B))
                     if B == 1:
                         wide = sorted({P.lanes(t) for t, *_ in P.spec_pairs(mo.backend.m, sku=b["sku"], want=P.wanted(numerics, single=False))
                                        if P.lanes(t) > 1 and t["id"] != b["id"] and t["id"] not in pairs})
                         bs.extend(wide)
                     if b["id"] in pairs or any(r[0] == b["id"] for r in spec_runs):
                         continue
-                    accept = (b.get("spec_caps") or {}).get("default_accept") or "exact"
-                    try:
-                        got = runs(mo, list(range(1, 9)))
-                    except RuntimeError as e:
-                        got = e
-                    bgot, bitems = None, None
-                    nb = min(P.lanes(b), 4)
+                    # every acceptance rule a request may pick on this handle (its default first) is proved on this one handle
+                    accepts = getattr(mo.backend, "accepts", None) or ((b.get("spec_caps") or {}).get("default_accept") or "exact",)
+                    nb, bitems = min(P.lanes(b), 4), None
                     if mo.backend.max_seqs != P.lanes(b):   # the engine schedules max_seqs sequences: exactly the lanes the manifest claims
                         failures.append(f"{b['id']}: the manifest's lanes is {P.lanes(b)}, the runtime serves max_seqs={mo.backend.max_seqs}")
                     elif nb > 1:
                         bitems = batch_items(mo.backend.vocab_size, nb)
+                    # a greedy (T=0) round keeps the target's argmax under either acceptance, so one sequence and a batch match the
+                    # target alone bit for bit at T=0 too; rejection's T=1 rounds sample a distribution, not a transcript, so they are
+                    # checked below for validity, live sampling and the distribution test, never for an exact match
+                    got0, bgot0 = None, None
+                    try:
+                        got0 = mo.generate([list(range(1, 9))], n, temperature=0.0, seed=None)[0]
+                    except RuntimeError as e:
+                        got0 = e
+                    if bitems is not None:
                         try:
-                            bgot = batch_run(mo, bitems)
+                            bgot0 = batch_run(mo, [(p, None) for p, _ in bitems], temperature=0.0)
                         except RuntimeError as e:
-                            bgot = e
-                    # rejection: a drafter's proposal is only ever kept as is or corrected to the target's own token, so a
-                    # T=0 greedy round must still match the target alone bit for bit; T=1 rounds sample a distribution, not
-                    # a transcript, so they are checked below for validity and for sampling being live, never for an exact match
-                    got0, bgot0, dist = None, None, None
-                    if accept == "rejection":
+                            bgot0 = e
+                    for accept in accepts:
+                        ask = accept if len(accepts) > 1 else None   # one rule: the handle's own, asked by no request field
                         try:
-                            got0 = mo.generate([list(range(1, 9))], n, temperature=0.0, seed=None)[0]
+                            got = runs(mo, list(range(1, 9)), accept=ask)
                         except RuntimeError as e:
-                            got0 = e
-                        try:
-                            dist = paths(mo, range(1, draws + 1))
-                        except RuntimeError as e:
-                            dist = e
-                        if bitems is not None and not isinstance(bgot, Exception):
+                            got = e
+                        bgot, dist = None, None
+                        if bitems is not None:
                             try:
-                                bgot0 = batch_run(mo, [(p, None) for p, _ in bitems], temperature=0.0)
+                                bgot = batch_run(mo, bitems, accept=ask)
                             except RuntimeError as e:
-                                bgot0 = e
-                    restored = None
-                    if numerics == "invariant" and mo.backend.caps["state_restore"]:   # exact only where prefill is chunk invariant
-                        t1 = prompt(mo, 512)
-                        t2 = t1 + t1[:16]
-                        try:
-                            mo.generate([t1], 2 * n, temperature=0.0)   # turn 1 runs on past its snapshot
-                            restored = (t2, runs(mo, t2, (None, 1)))
-                        except RuntimeError as e:
-                            restored = (t2, e)
-                    spec_runs.append((b["id"], got, bitems, bgot, accept, got0, bgot0, mo.backend.vocab_size, dist))
-                if restored:                     # the cold turn on a handle of its own, once the warm one is closed (one model on the device at a time)
-                    with model(drafter, numerics, B=B, prefix_cache=False) as cold:
-                        if restored[1] != runs(cold, restored[0], (None, 1)):
-                            failures.append(f"{b['id']}: a turn restored from its snapshot continues unlike a cold one (state_restore)"
-                                            + (f": {restored[1]}" if isinstance(restored[1], Exception) else ""))
+                                bgot = e
+                        if accept == "rejection":
+                            try:
+                                dist = paths(mo, range(1, draws + 1), ask)
+                            except RuntimeError as e:
+                                dist = e
+                        spec_runs.append((b["id"], got, bitems, bgot, accept, got0, bgot0, mo.backend.vocab_size, dist))
+                    # exact only where prefill is chunk invariant
+                    restored = turn(mo) if numerics == "invariant" and mo.backend.caps["state_restore"] else None
+                if restored:
+                    cold(b["id"], drafter, B, restored)
             except P.PackError:
                 if B == 1:
                     break                    # the pack serves nothing at these numerics on this device
@@ -234,7 +280,10 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
             with model(None, numerics) as mo:
                 b, m = mo.backend.bucket, mo.backend.m
                 arch, ref_id = arch or b["requires"]["arch"], b["id"]
+                by.update((x["id"], x) for x in m["buckets"])
                 ref = runs(mo, list(range(1, 9)))
+                if numerics == "invariant":
+                    opened.setdefault(ref_id, (None, 1))
                 want, paired = P.wanted(numerics, single=False), {s["target"] for s in m.get("spec", [])}
                 wide = [x for x in m["buckets"] if x["role"] == "target" and x.get("batch") and x["sku"] == b["sku"] and x["id"] not in paired and want(x)]
                 # each sequence of every batch below alone (item i of batch_items is the same for every width)
@@ -242,11 +291,11 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
                 for p_i, s_i in base + [it for r in spec_runs for it in r[2] or []]:
                     if (tuple(p_i), s_i) not in ref_batch:
                         ref_batch[(tuple(p_i), s_i)] = mo.generate([p_i], n, temperature=1.0, seed=s_i)[0]
-                need0 = any(accept == "rejection" for _, _, _, _, accept, *_ in spec_runs)
-                ref0 = mo.generate([list(range(1, 9))], n, temperature=0.0, seed=None)[0] if need0 else None
-                ref_dist = paths(mo, range(draws + 1, 2 * draws + 1)) if need0 else None
-                for _, _, bitems, _, accept, *_ in spec_runs:
-                    for p_i, _ in (bitems or []) if accept == "rejection" else []:
+                ref0 = mo.generate([list(range(1, 9))], n, temperature=0.0, seed=None)[0] if spec_runs else None
+                need_d = any(accept == "rejection" for _, _, _, _, accept, *_ in spec_runs)
+                ref_dist = paths(mo, range(draws + 1, 2 * draws + 1)) if need_d else None
+                for _, _, bitems, *_ in spec_runs:
+                    for p_i, _ in bitems or []:
                         if tuple(p_i) not in ref_batch0:
                             ref_batch0[tuple(p_i)] = mo.generate([p_i], n, temperature=0.0, seed=None)[0]
         except P.PackError:
@@ -255,9 +304,12 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
             try:
                 with model(None, numerics, B=w) as mo:
                     t = mo.backend.ladder[-1]   # the widest bucket the handle opened (a narrower one when the device fits no wider)
+                    by.update((x["id"], x) for x in mo.backend.m["buckets"])
                     if t["id"] in targets:
                         continue
                     targets.append(t["id"])
+                    if numerics == "invariant":
+                        opened.setdefault(t["id"], (None, w))
                     if mo.backend.max_seqs < P.lanes(t):
                         failures.append(f"{t['id']}: the manifest's lanes is {P.lanes(t)}, the runtime serves max_seqs={mo.backend.max_seqs}")
                     elif numerics == "invariant" and P.lanes(t) > 1:
@@ -267,11 +319,19 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
                         except RuntimeError as e:
                             got = e
                         alone = [ref_batch[(tuple(p_i), s_i)] for p_i, s_i in items]
+                        proof.setdefault(t["id"], {})["batch"] = got == alone
                         if isinstance(got, Exception):
                             failures.append(f"{t['id']}: a batch of {len(items)} sampled requests fails: {got}")
                         elif got != alone:
                             i = [g == r for g, r in zip(got, alone)].index(False)
                             failures.append(f"{t['id']}: a sequence sampled in a batch of {len(items)} differs from it alone (item {i}, seed {items[i][1]}): not batch invariant")
+                    if mo.backend.max_seqs >= P.lanes(t) > 1:   # ponytail: batched pairs get no TTFT cell yet (no mock runtime serves one)
+                        try:
+                            one, both = gain(mo, P.lanes(t))
+                        except RuntimeError as e:
+                            failures.append(f"{t['id']}: a TTFT request fails: {e}")
+                        else:
+                            ttft[t["id"]] = dict(lanes=P.lanes(t), gain=round(one / both, 3), serial_ms=round(one * 1e3, 3), batch_ms=round(both * 1e3, 3))
             except P.PackError:
                 continue                         # a width this device cannot open is not served here
         if ref is not None and ref_id not in targets:
@@ -280,24 +340,41 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
             with model(None, numerics, prefix_cache=False, max_num_batched_tokens=4096) as whole:
                 long = prompt(whole, 600)
                 wref = runs(whole, long, (None, 1))
-            with model(None, numerics, prefix_cache=False, max_num_batched_tokens=16) as chunked:
-                if runs(chunked, long, (None, 1)) != wref:
-                    failures.append(f"{ref_id}: a prompt continues differently whole and in 16-token chunks (invariant numerics)")
+            for bid, (d, B) in opened.items():   # the target alone, and every handle whose bucket declares chunk (minor 5)
+                if bid != ref_id and "chunk" not in by[bid].get("invariant_over", ()):
+                    continue
+                with model(d, numerics, B=B, prefix_cache=False, max_num_batched_tokens=16) as chunked:
+                    try:
+                        ok = runs(chunked, long, (None, 1)) == wref
+                    except RuntimeError:
+                        ok = False
+                proof.setdefault(bid, {})["chunk"] = ok
+                if not ok:
+                    failures.append(f"{bid}: a prompt continues differently whole and in 16-token chunks (invariant numerics)")
+            for bid, (d, B) in opened.items():   # a target alone that declares checkpoints restores its turns through its prefix cache
+                if d is None and (by[bid].get("spec_caps") or {}).get("checkpoints") in P.CHECKPOINTS[1:]:
+                    with model(None, numerics, B=B) as mo:
+                        warm = turn(mo) if mo.runner.cfg.prefix_cache else None
+                    if warm:
+                        cold(bid, None, B, warm)
         if ref is None:
             continue
         for t, got, bitems, bgot, accept, got0, bgot0, vocab_size, dist in spec_runs:
-            if t in pairs:
-                continue
-            pairs.append(t)
-            if accept == "rejection":
-                # probabilistic acceptance samples from the target's own distribution, not its transcript: T=0 greedy
-                # still has to pick the target's argmax (checked exactly), but T=1 rounds are checked only for staying
-                # in vocabulary, for sampling being live (distinct seeds differ) and for not collapsing where the
-                # target alone does not, never for matching a seeded transcript bit for bit
+            bref0 = None if bgot0 is None else [ref_batch0[tuple(p_i)] for p_i, _ in bitems]
+            if t not in pairs:   # the greedy runs, once per handle, are checked with its first acceptance rule
+                pairs.append(t)
                 if isinstance(got0, Exception):
                     failures.append(f"{t}: a greedy (T=0) request fails: {got0}")
                 elif got0 != ref0:
-                    failures.append(f"{t}: greedy (T=0) output differs from its target alone's (rejection sampling must stay exact at T=0)")
+                    failures.append(f"{t}: greedy (T=0) output differs from its target alone's")
+                if isinstance(bgot0, Exception):
+                    failures.append(f"{t}: a batched greedy (T=0) request fails: {bgot0}")
+                elif bgot0 != bref0:
+                    failures.append(f"{t}: batched greedy (T=0) differs from target alone (B={len(bitems)}, item {[g == r for g, r in zip(bgot0, bref0)].index(False)})")
+            if accept == "rejection":
+                # probabilistic acceptance samples from the target's own distribution, not its transcript: T=1 rounds are checked only
+                # for staying in vocabulary, for sampling being live (distinct seeds differ) and for not collapsing where the target
+                # alone does not, never for matching a seeded transcript bit for bit
                 if isinstance(got, Exception):
                     failures.append(f"{t}: a sampled request fails: {got}")
                 else:
@@ -327,13 +404,6 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
                         bad = next((tid for seq in bgot for tid in seq if not (0 <= tid < vocab_size)), None)
                         if bad is not None:
                             failures.append(f"{t}: batched sampled output has out-of-vocab token id {bad} (B={len(bitems)})")
-                    if bgot0 is not None:
-                        bref0 = [ref_batch0[tuple(p_i)] for p_i, _ in bitems]
-                        if isinstance(bgot0, Exception):
-                            failures.append(f"{t}: a batched greedy (T=0) request fails: {bgot0}")
-                        elif bgot0 != bref0:
-                            bad_i = [g == r for g, r in zip(bgot0, bref0)].index(False)
-                            failures.append(f"{t}: batched greedy (T=0) differs from target alone (B={len(bitems)}, item {bad_i})")
                 continue
             if isinstance(got, Exception):
                 failures.append(f"{t}: a sampled request fails: {got}")
@@ -341,16 +411,31 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
                 failures.append(f"{t}: seeds {SEEDS} give the same tokens: the round ignores sampling")
             elif got != ref:
                 failures.append(f"{t}: a seeded sample differs from its target alone's (seed {SEEDS[[g == r for g, r in zip(got, ref)].index(False)]})")
+            if numerics == "invariant" and (by[t].get("spec_caps") or {}).get("round_step") is True:   # its sampled rounds chain on the device
+                proof.setdefault(t, {})["chained_rounds"] = got == ref
             if bitems is not None:
                 bref = [ref_batch[(tuple(p_i), s_i)] for p_i, s_i in bitems]
+                proof.setdefault(t, {})["batch"] = bgot == bref and bgot0 == bref0
                 if isinstance(bgot, Exception):
                     failures.append(f"{t}: a batched sampled request (B={len(bitems)}) fails: {bgot}")
                 elif bgot != bref:
                     bad_i = [g == r for g, r in zip(bgot, bref)].index(False)
                     failures.append(f"{t}: batched sample differs from target alone (B={len(bitems)}, item {bad_i}, seed {bitems[bad_i][1]})")
+    for bid in dict.fromkeys(targets + pairs):   # every declared capability of a checked bucket has a proof that ran here
+        b, got = by[bid], proof.get(bid, {})
+        sc = b.get("spec_caps") or {}
+        ck = sc.get("checkpoints", "none")
+        miss = [f"invariant_over {x}" for x in b.get("invariant_over", ()) if x in P.INVARIANT_OVER and x not in got]
+        if sc.get("max_beam", 1) > 1:        # no engine path searches beams
+            miss.append(f"spec_caps.max_beam {sc['max_beam']}")
+        if ck == "block" or ck == "turn" and "restore" not in got:   # the engine saves state at a turn's end only
+            miss.append(f"spec_caps.checkpoints {ck}")
+        if miss:
+            failures.append(f"{bid}: declares {', '.join(miss)}, which no pack check proof ran for on this device")
     P.need(targets, "this device serves none of the pack's target buckets: nothing to check")
     P.need(pairs or drafter is None, "this device serves none of the pack's speculative pairs: nothing to check")
-    return dict(arch=arch, pairs=pairs, targets=targets, failures=failures, **({"chi2": chi2} if chi2 else {}))
+    return dict(arch=arch, pairs=pairs, targets=targets, failures=failures, proved={k: sorted(x for x, ok in v.items() if ok) for k, v in sorted(proof.items())},
+                **({"chi2": chi2} if chi2 else {}), **({"ttft": ttft} if ttft else {}))
 
 
 def build(spec_path, out, key=None, cuda=None, store=None):

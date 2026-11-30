@@ -15,14 +15,31 @@ from . import pack as P
 from .backend import KVGeometry, Work as W
 from .pack_backend import caps_of_bucket, numerics_of
 
-ABI_MAJOR, ABI_MINOR = 1, 0   # 1.1 adds state_pages, 1.2 embed/seq2seq, 1.3 device sample/bitmask/async/flat
+ABI_MAJOR, ABI_MINOR = 1, 0   # 1.1 adds state_pages, 1.2 embed/seq2seq, 1.3 device sample/bitmask/async/flat, 1.4 per-item accept
 OK, E_DEVICE, E_CAPACITY = 0, -4, -7
 OPEN_SPEC, OPEN_NO_CHECK = 1, 2
 L_PAGED, L_DEVICE_ARGMAX, L_SPEC, L_BOUNDED = 1, 2, 4, 8
 L_DEVICE_SAMPLE, L_DEVICE_BITMASK, L_ASYNC, L_FLAT = 1 << 6, 1 << 7, 1 << 8, 1 << 9
-W_GREEDY, W_SPEC, W_FEATS, W_SAMPLE, W_BITMASK, W_PREV_TOKEN = 1, 2, 4, 8, 16, 32
+W_GREEDY, W_SPEC, W_FEATS, W_SAMPLE, W_BITMASK, W_PREV_TOKEN, W_REJECT = 1, 2, 4, 8, 16, 32, 64
 S_HOST_LOGITS, S_FLAT = 1, 4
 KV_DTYPE = {0: "f16", 1: "fp8"}
+
+
+def declared(lo, bs, paged):
+    """The runtime's layout agrees with what its buckets declare, else refused: a KV dtype this engine knows (never read as another),
+    spec_caps.paged_kv, and kv_groups (the attention layer count; one group: its heads, head dim and element size). O(groups)."""
+    P.need(lo.kv_dtype in KV_DTYPE, f"the runtime's KV dtype {lo.kv_dtype} is not one this engine knows {KV_DTYPE} (refused)")
+    for b in bs:
+        sc, gs = b.get("spec_caps") or {}, b.get("kv_groups")
+        P.need(sc.get("paged_kv", paged) == paged, f"bucket {b['id']} declares paged_kv {sc.get('paged_kv')}; its runtime's KV is "
+               f"{'' if paged else 'not '}paged (refused)")
+        if gs is None:
+            continue
+        n = sum(len(g["layers"]) for g in gs)
+        P.need(n == lo.layers, f"bucket {b['id']}: kv_groups name {n} attention layers, its runtime has {lo.layers} (refused)")
+        got, want = (lo.kv_heads, lo.head_dim, P.KV_BYTES[KV_DTYPE[lo.kv_dtype]]), [(g["kv_heads"], g["head_dim"], P.KV_BYTES.get(g["dtype"])) for g in gs]
+        P.need(len(gs) != 1 or want[0] == got, f"bucket {b['id']}: its kv group (kv_heads, head_dim, element bytes) {want[0]} is not "
+               f"its runtime's {got} (refused)")
 P_ = C.POINTER
 _P_I32, _P_U32, _P_U64, _P_F32 = P_(C.c_int32), P_(C.c_uint32), P_(C.c_uint64), P_(C.c_float)
 _I32 = "i" if array.array("i").itemsize == 4 else "l"
@@ -224,6 +241,7 @@ class GcBackend:
                 self._open(weights, B, ctx, contract, sku, pool_blocks, drafter_weights, policy, device, state_pages, (numerics, act, kv), plen,
                            price, allow_broken, bucket)
                 if self.spec:
+                    self._warm_round()
                     break
                 top = self.ladder[-1]["ncol"]
                 try:
@@ -305,6 +323,8 @@ class GcBackend:
         br = P.open_branch(self.stage, ws, pick, drafter_files=dws, sku=sku, ordinal=device, price=price, allow_broken=allow_broken)
         m, b, lad, pf, ids, pol = br.m, br.bucket, got["lad"], got["pf"], got["ids"], got["pol"]
         self.m, self.bucket, self.ladder, self.pf = m, b, lad, pf
+        if (b.get("spec_caps") or {}).get("checkpoints") == "none":
+            state_pages = 0   # a bucket that declares no checkpoints gets no snapshot pages: nothing restores its state
         if self.spec_note:
             self._say(self.spec_note)
         pol_s = (policy or self._policy(pol)) if self.spec else None
@@ -332,6 +352,7 @@ class GcBackend:
         self.paged = bool(lo.flags & L_PAGED)
         self.state_pages = lo.state_pages   # snapshot pages: ids num_blocks ..., only copy_blocks addresses them
         self.bounded = bool(lo.flags & L_BOUNDED)   # window ring or recurrent state in the sequence's slot: a prefix is not shareable by block
+        declared(lo, [x for x in m["buckets"] if x["id"] in ids and x["role"] == "target"], self.paged)
         restore = (b.get("spec_caps") or {}).get("state_restore") is True   # a pair whose pack declares snapshot restore keeps a prefix cache
         self.prefix_cache = (not self.spec or restore) and ((self.paged and not self.bounded) or self.state_pages > 0)
         self.vocab_size, self.max_seqs, self.max_len, self.feat_width = lo.vocab, lo.max_seqs, lo.max_ctx, lo.feat_width
@@ -350,6 +371,12 @@ class GcBackend:
         if lim:
             self.max_len, self.limit = min(self.max_len, lim[0]), lim   # the engine refuses longer sequences (max_model_len)
         self.caps = caps_of_bucket(b, dict(kind=pol["kind"]) if self.spec else None)
+        # a pair's acceptance rules a request may pick, its default first: every declared one where the runtime reads GC_W_REJECT per item
+        # (1.4), else the one its open policy fixes
+        sc, per_item = b.get("spec_caps") or {}, (self.L.gc_abi_version() & 0xFFFF) >= 4
+        dflt = sc.get("default_accept") or "exact"
+        self.accepts = (dflt,) + tuple(a for a in sc.get("accept") or () if per_item and a != dflt) if self.spec else None
+        self.reject_bit = W_REJECT if per_item else 0
         self.numerics = numerics_of(m, b)
         self.stats = dict(steps=0)
         self._init_bufs()
@@ -405,6 +432,25 @@ class GcBackend:
         self.warm_bytes = f0 - f1 if f0 is not None and f1 is not None else None
         self.stats["steps"] = 0
 
+    def _warm_round(self):
+        """A pair's first rounds at open, as the engine sends them (a 2-token prefill, then a greedy round and, where the runtime samples
+        on the device, a sampled one), for one sequence and for every lane, then released: a fresh process's first request no longer
+        pays the rounds' first launches, and nothing reaches a request or the step count. O(1) steps."""
+        nb, bs = self.geometry.num_blocks, self.geometry.block_size
+        full = list(range(min(nb, -(-self.layout.max_ctx // bs))))   # one context's block table, shared: the rows are scratch
+        for k in sorted({1, min(self.max_seqs, nb)}):
+            ws = [W(i + 1, [0, 0], 0, full if self.paged else [i], 1, True) for i in range(k)]
+            try:
+                out = self.step(ws)
+                for samp in (False, True)[:1 + self.device_sample]:
+                    ws = [W(w.sid, [t[-1]], w.pos + len(w.tokens) - 1 + len(t), w.blocks, 1, not samp, True, sample=samp, temperature=float(samp))
+                          for w, t in zip(ws, out)]
+                    out = self.step(ws)
+            finally:
+                for w in ws:
+                    self.release(w.sid)
+        self.stats["steps"] = 0
+
     def _can_dev_tok(self, work):
         da = getattr(self, "device_argmax", False)
         ds = getattr(self, "device_sample", False)
@@ -435,7 +481,7 @@ class GcBackend:
             return fl
         if not w.want or (w.greedy and w.bitmask is None):
             return fl | W_GREEDY
-        fl |= W_SAMPLE if w.temperature > 0 else W_GREEDY
+        fl |= W_SAMPLE | (self.reject_bit if w.reject else 0) if w.temperature > 0 else W_GREEDY
         if w.bitmask is not None:
             fl |= W_BITMASK
         return fl

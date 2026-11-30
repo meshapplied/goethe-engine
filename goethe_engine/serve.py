@@ -22,11 +22,12 @@ from . import numerics_kw as NK, pack as P_
 from .tokenizer import ByteTokenizer, HFTokenizer, Turn
 
 MAX_BODY = 8 << 20
-UNSUPPORTED = ("functions", "function_call", "logprobs", "top_logprobs", "logit_bias", "suffix", "best_of", "echo")
+UNSUPPORTED = ("functions", "function_call", "suffix", "best_of", "echo")
 CHAT_ONLY = ("tools", "tool_choice", "parallel_tool_calls", "reasoning_effort")
 # The body fields each route reads; any other non-null field is refused (unsupported_parameter), never silently ignored.
 FIELDS = {"generate": ("model", "messages", "prompt", "stream", "stream_options", "user", "max_tokens", "max_completion_tokens", "temperature",
-                       "top_p", "top_k", "seed", "n", "stop", "frequency_penalty", "presence_penalty", "response_format") + UNSUPPORTED + CHAT_ONLY,
+                       "top_p", "top_k", "seed", "n", "stop", "frequency_penalty", "presence_penalty", "response_format", "min_p",
+                       "repetition_penalty", "logit_bias", "logprobs", "top_logprobs") + UNSUPPORTED + CHAT_ONLY,
           "embed": ("model", "input", "encoding_format", "user", "normalize", "dimensions", "truncation")}
 
 
@@ -53,12 +54,14 @@ class Choice:
     def __init__(self, tok, stops, fmt=None, one_call=False):
         self.turn, self.stops, self.one_call, self.held, self.text, self.reasoning = Turn(tok, fmt), stops, one_call, "", "", ""
         self.calls, self.stopped, self.finish, self.ntok = [], False, None, 0
+        self.lp, self.lp_sent, self.lp_off = [], 0, 0   # (token, (log-probability, top)) per token; how many a stream sent; text offset
 
-    def feed(self, ids, final=False):
+    def feed(self, ids, final=False, lps=None):
         """The parts safe to send now; a completed stop string ends the content before it."""
         if self.stopped:
             return []
         self.ntok += len(ids)
+        self.lp += zip(ids, lps or ())
         out = []
         for k, v in self.turn.feed(ids, final):
             if k == "content":
@@ -78,6 +81,11 @@ class Choice:
         if text:
             self.text += text
             out.append(("content", text))
+        return out
+
+    def unsent(self):
+        """The logprobs a stream has not sent yet."""
+        out, self.lp_sent = self.lp[self.lp_sent:], len(self.lp)
         return out
 
 
@@ -179,21 +187,33 @@ def parse_stop(v):
     return tuple(v)
 
 
-def sampling(body, srv, plen):
+def sampling(body, srv, plen, chat=False):
     known_fields(body, "generate")
     for k in UNSUPPORTED:
         if body.get(k) not in (None, False):
             raise ApiError(400, f"{k} is not supported", code="unsupported_parameter", param=k)
-    for k in ("frequency_penalty", "presence_penalty"):
-        if body.get(k) not in (None, 0, 0.0):
-            raise ApiError(400, f"{k} is not supported", code="unsupported_parameter", param=k)
     if (body.get("response_format") or {}).get("type", "text") != "text":
         raise ApiError(400, "response_format is not supported", code="unsupported_parameter", param="response_format")
+    lp, top = body.get("logprobs"), body.get("top_logprobs")   # chat: a boolean and the top count; completions: the top count
+    if chat:
+        if lp not in (None, True, False):
+            raise ApiError(400, "logprobs is a boolean (top_logprobs: how many top tokens)", code="invalid_parameter", param="logprobs")
+        if top is not None and not (lp is True and isinstance(top, int) and not isinstance(top, bool) and 0 <= top <= 20):
+            raise ApiError(400, "top_logprobs is 0 .. 20 with logprobs true", code="invalid_parameter", param="top_logprobs")
+        lp = (top or 0) if lp else None
+    elif top is not None:
+        raise ApiError(400, "top_logprobs is a chat parameter (completions: logprobs is the top count)", code="unsupported_parameter",
+                       param="top_logprobs")
     mt = body.get("max_completion_tokens", body.get("max_tokens"))
     req = dict(temperature=body.get("temperature", 1.0), top_p=body.get("top_p"), top_k=body.get("top_k"), seed=body.get("seed"),
-               max_tokens=srv.ctx if mt is None else mt, n=body.get("n"))
-    from .sampling import SamplingParams
-    return SamplingParams(**checked("generate", req, srv))
+               max_tokens=srv.ctx if mt is None else mt, n=body.get("n"), logprobs=lp,
+               **{k: body.get(k) for k in ("min_p", "repetition_penalty", "presence_penalty", "frequency_penalty", "logit_bias")})
+    from .errors import EngineError
+    from .sampling import from_request
+    try:
+        return from_request(checked("generate", req, srv))
+    except EngineError as e:
+        raise ApiError(400, str(e), code=e.code, param=e.param)
 
 
 def checked(task, req, srv):
@@ -208,7 +228,16 @@ def checked(task, req, srv):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    srv = None
+    # Writes are buffered and sent at each flush, without Nagle: a stream's opening (status, headers, first events) leaves with its first
+    # token in one segment, so a relay that holds a small segment until the previous one is acknowledged (an ssh tunnel) costs no round
+    # trip, and a kept-alive connection no delayed-ACK stall (40 ms per streamed request on loopback, measured).
+    wbufsize, disable_nagle_algorithm, hold, srv = 1 << 16, True, False, None
+
+    def handle(self):
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError):
+            pass   # the client went away: between requests on a kept-alive connection, or before the last flush
 
     def log_message(self, *a):
         pass
@@ -235,7 +264,8 @@ class Handler(BaseHTTPRequestHandler):
     def _sse(self, obj, event=None):
         raw = (f"event: {event}\n".encode() if event else b"") + b"data: " + (obj if isinstance(obj, bytes) else json.dumps(obj).encode()) + b"\n\n"
         self.wfile.write(b"%x\r\n%s\r\n" % (len(raw), raw))
-        self.wfile.flush()
+        if not self.hold:
+            self.wfile.flush()
 
     def _authed(self):
         k = self.srv.key
@@ -448,7 +478,7 @@ class Handler(BaseHTTPRequestHandler):
     def _complete(self, body, chat, fmt=None):
         s = self.srv
         prompt = self._prompt(body, chat)
-        params, stops = sampling(body, s, len(prompt)), parse_stop(body.get("stop"))
+        params, stops = sampling(body, s, len(prompt), chat), parse_stop(body.get("stop"))
         stream = bool(body.get("stream"))
         rid, q = s.submit(prompt, params)
         w = (fmt or ChatOut)(self, body, chat, len(prompt))
@@ -456,7 +486,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if stream:
                 self._sse_start()
+                self.hold = True    # the opening leaves with the first token, or alone after a second without one
                 w.start(params.n)
+                self.hold = False
             while len(closed) < params.n:
                 try:
                     o = q.get(timeout=1)
@@ -465,6 +497,7 @@ class Handler(BaseHTTPRequestHandler):
                 if o is None:
                     raise ApiError(503, f"engine stopped: {s.dead}", "server_error")
                 if o is False:
+                    self.wfile.flush()
                     continue
                 if o.finished and o.finish_reason == "error":
                     raise ApiError(500, o.error or "engine error", "server_error")
@@ -473,14 +506,14 @@ class Handler(BaseHTTPRequestHandler):
                 if o.index in closed:
                     continue
                 c = chs.setdefault(o.index, Choice(s.tok, stops, s.tok.turn if chat else None, body.get("parallel_tool_calls") is False))
-                parts = c.feed(o.token_ids, final=o.finished)
+                parts = c.feed(o.token_ids, final=o.finished, lps=o.logprobs)
                 if o.finished and not c.finish:
                     c.finish = "length" if o.finish_reason == "length" else "tool_calls" if c.calls else "stop"
                 if c.finish:
                     closed.add(o.index)
                 if stream:
                     for k, v in parts:
-                        w.part(o.index, k, v)
+                        w.part(o.index, k, v, c)
                     if c.finish:
                         w.finish(o.index, c)
             if len(engine_done) < params.n:
@@ -625,25 +658,42 @@ class ChatOut:
         self.usage_on = bool((body.get("stream_options") or {}).get("include_usage"))
         self.cid = ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex[:24]
         self.obj = "text_completion" if not chat else "chat.completion.chunk" if body.get("stream") else "chat.completion"
+        self.lp_on = body.get("logprobs") not in (None, False)
 
     def mk(self, ch, **kw):
         return dict(id=self.cid, object=self.obj, created=int(time.time()), model=self.h.srv.name, choices=ch, **kw)
 
-    def delta(self, i, k, v):
+    def delta(self, i, k, v, c=None):
+        lp = {"logprobs": self.lps(c, c.unsent())} if self.lp_on and c else {}
         if not self.chat:
-            return dict(index=i, text=v, finish_reason=None)
-        return dict(index=i, finish_reason=None, delta={"tool_calls": [v]} if k == "tool" else {"reasoning_content" if k == "reasoning" else "content": v})
+            return dict(index=i, text=v, finish_reason=None, **lp)
+        return dict(index=i, finish_reason=None, delta={"tool_calls": [v]} if k == "tool" else {"reasoning_content" if k == "reasoning" else "content": v},
+                    **lp)
+
+    def lps(self, c, got):
+        """OpenAI's logprobs of (token, (log-probability, top)) entries: chat content items, or the completions arrays (text_offset
+        continues over a stream's chunks)."""
+        d = self.h.srv.tok.decode
+        if self.chat:
+            item = lambda t, x: dict(token=d([t]), logprob=x, bytes=list(d([t]).encode()))
+            return dict(content=[dict(item(t, x), top_logprobs=[item(i, y) for i, y in top]) for t, (x, top) in got])
+        toks, off = [d([t]) for t, _ in got], []
+        for t in toks:
+            off.append(c.lp_off)
+            c.lp_off += len(t)
+        return dict(tokens=toks, token_logprobs=[x for _, (x, _) in got], top_logprobs=[{d([i]): y for i, y in top} for _, (_, top) in got],
+                    text_offset=off)
 
     def start(self, n):
         if self.chat:
             for i in range(n):
                 self.h._sse(self.mk([dict(index=i, delta={"role": "assistant", "content": ""}, finish_reason=None)]))
 
-    def part(self, i, k, v):
-        self.h._sse(self.mk([self.delta(i, k, v)]))
+    def part(self, i, k, v, c=None):
+        self.h._sse(self.mk([self.delta(i, k, v, c)]))
 
     def finish(self, i, c):
-        self.h._sse(self.mk([dict(self.delta(i, "content", ""), finish_reason=c.finish)]))
+        self.h._sse(self.mk([dict(self.delta(i, "content", "", c), finish_reason=c.finish)]))
 
     def done(self, u):
         if self.usage_on:
@@ -656,11 +706,12 @@ class ChatOut:
 
     def body(self, chs, u):
         def final(i, c):
+            lp = {"logprobs": self.lps(c, c.lp)} if self.lp_on else {}
             if not self.chat:
-                return dict(index=i, text=c.text, finish_reason=c.finish)
+                return dict(index=i, text=c.text, finish_reason=c.finish, **lp)
             msg = dict(role="assistant", content=c.text if c.text or not c.calls else None)
             msg.update({k: v for k, v in (("reasoning_content", c.reasoning), ("tool_calls", c.calls)) if v})
-            return dict(index=i, finish_reason=c.finish, message=msg)
+            return dict(index=i, finish_reason=c.finish, message=msg, **lp)
         return self.mk([final(i, c) for i, c in enumerate(chs)], usage=u)
 
 
@@ -684,7 +735,7 @@ class MessagesOut:
             self.ev("content_block_stop", index=self.n)
             self.n, self.open = self.n + 1, None
 
-    def part(self, i, k, v):
+    def part(self, i, k, v, c=None):
         if k == "tool":
             self.close()
             f = v["function"]
@@ -754,7 +805,7 @@ class ResponsesOut:
             self.ev("response.output_item.done", output_index=len(self.items) - 1, item=self.items[-1])
             self.open = None
 
-    def part(self, i, k, v):
+    def part(self, i, k, v, c=None):
         kind = "reasoning" if k == "reasoning" else "tool" if k == "tool" else "message"
         if self.open != kind or kind == "tool":
             self.close()
@@ -887,6 +938,11 @@ def parser():
 
 def make_server(args):
     eng, tok, ctx = build(args)
+    try:
+        if tok is not None:
+            tok.chat([dict(role="user", content="")])   # the chat template compiles now, not in the first request (18 ms, measured)
+    except (KeyError, AttributeError, TypeError, ValueError):
+        pass   # a template that refuses this message refuses requests as before
     s = Server(eng, tok, args.served_model_name or "goethe-engine", ctx, args.api_key)
     s.instruction = getattr(args, "instruction", None)
     s.thread.start()

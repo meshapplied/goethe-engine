@@ -1,11 +1,14 @@
 /* Mock libgck: the whole gc.h ABI 1.3 (or 1.2 with -DGC_MOCK_ABI_12) on the CPU, deterministic, no model. Logits are a
  * hash of the KV rows a sequence sees (same function as tests/conftest.py), so a wrong block table, stale row, wrong
- * tree path, or broken GC_W_PREV_TOKEN changes tokens. */
+ * tree path, or broken GC_W_PREV_TOKEN changes tokens. A step with prefill items costs PREFILL_US once (a runtime that batches
+ * prefill), or once per prefill item with GCK_MOCK_SERIAL_PREFILL (one that serializes it), so pack check's TTFT cell can time it. */
+#define _POSIX_C_SOURCE 199309L
 #include "../../abi/gc.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define VOCAB 53
 #define FEAT 4
@@ -15,6 +18,7 @@
 #define SPECW 4
 #define SPECCTX 200
 #define MAX_Q 2
+#define PREFILL_US 5000
 
 typedef unsigned __int128 u128;
 
@@ -48,8 +52,9 @@ struct gc_handle {
   int32_t *tok;
   int64_t *rpos;
   seqent seqs[MAXSEQ];
-  int32_t buf[SPECCTX], sbuf[2][SPECCTX];   /* sbuf: snapshot pages of the stream (GCK_MOCK_SPEC_STATE) */
-  uint32_t nbuf, rounds, snb[2];
+  int policy_reject;                        /* the open policy said accept=rejection */
+  int32_t buf[SPECCTX], sbuf[4][SPECCTX];   /* sbuf: snapshot pages of the stream (GCK_MOCK_SPEC_STATE) */
+  uint32_t nbuf, rounds, snb[4];
   async_slot q[MAX_Q];
   int q_head, q_tail, q_len;
   char err[256];
@@ -167,6 +172,9 @@ GC_API uint32_t gc_abi_version(void) {
 #endif
 }
 
+static uint32_t last_state_pages;   /* the snapshot pages the last gc_open was asked for (a test reads it) */
+GC_API uint32_t gck_mock_last_state_pages(void) { return last_state_pages; }
+
 GC_API int gc_open(const gc_open_params *p, gc_handle **out) {
   *out = NULL;
   if (!p || p->size < sizeof(uint32_t) * 2 || !p->pack_dir || !out) return fail(NULL, GC_E_ARG, "bad params");
@@ -181,10 +189,12 @@ GC_API int gc_open(const gc_open_params *p, gc_handle **out) {
     else if (!(f = fopen(p->weights[i], "rb"))) return fail(NULL, GC_E_WEIGHTS, "weights unreadable");
     else fclose(f);
   int spec = (p->flags & GC_OPEN_SPEC) != 0;
+  last_state_pages = p->state_pages;
   if (p->n_buckets < 1 || (spec && p->n_buckets != 2)) return fail(NULL, GC_E_ARG, "buckets");
   if (p->pool_blocks > NBLK) return fail(NULL, GC_E_ARG, "pool_blocks above the pack's maximum");
   gc_handle *h = calloc(1, sizeof *h);
   h->spec = spec;
+  h->policy_reject = p->spec_policy && strstr(p->spec_policy, "accept=rejection");
   h->nblk = p->pool_blocks ? p->pool_blocks : NBLK;
   h->tok = calloc(NBLK * BSZ, sizeof(int32_t));
   h->rpos = malloc(NBLK * BSZ * sizeof(int64_t));
@@ -222,8 +232,8 @@ GC_API int gc_layout_get(gc_handle *h, gc_layout *o) {
     l.max_seqs = 1;
     l.max_ctx = SPECCTX;
     l.block_size = SPECCTX;
-    l.num_blocks = getenv("GCK_MOCK_SPEC_STATE") ? 2 : 1;
-    l.state_pages = getenv("GCK_MOCK_SPEC_STATE") ? 2 : 0;
+    l.num_blocks = getenv("GCK_MOCK_SPEC_STATE") ? 6 : 1;   /* room for a live turn beside two conversations' snapshots */
+    l.state_pages = getenv("GCK_MOCK_SPEC_STATE") ? (strcmp(getenv("GCK_MOCK_SPEC_STATE"), "2") ? 4 : 2) : 0;   /* "2": too few to keep a turn past another */
     l.spec_width = SPECW;
   } else {
     l.max_seqs = MAXSEQ;
@@ -256,10 +266,10 @@ static seqent *seq_of(gc_handle *h, uint64_t sid, int make) {
 
 static int spec_step(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
   const gc_work *w = in->work[0];
-  const char *mode = getenv("GCK_MOCK_SPEC");   /* sample: a seeded draw per row; reject (reject_p: broken residual): rounds rejection
-                                                  sample from a drafter; argmax: ignores GC_W_SAMPLE; unset: refuses it */
+  const char *mode = getenv("GCK_MOCK_SPEC");   /* sample or reject: a seeded draw per row, a GC_W_REJECT round rejection samples from a
+                                                  drafter (reject_p: broken residual); argmax: ignores GC_W_SAMPLE; unset: refuses it */
   int samp = (w->flags & GC_W_SAMPLE) && mode && (!strcmp(mode, "sample") || !strncmp(mode, "reject", 6));
-  int rej = samp && mode[0] == 'r' && (w->flags & GC_W_SPEC);
+  int rej = samp && (w->flags & GC_W_SPEC) && (getenv("GCK_MOCK_ACCEPT_POLICY") ? h->policy_reject : (w->flags & GC_W_REJECT) != 0);
   if (in->n_work != 1 || !((w->flags & GC_W_GREEDY) || ((w->flags & GC_W_SAMPLE) && mode)))
     return fail(h, GC_E_UNSUPPORTED, "spec pack runs one greedy sequence");
   if (w->pos > h->nbuf || w->pos + w->n_tokens > SPECCTX) return fail(h, GC_E_STATE, "position not contiguous");
@@ -400,6 +410,13 @@ static int exec_step(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
     if (!w->n_tokens || w->want > w->n_tokens || !w->blocks || (uint64_t)w->n_blocks * BSZ < (uint64_t)w->pos + w->n_tokens)
       return fail(h, GC_E_ARG, "bad work item");
     for (uint32_t b = 0; b < w->n_blocks; b++) if (w->blocks[b] >= h->nblk) return fail(h, GC_E_ARG, "block out of pool");
+  }
+  uint32_t prefills = 0;
+  for (uint32_t i = 0; i < n; i++) prefills += iv[i].n_tokens > 1 && iv[i].want <= 1;   /* a prompt chunk, not a verify */
+  if (prefills) {
+    long ns = PREFILL_US * 1000L * (getenv("GCK_MOCK_SERIAL_PREFILL") ? prefills : 1);
+    struct timespec ts = {ns / 1000000000L, ns % 1000000000L};
+    nanosleep(&ts, NULL);
   }
   o->n_rows = rows;
   if (dev_tok ? o->tokens_cap < rows : (!(in->flags & GC_S_HOST_LOGITS) || o->logits_cap < (uint64_t)rows * VOCAB))
@@ -575,7 +592,7 @@ GC_API int gc_copy_blocks(gc_handle *h, const uint32_t *src, const uint32_t *dst
 
 GC_API int gc_state_save(gc_handle *h, uint64_t sid, uint32_t snap) {
   (void)sid;
-  if (h && h->spec && getenv("GCK_MOCK_SPEC_STATE") && snap < 2) {
+  if (h && h->spec && getenv("GCK_MOCK_SPEC_STATE") && snap < 4) {
     memcpy(h->sbuf[snap], h->buf, h->nbuf * 4);
     h->snb[snap] = h->nbuf;
     return GC_OK;
@@ -585,8 +602,8 @@ GC_API int gc_state_save(gc_handle *h, uint64_t sid, uint32_t snap) {
 
 GC_API int gc_state_restore(gc_handle *h, uint32_t snap, uint64_t sid) {
   (void)sid;
-  if (h && h->spec && getenv("GCK_MOCK_SPEC_STATE") && snap < 2) {
-    memcpy(h->buf, h->sbuf[snap], h->snb[snap] * 4);
+  if (h && h->spec && getenv("GCK_MOCK_SPEC_STATE") && snap < 4) {
+    if (!getenv("GCK_MOCK_LAZY_RESTORE")) memcpy(h->buf, h->sbuf[snap], h->snb[snap] * 4);   /* lazy: trusts the slot's leftover rows */
     h->nbuf = h->snb[snap];
     if (getenv("GCK_MOCK_RESTORE_SKEW") && h->nbuf) h->buf[h->nbuf - 1] ^= 1;   /* a restore that silently corrupts a row */
     return GC_OK;

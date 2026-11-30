@@ -207,9 +207,9 @@ def test_chain_next_bounds_blocks_and_keeps_spec():
     assert len(s.blocks) * e.kv.bs >= s.computed + 2 * W, "rows of a chained round are reserved"
 
 
-def test_batch_and_non_greedy_run_unchained_and_exact():
+def test_a_batch_chains_and_sampled_or_stop_sequence_rounds_do_not():
     e, items, work = spec_round(seqs=2)
-    assert len(items) == 2 and not e._can_chain(items, work, True)
+    assert len(items) == 2 and e._can_chain(items, work, True)
     for kw, seqs in ((dict(), 2), (dict(temperature=0.7, seed=5), 1), (dict(stop_sequences=[[0, 0, 0]]), 1)):
         be = AsyncSpec()
         e = engine(be, seqs=seqs)
@@ -219,8 +219,7 @@ def test_batch_and_non_greedy_run_unchained_and_exact():
         want = lambda p: alone(p, P(max_tokens=12, **kw))[("r", 0)] if kw.get("temperature") else fake_greedy(p, 12)
         assert all(got["abc"[i]] == want([1, 2, 3 + i]) for i in range(seqs)), kw
         chained = [n for (w, _), n in zip(be.begun, be.sizes) if w.prev_token]
-        assert chained == ([1] * len(chained) if seqs == 2 else []), kw   # a lone survivor of a batch may chain, a pair never
-        assert (2 in be.sizes) == (seqs == 2), kw
+        assert (2 in chained) == bool(chained) == (seqs == 2), kw   # the batch chains as one; sampled and stop sequence rounds never
 
 
 def test_a_backend_without_device_position_never_chains_spec():
@@ -230,3 +229,21 @@ def test_a_backend_without_device_position_never_chains_spec():
     e.add_request("a", [1, 2, 3], P(max_tokens=12))
     got, _, _ = run_all(e, be)
     assert got["a"] == fake_greedy([1, 2, 3], 12) and not any(w.prev_token for w, _ in be.begun)
+
+
+@pytest.mark.parametrize("sp,be", [(P(max_tokens=19), AsyncSpec((3, 1, 4, 2))), (P(temperature=1.0, seed=5, max_tokens=19), StepSpec((3, 1, 4, 2)))])
+def test_a_batch_of_rounds_chains_exactly_and_a_finished_sequence_drains(sp, be):
+    """Three sequences commit different counts in every chained round; one stops at its eos mid-batch, its queued round is drained
+    while the others keep chaining, and every sequence's tokens equal its own alone (greedy, and sampled on a pack that steps)."""
+    be.max_seqs = 3
+    e = engine(be, seqs=3)
+    ps = [[1, 2, 3 + i] for i in range(3)]
+    ref = [alone(p, sp)[("r", 0)] for p in ps]
+    k = next(k for k, t in enumerate(ref[1]) if k >= 4 and t not in ref[0] + ref[2] + ref[1][:k])   # b's eos, in no other output
+    e.eos = {ref[1][k]}
+    for i, p in enumerate(ps):
+        e.add_request("abc"[i], p, sp)
+    got, why, _ = run_all(e, be, check=False)
+    assert got == dict(a=ref[0], b=ref[1][:k + 1], c=ref[2]) and why == dict(a="length", b="stop", c="length"), (got, why)
+    assert {3, 2} <= {n for (w, _), n in zip(be.begun, be.sizes) if w.prev_token}, "rounds of all three chained, then of the two left"
+    assert be.q == [] and e._inflight is None and not e._discard and len(e.kv.pool.free) == e.backend.geometry.num_blocks

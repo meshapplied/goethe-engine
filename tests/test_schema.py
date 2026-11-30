@@ -7,6 +7,7 @@ import jsonschema
 import pytest
 
 from goethe_engine import pack as P, params
+from test_pack import minor_fields
 from test_pack4 import v4
 from toypack import toy_pack
 
@@ -35,6 +36,7 @@ def fixtures(tmp_path, key, lib):
     yield "spec pair", toy_pack(str(tmp_path / "b"), key, lib, spec=True)[0]
     yield "two variants", toy_pack(str(tmp_path / "c"), key, lib, alt=True)[0]
     yield "pack 4", v4(str(tmp_path / "d"), key, lib)[0]
+    yield "minor 5 pair", toy_pack(str(tmp_path / "e"), key, lib, abi="3.5.0", spec=True, mutate=minor_fields)[0]
 
 
 def test_every_fixture_manifest_validates_against_the_schema_file(tmp_path, key, mocklib):
