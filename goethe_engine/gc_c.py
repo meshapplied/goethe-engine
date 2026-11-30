@@ -267,10 +267,9 @@ class GcBackend:
                     continue
                 break
             self.spec_off = frozenset()
-            if self.spec:   # pack check's spec cell of this pair on this arch, read from a record without failures
+            if self.spec:   # pack check's spec cell of this pair on this arch
                 try:
-                    rec = P.checks(pack[0] if isinstance(pack, (list, tuple)) else pack, self.stage.manifest_sha256).get(self.bucket["requires"]["arch"]) or {}
-                    self.spec_off = rounds_off(None if rec.get("failures") else (rec.get("spec") or {}).get(self.bucket["id"]), self.max_seqs)
+                    self.spec_off = rounds_off((self.record(pack).get("spec") or {}).get(self.bucket["id"]), self.max_seqs)
                 except (ValueError, KeyError, TypeError, AttributeError) as e:
                     self._say(f"the pack check record's spec cell is ignored: {e}")
                 if self.spec_off:
@@ -278,6 +277,11 @@ class GcBackend:
         except BaseException:
             self.close()
             raise
+
+    def record(self, pack):
+        """pack check's passing record of this handle's arch in PACK.check.json ({} when absent, failed or of another manifest)."""
+        rec = P.checks(pack[0] if isinstance(pack, (list, tuple)) else pack, self.stage.manifest_sha256).get(self.bucket["requires"]["arch"])
+        return rec if isinstance(rec, dict) and not rec.get("failures") else {}
 
     def _open(self, weights, B, ctx, contract, sku, pool_blocks, drafter_weights, policy, device, state_pages, req, plen=None, price=None, allow_broken=False, bucket=None):
         lim = P.ctx_limit(self.stage.manifest, ctx)       # a model limit refuses a longer context before anything loads

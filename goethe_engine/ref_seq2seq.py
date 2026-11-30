@@ -69,6 +69,8 @@ class RefSeq2Seq(RefModel):
 class RefSeq2SeqBackend(TorchBackend):
     """Paged self KV as TorchBackend; the cross KV of a sequence in one of max_seqs cross slots, written by encode, freed by release."""
 
+    sampled = True   # its rows are logits the engine's host sampler draws from: the reference itself
+
     def __init__(self, model, **kw):
         super().__init__(model, **kw)
         self.cross_geometry = KVGeometry(model.max_frames, self.max_seqs, model.L, model.KVH, model.dh)

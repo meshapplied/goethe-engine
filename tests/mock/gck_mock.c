@@ -5,7 +5,9 @@
  * with GCK_MOCK_DECODE_US a step with decode items costs that once, or once per decode item with GCK_MOCK_SERIAL_DECODE (a serial
  * loop), so its decode cell can time it. The device is a timeline: gc_step_begin queues a step's cost behind the one in flight and
  * returns, gc_step_wait sleeps until it is done, and gck_mock_idle_s counts the seconds the device had nothing queued. A pair serves
- * GCK_MOCK_SPEC_LANES streams (default 1), each in its own slot, and reads GC_W_PREV_TOKEN at the slot's own position. */
+ * GCK_MOCK_SPEC_LANES streams (default 1), each in its own slot, and reads GC_W_PREV_TOKEN at the slot's own position. With
+ * GCK_MOCK_SEQ2SEQ a handle is an encoder-decoder (gc.h 1.2): gc_encode hashes a sequence's frames into every row it reads;
+ * GCK_MOCK_SAMPLE_SKEW draws a device sample one step late (a device sampler off the host's contract). */
 #define _POSIX_C_SOURCE 199309L
 #include "../../abi/gc.h"
 #include <math.h>
@@ -35,6 +37,7 @@ typedef struct {
   int used;
   int after_chunk;   /* its last item was a prompt chunk that wanted no row */
   int hit;           /* its first item started on rows it did not write: a prefix cache hit */
+  uint64_t enc;      /* GCK_MOCK_SEQ2SEQ: a hash of the frames gc_encode took for it, folded into its rows */
 } seqent;
 
 typedef struct {
@@ -257,6 +260,11 @@ GC_API int gc_layout_get(gc_handle *h, gc_layout *o) {
     l.block_size = BSZ;
     l.num_blocks = h->nblk;
     l.max_ctx = h->nblk * BSZ;
+  }
+  if (!h->spec && getenv("GCK_MOCK_SEQ2SEQ")) {
+    l.flags |= GC_L_SEQ2SEQ;
+    l.enc_frames = 8;
+    l.enc_feat = 3;
   }
   l.kv_bytes = (uint64_t)l.num_blocks * l.block_size * 8;
   uint32_t n = o->size < sizeof l ? o->size : sizeof l;
@@ -516,13 +524,15 @@ static int exec_step(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
         if (getenv("GCK_MOCK_EDGE_SKEW") && w->n_tokens > 1 && w->n_tokens <= BSZ && w->pos && w->pos % BSZ == 0)
           hh ^= 2;   /* a last chunk of at most one block that starts on a block boundary read wrong */
         if (getenv("GCK_MOCK_HIT_SKEW") && e->hit) hh ^= 4;   /* a sequence that starts on cached rows reads them wrong */
+        hh ^= e->enc;
         for (int v = 0; v < VOCAB; v++) lg[v] = rowv(hh, v);
         if (force_nan) lg[0] = NAN;
         if (dev_tok) {
           const uint32_t *bm = ((w->flags & GC_W_BITMASK) && w->bitmask) ? w->bitmask + (uint64_t)local_r * w->bitmask_words : NULL;
           int picked;
           if (w->flags & GC_W_SAMPLE) {
-            picked = sample_row(lg, bm, w->bitmask_words, w->temperature, w->top_p, w->top_k, w->seed, w->step_idx + local_r);
+            picked = sample_row(lg, bm, w->bitmask_words, w->temperature, w->top_p, w->top_k, w->seed,
+                                w->step_idx + local_r + (getenv("GCK_MOCK_SAMPLE_SKEW") != NULL));
           } else {
             picked = argmax_masked(lg, bm, w->bitmask_words);
           }
@@ -684,6 +694,21 @@ GC_API int gc_state_restore(gc_handle *h, uint32_t snap, uint64_t sid) {
     return GC_OK;
   }
   return h && getenv("GCK_MOCK_BOUNDED") ? GC_OK : GC_E_ARG;
+}
+
+GC_API int gc_encode(gc_handle *h, uint64_t sid, const float *frames, uint32_t n_frames, uint32_t n_feat) {
+  if (!h || h->spec || !getenv("GCK_MOCK_SEQ2SEQ")) return GC_E_UNSUPPORTED;
+  if (!frames || !n_frames || n_frames > 8 || n_feat != 3) return fail(h, GC_E_ARG, "frames");
+  seqent *e = seq_of(h, sid, 1);
+  if (!e) return fail(h, GC_E_STATE, "no free slot");
+  uint64_t x = 11;
+  for (uint32_t i = 0; i < n_frames * n_feat; i++) {
+    uint32_t b;
+    memcpy(&b, frames + i, 4);
+    x = fold(x, (int32_t)b, i);
+  }
+  e->enc = x;
+  return GC_OK;
 }
 
 GC_API int gc_release(gc_handle *h, uint64_t sid) {
