@@ -1,6 +1,7 @@
 """Pack builder: one declarative pack spec (JSON, data only) -> the manifest and blobs pack.write makes a pack of.
 
 spec  {abi, model {name, type, ...}, runtime {kind, version}, contracts [..],
+       requires [..],                                                                 engine features the pack needs (pack.FEATURES)
        skus [{sku, arch, cc, lib, requires {sms, smem_block, name}, tune}],          one row per built library
        variants [{id, quant, source {hf_repo, revision}, files [paths], keys [..]}],  structure computed from the files
        plans {name: path},                                                            bucket plan blobs
@@ -87,7 +88,7 @@ def manifest(spec, base, cuda=None):
             spec_out.append(dict(x, target=by_name[x["target"]], drafter=by_name[x["drafter"]]))
     m = dict(schema=P.SCHEMA, abi=spec["abi"], compiler=dict(name="goethe-engine pack build", version=__version__), model=dict(spec["model"], weights=weights),
              arch=spec["skus"][0]["arch"], arches={s["arch"]: dict(platform="cuda", cc=s["cc"]) for s in spec["skus"]}, cuda=cuda or nvcc_version(), hw=hw, runtime=spec["runtime"], contracts=spec["contracts"],
-             variants=variants, buckets=buckets, spec=spec_out)
+             variants=variants, buckets=buckets, spec=spec_out, **({"requires": spec["requires"]} if "requires" in spec else {}))
     return m, list(blobs.values())
 
 

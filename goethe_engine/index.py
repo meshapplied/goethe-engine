@@ -132,6 +132,8 @@ def entries(path, tier="base", min_engine=__version__, trusted=None, left=None, 
     f.close()
     need(v == 3, f"{path}: pack {v}: this index lists pack 3")
     m = pack.check_manifest(raw)
+    # an engine older than a required feature ignores requires: the entry never offers the pack to it
+    min_engine = max([min_engine] + [pack.FEATURES[f] for f in m.get("requires", [])], key=lambda s: vtuple(s, "--min-engine"))
     sig = json.loads(pack.read_capped(path + ".sig", sign.MAX_SIG))
     by, out, ok = {b["id"]: b for b in m["buckets"]}, [], pack.checks(path, hashlib.sha256(raw).hexdigest())
     plan = {x["id"]: x for x in pack.plan(m)}

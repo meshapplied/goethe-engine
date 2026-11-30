@@ -13,11 +13,13 @@ from toypack import parts, toy_pack
 EXPIRES = "2099-01-01T00:00:00Z"
 
 
-def spec_pack(tmp_path, key, lib, arches=(("mock", "sm_120a", "12.0"),), unpaired_target=False, attested=True, revision=None):
+def spec_pack(tmp_path, key, lib, arches=(("mock", "sm_120a", "12.0"),), unpaired_target=False, attested=True, revision=None, requires=None):
     """A built, signed pack with target q4 (a verify bucket accepting drafts), drafter d and one speculative pair, on arches;
-    unpaired_target adds target q8 with no pair (its source at revision when given)."""
+    unpaired_target adds target q8 with no pair (its source at revision when given); requires: the spec's requires list."""
     sp = spec_dir(str(tmp_path / "s"), lib)
     spec = json.load(open(sp))
+    if requires is not None:
+        spec["requires"] = requires
     spec["skus"] = [dict(spec["skus"][0], sku=s, arch=a, cc=cc) for s, a, cc in arches]
     spec["buckets"] = [dict(spec["buckets"][1], suffix="8v.256", io=dict(accept=True), batch=False),
                        dict(spec["buckets"][0], suffix="1.256", role="drafter", variant="d", ncol=1, batch=False)]
@@ -145,6 +147,14 @@ def test_a_spec_pack_is_listed_only_on_the_arches_its_check_passed(tmp_path, key
     assert [(e["arch"], e["tier"]) for e in I.entries(pack, trusted=(key.kid,), untested=True)] == [("sm_120a", "base"), ("sm_89", "untested")]
     attest(pack, ["t: seeds give the same tokens"], arches=("sm_89",))
     assert [(e["arch"], e["tier"]) for e in I.entries(pack, trusted=(key.kid,), untested=True)] == [("sm_120a", "untested")], "a failed check is never listed"
+
+
+def test_min_engine_is_raised_to_the_first_engine_with_every_required_feature(tmp_path, key, mocklib):
+    f = sorted(P.FEATURES)[0]
+    assert {e["min_engine"] for e in I.entries(spec_pack(tmp_path / "a", key, mocklib, requires=[f])[0], trusted=(key.kid,), min_engine="0.3.0")} \
+        == {P.FEATURES[f]}, "an engine before the feature ignores requires: never offered the pack"
+    assert {e["min_engine"] for e in I.entries(spec_pack(tmp_path / "b", key, mocklib, requires=[])[0], trusted=(key.kid,), min_engine="0.3.0")} \
+        == {"0.3.0"}, "requires [] needs nothing"
 
 
 def test_min_engine_is_never_below_the_engine_that_ran_the_pack_check(tmp_path, key, mocklib):

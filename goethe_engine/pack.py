@@ -33,7 +33,7 @@ a v4 file with an abi 3 manifest, or the reverse, is refused, so a signature nev
 """
 import atexit, hashlib, json, lzma, os, re, shutil, stat, subprocess, sys, tempfile
 
-from . import numerics_kw as NK, sign, structure
+from . import __version__, numerics_kw as NK, sign, structure
 from .errors import OutOfMemory, Refused
 
 ABI = "3.0.0"                       # pack ABI semver: additive within a major
@@ -43,6 +43,12 @@ ABI4, MAGIC4, DOMAIN4 = "4.0.0", b"GCPACK4\n", b"gc-pack-4\n"   # pack 4: the sa
 MAX_HEADER = 64 << 20               # bytes of container header JSON
 SCHEMA = "gc-pack"
 RUNTIMES = {"gc-c": (1,)}           # runtime kinds this loader runs, with their versions
+FEATURES = {                        # manifest requires[]: the features this loader implements -> the first engine that does (index min_engine)
+    "batched_spec": "0.3.15",       # a speculative pair whose target serves several sequences a round
+    "default_accept": "0.3.15",     # spec_caps.default_accept: the acceptance a pair runs by default
+    "round_step": "0.3.15",         # spec_caps.round_step: sampled rounds chained on the device
+    "state_restore": "0.3.15",      # spec_caps.state_restore: a turn resumed from its snapshot
+}
 MAX_RAW = 4 << 30                   # bytes: no blob inflates past this (xz bombs are refused as the output grows)
 XZ_MEM = 64 << 20                   # bytes: xz decoder memory limit
 MAX_JSON = 16 << 20                 # bytes: larger manifests are refused before parsing
@@ -95,6 +101,12 @@ def validate(m, loader_abi=ABI):
          "model.weights: the list of weight files the gates ran on")
     need(pv[1] < 1 or isinstance(m["model"].get("name"), str) and m["model"]["name"],
          f"pack abi {m['abi']}: model.name (the model's identity) is required from minor 1 (3.1, 4.1)")
+    req = m.get("requires", None if pv[1] >= 3 else [])
+    need(isinstance(req, list) and all(isinstance(f, str) for f in req),
+         f"pack abi {m['abi']}: requires, the list of engine features the pack needs ([] for none), is required from minor 3 (3.3, 4.3)")
+    miss = sorted(set(req) - set(FEATURES))
+    need(not miss, f"the pack requires {miss}, which goethe-engine {__version__} does not implement (it has {sorted(FEATURES)}): "
+         "update goethe-engine")
     lim = m["model"].get("limits", [])
     need(isinstance(lim, list) and all(isinstance(x, dict) and isinstance(x.get("maxctx"), int) and isinstance(x.get("why"), str) for x in lim),
          "model.limits: [{maxctx, why}]")
@@ -234,6 +246,9 @@ def merge(m, raw, overlays):
                 b.setdefault("runtime", o["runtime"])
             out["buckets"].append(b)
         out["contracts"] += [c for c in o.get("contracts", []) if c not in out["contracts"]]
+        if "requires" in o:                    # an overlay's buckets may need features of their own
+            need(isinstance(o["requires"], list) and all(isinstance(f, str) for f in o["requires"]), "overlay requires: a list of feature names")
+            out["requires"] = sorted({*out.get("requires", []), *o["requires"]})
         out["spec"] = out.get("spec", []) + list(o.get("spec", []))
     return validate(out, out["abi"])
 
