@@ -20,6 +20,23 @@ def test_token_budget_and_chunked_prefill_mixed_with_decode():
     assert toks(outs)[("a", 0)] == alone(prompt(5), P(max_tokens=6))[("r", 0)]
 
 
+def test_waiting_prompts_prefill_together_in_one_step():
+    """B waiting prompts that fit the lanes and the token budget prefill as one step of B items (every first token after
+    one step), each sequence's tokens and KV rows as it alone."""
+    ps = [prompt(5 + 3 * i, 7 * i) for i in range(8)]
+    eng, be = make(blocks=64, bs=4, prefix_cache=False)
+    for i, p in enumerate(ps):
+        eng.add_request(i, p, P(max_tokens=4))
+    first = eng.step()
+    assert [len(w.tokens) for w in be.steps[0]] == [len(p) for p in ps] and sorted(o.rid for o in first if o.token_ids) == list(range(8))
+    bs, outs = be.geometry.block_size, toks(first + run(eng))
+    rows = lambda b, sid, n: [b.kv[b.blk[sid][j // bs] * bs + j % bs] for j in range(n)]
+    for i, p in enumerate(ps):
+        ref = FakeBackend(64, 4)
+        assert outs[(i, 0)] == alone(p, P(max_tokens=4), backend=ref)[("r", 0)]
+        assert rows(be, i + 1, len(p)) == rows(ref, 1, len(p))
+
+
 def test_prompt_chunk_wants_logits_only_at_the_end():
     eng, be = make(max_num_batched_tokens=4)
     eng.add_request("a", prompt(10), P(max_tokens=2))
