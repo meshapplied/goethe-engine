@@ -14,6 +14,7 @@ import numpy as np
 from . import pack as P
 from .backend import KVGeometry, Work as W
 from .pack_backend import caps_of_bucket, numerics_of
+from .spec import rounds_off
 
 ABI_MAJOR, ABI_MINOR = 1, 0   # 1.1 adds state_pages, 1.2 embed/seq2seq, 1.3 device sample/bitmask/async/flat, 1.4 per-item accept
 OK, E_DEVICE, E_CAPACITY = 0, -4, -7
@@ -265,6 +266,15 @@ class GcBackend:
                     self.h, B = None, max(failed)
                     continue
                 break
+            self.spec_off = frozenset()
+            if self.spec:   # pack check's spec cell of this pair on this arch, read from a record without failures
+                try:
+                    rec = P.checks(pack[0] if isinstance(pack, (list, tuple)) else pack, self.stage.manifest_sha256).get(self.bucket["requires"]["arch"]) or {}
+                    self.spec_off = rounds_off(None if rec.get("failures") else (rec.get("spec") or {}).get(self.bucket["id"]), self.max_seqs)
+                except (ValueError, KeyError, TypeError, AttributeError) as e:
+                    self._say(f"the pack check record's spec cell is ignored: {e}")
+                if self.spec_off:
+                    self._say(f"speculative rounds off at {sorted(self.spec_off)} active sequences: faster without them, as pack check measured")
         except BaseException:
             self.close()
             raise

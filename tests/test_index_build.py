@@ -372,7 +372,8 @@ def test_pack_check_reopens_a_handle_a_proof_left_with_a_request_in_flight(monke
     class Handle:
         def __init__(self, *a, **k):
             opened.append(k["B"])
-            self.runner, self.busy = self, False
+            self.runner = self.backend = self
+            self.busy = False
         has_work = lambda self: self.busy
         with_config = lambda self, config: self
         __exit__ = lambda self, *a: None

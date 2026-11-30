@@ -317,7 +317,7 @@ static int spec_step(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
     uint64_t hh = 7;
     uint32_t n = h->nbuf[at];
     for (uint32_t p = 0; p < n; p++) hh = fold(hh, buf[p], p);
-    hh ^= h->bad;
+    hh ^= h->bad | (!(w->flags & GC_W_SPEC) && w->n_tokens == 1 && getenv("GCK_MOCK_PLAIN_BAD"));   /* a pair whose decode without a round is wrong */
     uint32_t k = (w->flags & GC_W_SPEC) ? 1 + (++h->rounds) % SPECW : 1;
     rounds += (w->flags & GC_W_SPEC) != 0;
     if (o->tokens_cap < r + k) { o->n_rows = r + k; return fail(h, GC_E_CAPACITY, "tokens_cap"); }

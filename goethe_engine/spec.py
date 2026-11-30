@@ -10,6 +10,7 @@ commit    the accepted path's rows to positions base .. base + len - 1, recurren
 Policies: NgramDrafter (chain) and TreeDrafter over any next-token model: chain (ar:K, MTP), static rank paths (Medusa,
 EAGLE-1), dynamic expand + rerank (EAGLE-2 / 3), sampled children (SpecInfer); device rounds (DFlash walk) live in
 the backend. check() / compatible() decide what a backend's capabilities run."""
+from bisect import bisect_left
 from dataclasses import dataclass
 
 import numpy as np
@@ -293,3 +294,18 @@ def compatible(caps, spec_k=1):
             r = f"pack carries no {nd['drafter']} drafter (has {sorted(caps['drafters']) or 'none'})"
         out[a] = r
     return out
+
+
+def rounds_off(cell, n):
+    """The active batch sizes 1..n at which a pair's decodes run without rounds: where pack check's spec cell {b, on_tok_s, off_tok_s}
+    measured more tokens/s without them, each size by the smallest measured b at or above it (the widest beyond them all). Both paths
+    are proved to sample what the target alone samples, so the choice changes speed only. No cell: rounds at every size. ValueError on a
+    malformed cell. O(n log len(b))."""
+    if not cell:
+        return frozenset()
+    b, on, off = cell["b"], cell["on_tok_s"], cell["off_tok_s"]
+    if not (0 < len(b) == len(on) == len(off) and b == sorted(set(b)) and all(type(x) is int and x > 0 for x in b)
+            and all(isinstance(x, (int, float)) for x in on + off)):
+        raise ValueError(f"spec cell {cell!r}: b ascending positive sizes, on_tok_s and off_tok_s one number each")
+    at = lambda k: min(bisect_left(b, k), len(b) - 1)
+    return frozenset(k for k in range(1, n + 1) if off[at(k)] > on[at(k)])
