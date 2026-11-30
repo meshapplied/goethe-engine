@@ -88,18 +88,12 @@ class Model:
 
     def sampling(self, **req):
         """SamplingParams of a generate request (checked)."""
-        from .sampling import SamplingParams
+        from .sampling import from_request
         r = self.check(**req)
-        for k in ("logprobs",):
-            if k in r:
-                raise UnsupportedParameter(f"{k!r}: declared by the pack, not implemented by this engine")
-        if "structured" in r:
-            r["grammar"] = (r["structured"]["kind"], r.pop("structured")["spec"])
-        if "stop" in r:
-            r["stop_sequences"] = tuple(r.pop("stop"))
-        if "stop_token_ids" in r:
-            r["stop_token_ids"] = tuple(r["stop_token_ids"])
-        return SamplingParams(**r)
+        if "logprobs" in r:
+            raise UnsupportedParameter("'logprobs': generate returns token ids only (the engine's RequestOutput.logprobs and serve carry them)",
+                                       "logprobs")
+        return from_request(r)
 
     def generate(self, prompts, max_tokens=64, **params):
         """Per prompt (a token id list) the generated ids; greedy unless params say otherwise (spec/params/generate.schema.json)."""

@@ -1,7 +1,8 @@
 import pytest
 
-from conftest import FakeBackend, FakeSpec, FakeTokens, alone, fake_greedy, run, toks
+from conftest import FakeBackend, FakeSpec, FakeTokens, alone, fake_greedy, fold, row, run, toks
 from goethe_engine import Config, Engine, SamplingParams as P
+from goethe_engine.sampling import sample
 
 
 def prompt(n, base=1):
@@ -95,3 +96,31 @@ def test_bad_token_reply_fails_the_step_not_the_engine():
     e = Engine(Bad(16, 4), Config())
     e.add_request("a", prompt(4), P(max_tokens=3))
     assert e.step()[0].finish_reason == "error"
+
+
+def test_host_sampler_parameters_take_logits_on_a_device_token_backend():
+    """A request with min_p, a penalty, logit_bias or logprobs has its rows returned as logits (the device applies none of them): its
+    tokens equal the logits backend's, a forcing bias wins over the device argmax, and its logprobs cover every token. The other
+    requests of the batch keep their tokens."""
+    reqs = [(prompt(9, i), P(max_tokens=7)) for i in range(3)] + [
+        (prompt(6), P(max_tokens=6, logit_bias=((11, 100.0),), logprobs=2)), (prompt(7, 4), P(max_tokens=6, repetition_penalty=1.5)),
+        (prompt(8, 2), P(temperature=0.9, seed=4, max_tokens=6, min_p=0.2, frequency_penalty=1.0))]
+    a = Engine(FakeTokens(40, 2), Config(max_num_seqs=4, max_num_batched_tokens=10))
+    b = Engine(FakeBackend(40, 2), Config(max_num_seqs=4, max_num_batched_tokens=10))
+    outs = {}
+    for e in (a, b):
+        for i, (p, sp) in enumerate(reqs):
+            e.add_request(i, p, sp)
+        outs[e] = run(e)
+    assert toks(outs[a]) == toks(outs[b]) and toks(outs[a])[(3, 0)] == [11] * 6
+    for i in (4, 5):     # each row edited with the sequence's own history (prompt, then output)
+        p, sp, ref = *reqs[i], list(reqs[i][0])
+        for j in range(sp.max_tokens):
+            h = 7
+            for at, t in enumerate(ref):
+                h = fold(h, t, at)
+            ref.append(sample(row(h)[None], [sp], [sp.seed], [j], [None], [(ref, len(p))])[0])
+        assert toks(outs[a])[(i, 0)] == ref[len(p):]
+    lps = [x for o in outs[a] if o.rid == 3 for x in (o.logprobs or [])]
+    assert len(lps) == 6 and all(len(top) == 2 and top[0][1] >= top[1][1] for _, top in lps)
+    assert not any(o.logprobs for o in outs[a] if o.rid != 3)

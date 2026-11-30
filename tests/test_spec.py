@@ -4,6 +4,7 @@ to the target (with a broken-residual control), seeded reproducibility, capabili
 import itertools
 import math
 import random
+from dataclasses import replace
 
 import pytest
 import torch
@@ -111,8 +112,7 @@ def target_path(s, k):
         h = 7
         for p_, t in enumerate(toks_):
             h = fold(h, t, p_)
-        x = row(h)[None]
-        t = sample(x, [s.params], [s.seed], [s.nout + j], [None])[0] if s.params.temperature else int(x.argmax())
+        t = sample(row(h)[None], [s.params], [s.seed], [s.nout + j], [None], [(toks_, s.nprompt)])[0]
         out.append(t)
         toks_.append(t)
     return out
@@ -151,9 +151,11 @@ def trace(rng, n=30):
         t = rng.choice(tmpl)
         prompt = t[:rng.randint(3, len(t))] + [rng.randrange(1, V) for _ in range(rng.randint(0, 5))]
         kind = rng.choice(["greedy", "exact", "rejection"])
-        p = P(max_tokens=rng.randint(1, 16)) if kind == "greedy" else P(
+        host = rng.choice([{}, {}, dict(repetition_penalty=1.4, logit_bias=((rng.randrange(V), 2.5),)),   # the target row changes with history
+                           dict(frequency_penalty=0.7, presence_penalty=0.4, min_p=0.1)])
+        p = P(max_tokens=rng.randint(1, 16), **host) if kind == "greedy" else P(
             temperature=rng.uniform(0.5, 1.5), top_k=rng.choice([0, 5]), top_p=rng.choice([1, .9]),
-            seed=rng.randrange(1 << 30), max_tokens=rng.randint(1, 16), accept=kind, n=rng.choice([1, 1, 2]))
+            seed=rng.randrange(1 << 30), max_tokens=rng.randint(1, 16), accept=kind, n=rng.choice([1, 1, 2]), **host)
         reqs.append((i, prompt, p, rng.randint(0, 40), rng.random() < 0.12))
     return reqs
 
@@ -223,7 +225,7 @@ def target_joint(prompt, p, v, n):
             h = 7
             for p_, x in enumerate(toks_):
                 h = fold(h, x, p_)
-            pr *= float(dist(row(h, v), p)[t])
+            pr *= float(dist(row(h, v), p, hist=(toks_, len(prompt)))[t])
             toks_.append(t)
         out[seq] = pr
     return out
@@ -247,8 +249,7 @@ def sampled_joint(drafter, p, prompt, v, n, runs):
     eng = Engine(FakeBackend(4000, 4, vocab=v), Config(max_num_seqs=256, max_num_batched_tokens=2048, spec_k=6,
                                                       prefix_cache=False), drafter=drafter)
     for i in range(runs):
-        eng.add_request(i, prompt, P(temperature=p.temperature, seed=1000 + i, max_tokens=n, accept=p.accept,
-                                     ignore_eos=True))
+        eng.add_request(i, prompt, replace(p, seed=1000 + i, max_tokens=n, ignore_eos=True))
     got = toks(run(eng, check=False))
     c = {}
     for i in range(runs):
@@ -264,10 +265,12 @@ DRAFTERS = {
 }
 
 
+@pytest.mark.parametrize("host", [{}, dict(repetition_penalty=1.6, presence_penalty=0.8, logit_bias=((2, 1.5),), min_p=0.05)])
 @pytest.mark.parametrize("name", list(DRAFTERS))
-def test_rejection_sampling_is_distribution_equal_to_the_target(name):
+def test_rejection_sampling_is_distribution_equal_to_the_target(name, host):
+    """With the host sampler's edits the target distribution is the edited one at each node's history: still matched."""
     v, n, runs, prompt = 5, 3, 6000, [1, 2, 3]
-    p = P(temperature=3.0, accept="rejection")
+    p = P(temperature=3.0, accept="rejection", **host)
     want = target_joint(prompt, p, v, n)
     c, m = sampled_joint(DRAFTERS[name](v), p, prompt, v, n, runs)
     stat, df = chi2(c, want, runs)
@@ -336,3 +339,9 @@ def test_device_round_backend_refuses_host_drafters_and_rejection():
     assert e.spec_algorithms()["dflash"] is None and e.spec_algorithms()["eagle2"]
     with pytest.raises(ValueError, match="device tokens"):
         e.add_request("a", [1, 2], P(temperature=1.0, accept="rejection"))
+    from goethe_engine.errors import UnsupportedParameter
+    for kw in (dict(min_p=0.1), dict(repetition_penalty=1.1), dict(presence_penalty=0.5), dict(frequency_penalty=0.5),
+               dict(logit_bias=((3, 1.0),)), dict(logprobs=0)):
+        with pytest.raises(UnsupportedParameter, match="device tokens") as ei:   # its rounds sample on the device: no logits to edit
+            e.add_request("a", [1, 2], P(**kw))
+        assert ei.value.param == next(iter(kw))
