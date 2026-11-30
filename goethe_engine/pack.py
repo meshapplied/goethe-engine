@@ -1304,7 +1304,7 @@ the runtime serves exactly each pair's lanes, each pair's greedy equals its targ
 temperature 1 what its target alone samples, with every acceptance rule its handle serves per request (rejection: sampling stays in the vocabulary and live, and its
 tokens 2-3 over 4096 seeds pass a chi-square test against the target alone's, recorded as chi2 {pair: {n, p}}); from minor 5 each checked
 target's invariant_over values are proved on its own handle (proved: per bucket the values that passed) and a declared max_beam above 1
-or checkpoints block, or turn without a restore proof, fails; index build lists a pack's paired targets (from minor 5 any target) only on arches it passed,
+or checkpoints block, or turn without a restore proof, fails; index build lists a pack's paired targets (from minor 5 any target) only on arches it passed (a paired variant: having run each of its pairs there),
 and no variant of an arch whose record failed; exit 0 passed, 1 failed.
 plan reads a PREFIX file and prints {"manifest_sha256", "variants": [{id, role, quant, source, files [{name, bytes}], max_ctx, runs, why}]}:
 what each variant downloads and whether the visible device runs it (runs null without a visible device); no weights needed.

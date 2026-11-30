@@ -14,17 +14,22 @@ from toypack import parts, toy_pack
 EXPIRES = "2099-01-01T00:00:00Z"
 
 
-def spec_pack(tmp_path, key, lib, arches=(("mock", "sm_120a", "12.0"),), unpaired_target=False, attested=True, revision=None, requires=None):
+def spec_pack(tmp_path, key, lib, arches=(("mock", "sm_120a", "12.0"),), unpaired_target=False, attested=True, revision=None, requires=None,
+              alone=False, second_pair=False):
     """A built, signed pack with target q4 (a verify bucket accepting drafts), drafter d and one speculative pair, on arches;
-    unpaired_target adds target q8 with no pair (its source at revision when given); requires: the spec's requires list."""
+    unpaired_target adds target q8 with no pair (its source at revision when given); requires: the spec's requires list; alone: a
+    2-lane q4 batch target alone (pack check runs it); second_pair: a second q4 pair on another target, after the first (a loader picks the first)."""
     sp = spec_dir(str(tmp_path / "s"), lib)
     spec = json.load(open(sp))
     if requires is not None:
         spec["requires"] = requires
     spec["skus"] = [dict(spec["skus"][0], sku=s, arch=a, cc=cc) for s, a, cc in arches]
     spec["buckets"] = [dict(spec["buckets"][1], suffix="8v.256", io=dict(accept=True), batch=False),
-                       dict(spec["buckets"][0], suffix="1.256", role="drafter", variant="d", ncol=1, batch=False)]
+                       dict(spec["buckets"][0], suffix="1.256", role="drafter", variant="d", ncol=1, batch=False)] + ([spec["buckets"][0]] if alone else [])
     spec["spec"] = [dict(name="ar", target="K1.8v.256", drafter="K1.1.256", policy=dict(kind="ar", K="3"))]
+    if second_pair:
+        spec["buckets"].append(dict(spec["buckets"][0], suffix="8w.256"))
+        spec["spec"].append(dict(spec["spec"][0], name="ar2", target="K1.8w.256"))
     if unpaired_target:
         q4 = next(v for v in spec["variants"] if v["id"] == "q4")
         spec["variants"].append(dict(q4, id="q8", quant="q8_0", files=[q4["files"][0].replace("w.gguf", "w8.gguf")],
@@ -388,3 +393,21 @@ def test_pack_check_splits_a_prompt_before_its_last_token_and_at_its_last_block_
     r = B.check(pack, w, trusted=(key.kid,), sku="mock")
     split = [f"{t}: a prompt continues differently whole and {split} (invariant numerics)" for t in r["targets"]]
     assert set(split) <= set(r["failures"]) and not any("16-token chunks" in f for f in r["failures"]), r
+
+
+@pytest.mark.parametrize("second", [False, True])
+def test_a_paired_variant_is_listed_only_when_pack_check_ran_every_pair_of_the_arch(tmp_path, key, mocklib, monkeypatch, second):
+    """pack check runs the pair the loader picks; a pair it never ran (a client whose device fits only that one gets it) keeps the
+    variant out of the index, named."""
+    monkeypatch.setenv("GCK_MOCK_SPEC", "sample")
+    monkeypatch.setattr(sign, "TRUSTED_KEY_IDS", (key.kid,))
+    pack, d = spec_pack(tmp_path, key, mocklib, attested=False, alone=True, second_pair=second)
+    with pytest.raises(SystemExit) as done:
+        P.main(["check", pack, "--weights", str(d / "w.gguf"), str(d / "d.gguf"), "--sku", "mock"])
+    r = json.load(open(pack + ".check.json"))["arches"]["sm_120a"]
+    assert done.value.code == 0 and r["pairs"] == ["target.mock.K1.8v.256"] and not r["failures"], r
+    if second:
+        with pytest.raises(I.IndexError_, match="q4 on sm_120a: no passing pack check of pair target.mock.K1.8w.256"):
+            I.entries(pack, trusted=(key.kid,))
+    else:
+        assert [e["arch"] for e in I.entries(pack, trusted=(key.kid,))] == ["sm_120a"]
