@@ -235,7 +235,7 @@ def test_pack_check_proves_a_chunked_prefill_and_a_declared_restore(tmp_path, ke
     ({"GCK_MOCK_CHUNK_SKEW": "1"}, None, "16-token chunks"),
     ({"GCK_MOCK_BATCH_SKEW": "1"}, None, "not batch invariant"),
     ({}, 128, "lanes is 128, the runtime serves max_seqs=64"),
-    ({"GCK_MOCK_SERIAL_PREFILL": "1"}, None, "the runtime serializes prefill"),
+    ({"GCK_MOCK_SERIAL_PREFILL": "1"}, None, None),   # a speed measurement, never a failure: listed with its low gain
 ])
 def test_pack_check_proves_a_pack_without_pairs_and_index_build_lists_it_only_when_it_passes(tmp_path, key, mocklib, monkeypatch, env, lanes, fails):
     for k, v in env.items():
@@ -254,13 +254,18 @@ def test_pack_check_proves_a_pack_without_pairs_and_index_build_lists_it_only_wh
     r = json.load(open(pack + ".check.json"))["arches"]["sm_120a"]
     assert done.value.code == int(bool(fails)) and r["pairs"] == [] and r["targets"] == ["target.mock.K1.2.256", "target.mock.K1.8.256"], r
     assert (not r["failures"]) if fails is None else any(fails in f for f in r["failures"]), r
-    serial = "GCK_MOCK_SERIAL_PREFILL" in env   # the TTFT cell: every batch target's gain recorded, under PREFILL_GAIN only when serialized
-    assert lanes or sorted(r["ttft"]) == r["targets"] and all((x["gain"] < B.PREFILL_GAIN) == serial for x in r["ttft"].values()), r
+    # the TTFT cell: every batch target's gain and times recorded; the mock's prefill step costs 5 ms once batched and once per prompt
+    # serialized, so the gain is about B (2, 8) batched and about 1 serialized
+    serial = "GCK_MOCK_SERIAL_PREFILL" in env
+    assert lanes or sorted(r["ttft"]) == r["targets"] and all((x["gain"] < 1.5) == serial and x["gain"] == pytest.approx(x["serial_ms"] / x["batch_ms"], abs=0.01)
+                                                              for x in r["ttft"].values()), r
     if fails:
         with pytest.raises(I.IndexError_, match="q4 on sm_120a: no passing pack check"):
             I.entries(pack, trusted=(key.kid,), untested=True)
     else:
-        assert [(e["arch"], e["tier"]) for e in I.entries(pack, trusted=(key.kid,))] == [("sm_120a", "base")]
+        es = I.entries(pack, trusted=(key.kid,))
+        assert [(e["arch"], e["tier"], e["ttft"]) for e in es] == [("sm_120a", "base", r["ttft"]["target.mock.K1.8.256"])], "the widest cell"
+        I.validate_entry(es[0], 0)
 
 
 def test_pack_check_of_a_paired_pack_needs_its_drafter(tmp_path, key, mocklib):
