@@ -102,6 +102,37 @@ def test_prefix_cache_and_copy_blocks(make):
     eng.check()
 
 
+def test_a_shared_prefix_is_reused_by_a_full_batch(make):
+    """B = min(8, lanes) requests share a prefix of several blocks: the first prefills it, the other B - 1 are admitted together on
+    their cache hit (a hit of the whole shared prefix each) and all B decode in one step, each as it alone without the cache."""
+    be = make()
+    batch_only(be)
+    if not getattr(be, "prefix_cache", True):
+        pytest.skip("a bounded paged pack shares no blocks")
+    B, bs = min(8, be.max_seqs), be.geometry.block_size
+    shared = (prompts(be, 1)[0] * 64)[:max(40, 2 * bs + 8)]
+    ps = [shared + [1 + i, 2 + i] for i in range(B)]
+    alone = [gen(be, [p], 12, max_num_seqs=1, prefix_cache=False)[0] for p in ps]
+    eng = Engine(be, Config(max_model_len=min(be.max_len, 200), max_num_seqs=B))
+    sizes, begin = [], be.step_begin if eng._async else be.step
+    hook = lambda work: (sizes.append(len(work)), begin(work))[1]
+    setattr(be, "step_begin" if eng._async else "step", hook)   # an instance attribute, deleted below
+    try:
+        for i, p in enumerate(ps):
+            eng.add_request(i, p, SamplingParams(max_tokens=12))
+        out, stats = {}, {}
+        while eng.has_work():
+            for o in eng.step():
+                out.setdefault(o.rid, []).extend(o.token_ids)
+                stats.update({o.rid: o.stats} if o.finished else {})
+    finally:
+        delattr(be, "step_begin" if eng._async else "step")
+    eng.check()
+    assert [out[i] for i in range(B)] == alone
+    assert sorted(stats[i]["cached_tokens"] for i in range(B)) == [0] + [len(shared) // bs * bs] * (B - 1), stats
+    assert sizes[:2] == [1, B] and B in sizes[2:], sizes
+
+
 def test_small_pool_preempts_and_matches(make):
     big = make()
     batch_only(big)
