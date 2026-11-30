@@ -17,6 +17,7 @@ import math
 import os
 import re
 import subprocess
+import time
 
 from . import __version__, pack as P, structure
 
@@ -94,6 +95,11 @@ def manifest(spec, base, cuda=None):
 
 SEEDS = (1, 2, 3)
 DRAWS = 4096     # seeded continuations per side of a rejection pair's distribution test
+# TTFT cell: B prompts in one step must take under B single prefills / PREFILL_GAIN. Measured at B=8: a runtime that serializes prefill
+# 181.8 ms for the 8 against 15.6 ms for one (gain 0.69), a batching server 56.0 ms for the same 8 (2.23); 1.5 sits between them and
+# stays reachable at B=2 (at most 2).
+PREFILL_GAIN = 1.5
+TTFT_REPS = 8    # timed single prefills and timed steps of B; each side keeps its fastest
 
 
 def chi2_sf(x, k):
@@ -135,14 +141,16 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
     alone bit for bit, and sampled (T=1) rounds are checked for staying in vocabulary and for live, non-degenerate sampling instead of an
     exact seeded match, and its sampled tokens 2 and 3 (the first the pair verifies: token 1 is the target's own) over `draws` seeds are
     tested against the target alone's over as many other seeds by a two-sample chi-square (refused below p 0.01; chi2 records N and p per
-    pair). From minor 5 every checked target bucket's declarations are claims too: each invariant_over value has its proof on a handle of
+    pair). Each target bucket alone with lanes B > 1 has a TTFT cell: B new prompts admitted together (one step) get their first tokens
+    PREFILL_GAIN times faster than B single prefills, so a runtime that serializes prefill fails (ttft records lanes and gain per bucket).
+    From minor 5 every checked target bucket's declarations are claims too: each invariant_over value has its proof on a handle of
     that bucket (batch: the batch above; chunk: a prefill in 16-token chunks continues as the target alone's whole one; restore: the
     restored-turn proof, for a target alone through its prefix cache; chained_rounds: the pair's seed check), and a declared max_beam
     above 1, checkpoints block, or checkpoints turn without a restore proof fails (no engine path exercises them); proved lists per
-    bucket the values whose proof passed. O(pairs x (seeds x n + draws) + lanes x n) steps."""
+    bucket the values whose proof passed. O(pairs x (seeds x n + draws) + lanes x (n + TTFT_REPS)) steps."""
     from .api import Model
     # ponytail: the pairs the loader picks per numerics, not every pair of the arch; check each when a pack serves a pair by policy
-    pairs, targets, failures, arch, chi2 = [], [], [], None, {}
+    pairs, targets, failures, arch, chi2, ttft = [], [], [], None, {}, {}
     proof, opened, by = {}, {}, {}   # bucket id -> {invariant_over value: passed}; -> (drafter, B) of its invariant handle; -> bucket
     model = lambda d, numerics, B=1, **cfg: Model(pack, weights, drafter=d, B=B, numerics=numerics, trusted=trusted, sku=sku, config=cfg or None)
     def runs(mo, prompt, seeds=SEEDS):
@@ -163,6 +171,21 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
     def paths(mo, seeds):   # tokens 2 and 3 of each seeded T=1 continuation, queued a few lane widths at a time (a bounded waiting queue)
         c, seeds = 4 * max(1, mo.backend.max_seqs), list(seeds)
         return [tuple(x[1:3]) for i in range(0, len(seeds), c) for x in batch_run(mo, [(list(range(1, 9)), s) for s in seeds[i:i + c]], max_tokens=3)]
+    def first_tokens(mo, prompts):   # wall seconds until each prompt has its first token, all admitted at once
+        r, t = mo.runner, time.perf_counter()
+        for i, p in enumerate(prompts):
+            r.add_request(i, p, mo.sampling(max_tokens=1, temperature=0.0))
+        while r.has_work():
+            for o in r.step():
+                if o.finish_reason == "error":
+                    raise RuntimeError(f"request {o.rid}: {o.error or 'error'}")
+        return time.perf_counter() - t
+    def gain(mo, lanes):   # (B x the fastest single prefill, the fastest step of B), TTFT_REPS each; every prompt new to the prefix cache
+        v, c, g = mo.backend.vocab_size - 2, iter(range(1 << 30)), mo.backend.geometry
+        k = max(2, min(32, mo.runner.cfg.max_num_batched_tokens // lanes, (g.num_blocks // lanes - 1) * g.block_size))   # B fit one step and the pool
+        new = lambda: (lambda i: [1 + i % v, 1 + i // v % v] + [1 + (i * 7 + j * 13) % v for j in range(k - 2)])(next(c))
+        one = lanes * min(first_tokens(mo, [new()]) for _ in range(TTFT_REPS))
+        return one, min(first_tokens(mo, [new() for _ in range(lanes)]) for _ in range(TTFT_REPS))
     def prompt(mo, k):   # k varied ids inside the vocabulary and the handle's room for n more tokens
         return [1 + (i * 131 + 7) % (mo.backend.vocab_size - 2) for i in range(min(k, (mo.backend.max_len - 2 * n) // 2))]
     def turn(mo):   # turn 1 runs on past its snapshot; turn 2 (turn 1 + 16 tokens) restores it on this warm handle
@@ -291,6 +314,16 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
                         elif got != alone:
                             i = [g == r for g, r in zip(got, alone)].index(False)
                             failures.append(f"{t['id']}: a sequence sampled in a batch of {len(items)} differs from it alone (item {i}, seed {items[i][1]}): not batch invariant")
+                    if mo.backend.max_seqs >= P.lanes(t) > 1:   # ponytail: batched pairs get no TTFT cell yet (no mock runtime serves one)
+                        try:
+                            one, both = gain(mo, P.lanes(t))
+                        except RuntimeError as e:
+                            failures.append(f"{t['id']}: a TTFT request fails: {e}")
+                        else:
+                            ttft[t["id"]] = dict(lanes=P.lanes(t), gain=round(one / both, 3))
+                            if one < PREFILL_GAIN * both:
+                                failures.append(f"{t['id']}: {P.lanes(t)} prompts in one step take {both * 1e3:.1f} ms against {one * 1e3:.1f} ms one "
+                                                f"at a time (gain {one / both:.2f} < {PREFILL_GAIN}): the runtime serializes prefill")
             except P.PackError:
                 continue                         # a width this device cannot open is not served here
         if ref is not None and ref_id not in targets:
@@ -398,7 +431,7 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
     P.need(targets, "this device serves none of the pack's target buckets: nothing to check")
     P.need(pairs or drafter is None, "this device serves none of the pack's speculative pairs: nothing to check")
     return dict(arch=arch, pairs=pairs, targets=targets, failures=failures, proved={k: sorted(x for x, ok in v.items() if ok) for k, v in sorted(proof.items())},
-                **({"chi2": chi2} if chi2 else {}))
+                **({"chi2": chi2} if chi2 else {}), **({"ttft": ttft} if ttft else {}))
 
 
 def build(spec_path, out, key=None, cuda=None, store=None):

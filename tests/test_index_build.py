@@ -233,6 +233,7 @@ def test_pack_check_proves_a_chunked_prefill_and_a_declared_restore(tmp_path, ke
     ({"GCK_MOCK_CHUNK_SKEW": "1"}, None, "16-token chunks"),
     ({"GCK_MOCK_BATCH_SKEW": "1"}, None, "not batch invariant"),
     ({}, 128, "lanes is 128, the runtime serves max_seqs=64"),
+    ({"GCK_MOCK_SERIAL_PREFILL": "1"}, None, "the runtime serializes prefill"),
 ])
 def test_pack_check_proves_a_pack_without_pairs_and_index_build_lists_it_only_when_it_passes(tmp_path, key, mocklib, monkeypatch, env, lanes, fails):
     for k, v in env.items():
@@ -251,6 +252,8 @@ def test_pack_check_proves_a_pack_without_pairs_and_index_build_lists_it_only_wh
     r = json.load(open(pack + ".check.json"))["arches"]["sm_120a"]
     assert done.value.code == int(bool(fails)) and r["pairs"] == [] and r["targets"] == ["target.mock.K1.2.256", "target.mock.K1.8.256"], r
     assert (not r["failures"]) if fails is None else any(fails in f for f in r["failures"]), r
+    serial = "GCK_MOCK_SERIAL_PREFILL" in env   # the TTFT cell: every batch target's gain recorded, under PREFILL_GAIN only when serialized
+    assert lanes or sorted(r["ttft"]) == r["targets"] and all((x["gain"] < B.PREFILL_GAIN) == serial for x in r["ttft"].values()), r
     if fails:
         with pytest.raises(I.IndexError_, match="q4 on sm_120a: no passing pack check"):
             I.entries(pack, trusted=(key.kid,), untested=True)

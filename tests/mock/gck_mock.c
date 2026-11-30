@@ -1,11 +1,14 @@
 /* Mock libgck: the whole gc.h ABI 1.3 (or 1.2 with -DGC_MOCK_ABI_12) on the CPU, deterministic, no model. Logits are a
  * hash of the KV rows a sequence sees (same function as tests/conftest.py), so a wrong block table, stale row, wrong
- * tree path, or broken GC_W_PREV_TOKEN changes tokens. */
+ * tree path, or broken GC_W_PREV_TOKEN changes tokens. A step with prefill items costs PREFILL_US once (a runtime that batches
+ * prefill), or once per prefill item with GCK_MOCK_SERIAL_PREFILL (one that serializes it), so pack check's TTFT cell can time it. */
+#define _POSIX_C_SOURCE 199309L
 #include "../../abi/gc.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define VOCAB 53
 #define FEAT 4
@@ -15,6 +18,7 @@
 #define SPECW 4
 #define SPECCTX 200
 #define MAX_Q 2
+#define PREFILL_US 5000
 
 typedef unsigned __int128 u128;
 
@@ -404,6 +408,13 @@ static int exec_step(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
     if (!w->n_tokens || w->want > w->n_tokens || !w->blocks || (uint64_t)w->n_blocks * BSZ < (uint64_t)w->pos + w->n_tokens)
       return fail(h, GC_E_ARG, "bad work item");
     for (uint32_t b = 0; b < w->n_blocks; b++) if (w->blocks[b] >= h->nblk) return fail(h, GC_E_ARG, "block out of pool");
+  }
+  uint32_t prefills = 0;
+  for (uint32_t i = 0; i < n; i++) prefills += iv[i].n_tokens > 1 && iv[i].want <= 1;   /* a prompt chunk, not a verify */
+  if (prefills) {
+    long ns = PREFILL_US * 1000L * (getenv("GCK_MOCK_SERIAL_PREFILL") ? prefills : 1);
+    struct timespec ts = {ns / 1000000000L, ns % 1000000000L};
+    nanosleep(&ts, NULL);
   }
   o->n_rows = rows;
   if (dev_tok ? o->tokens_cap < rows : (!(in->flags & GC_S_HOST_LOGITS) || o->logits_cap < (uint64_t)rows * VOCAB))
