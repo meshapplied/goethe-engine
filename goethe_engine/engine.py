@@ -249,7 +249,7 @@ class Engine:
             return False
         if self.drafter is not None or self.feats:
             return False
-        if self.width and not (self._spec_chain and len(items) == 1):
+        if self.width and not self._spec_chain:   # each item of a chained round takes its own token and position from the device
             return False
         bs, pool, cache = self.kv.bs, self.kv.pool, self.kv.cache
         need_free = 0
