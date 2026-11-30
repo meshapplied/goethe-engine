@@ -133,7 +133,8 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
     """{arch, pairs, targets, failures, proved} on this device, each a claim the pack makes proved by running it. Any pack (drafter None: one
     without pairs): its target alone runs on a runtime that serves at least each batch bucket's lanes (max_seqs), and at invariant numerics
     a concurrent seeded batch of a bucket's lanes samples what each sequence alone samples and a prompt continues the same whole and
-    chunked; targets lists the target buckets so checked. A speculative pair the loader serves (per numerics) runs on a runtime that serves
+    chunked; targets lists the target buckets so checked. Every speculative pair of the device's SKU at each numerics (the one the loader
+    picks, then each other one opened by its target bucket, since a client's loader may pick any) runs on a runtime that serves
     exactly its target's lanes (max_seqs), samples at temperature 1 what its target alone samples, seed by seed, and the seeds differ (and
     for a batched pair with lanes > 1, a concurrent multi-sequence sampled batch matches each sequence's target-alone output); at
     greedy (T=0) every pair, one sequence and a batch, matches its target alone bit for bit; a pair that declares state_restore continues
@@ -159,8 +160,9 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
 
 @contextmanager
 def handles(pack, weights, trusted, sku):
-    """model(drafter, numerics, B, **config): a context of the pack opened as a Model with a fresh runner of config. The open (device
-    seconds each) is kept while the next proof asks for the same (drafter, numerics, B), one handle on the device at a time, and is closed
+    """model(drafter, numerics, B, bucket, **config): a context of the pack opened as a Model (bucket: the pair of that target, None: the
+    loader's pick) with a fresh runner of config. The open (device seconds each) is kept while the next proof asks for the same (drafter,
+    numerics, B, bucket), one handle on the device at a time, and is closed
     when a proof leaves a request in flight; the open count is logged on stderr. O(1) per proof."""
     from .api import Model
     held, opens = [], []
@@ -168,11 +170,12 @@ def handles(pack, weights, trusted, sku):
         while held:
             held.pop()[1].__exit__(None, None, None)
     @contextmanager
-    def model(d, numerics, B=1, **cfg):
-        if not held or held[0][0] != (d, numerics, B):
+    def model(d, numerics, B=1, bucket=None, **cfg):
+        if not held or held[0][0] != (d, numerics, B, bucket):
             drop()
-            opens.append(("pair" if d else "alone", numerics, B))
-            held.append(((d, numerics, B), Model(pack, weights, drafter=d, B=B, numerics=numerics, trusted=trusted, sku=sku)))
+            opens.append(("pair" if d else "alone", numerics, B) + ((bucket,) if bucket else ()))
+            held.append(((d, numerics, B, bucket), Model(pack, weights, drafter=d, B=B, numerics=numerics, trusted=trusted, sku=sku,
+                                                         **({"bucket": bucket} if bucket else {}))))
         mo = held[0][1].with_config(cfg or None)
         try:
             yield mo
@@ -187,7 +190,6 @@ def handles(pack, weights, trusted, sku):
 
 
 def _check(model, drafter, n, draws):
-    # ponytail: the pairs the loader picks per numerics, not every pair of the arch; check each when a pack serves a pair by policy
     pairs, targets, failures, arch, chi2, ttft, decode = [], [], [], None, {}, {}, {}
     proof, chunked, by = {}, {}, {}   # bucket id -> {invariant_over value: passed}; -> (prompt, {split: its continuation}); -> bucket
     def runs(mo, prompt, seeds=SEEDS, accept=None):
@@ -279,8 +281,8 @@ def _check(model, drafter, n, draws):
         fresh = mo.with_config(None)
         if (by[bid].get("spec_caps") or {}).get("checkpoints") in P.CHECKPOINTS[1:] and fresh.runner.cfg.prefix_cache:
             return turn(fresh)
-    def cold(bid, d, B, warm):   # the restored turn continues as a cold run: a fresh runner without the prefix cache on the same handle
-        with model(d, "invariant", B=B, prefix_cache=False) as c:
+    def cold(bid, d, B, warm, pair=None):   # the restored turn continues as a cold run: a fresh runner without the prefix cache on the same handle
+        with model(d, "invariant", B=B, bucket=pair, prefix_cache=False) as c:
             ok = not isinstance(warm[1], Exception) and warm[1] == runs(c, warm[0], (None,) + SEEDS)
         proof.setdefault(bid, {})["restore"] = ok
         if not ok:
@@ -290,21 +292,21 @@ def _check(model, drafter, n, draws):
         if numerics == "tolerance" and by and all(P.wanted("tolerance", single=s)(x) == P.wanted("invariant", single=s)(x) for x in by.values() for s in (False, True)):
             break   # tolerance admits exactly the buckets invariant does: its handles would repeat the invariant pass
         spec_runs, ref, ref_batch, ref_id, ref_batch0, ref0 = [], None, {}, None, {}, None
-        bs, bi = [1] if drafter else [], 0
+        # the loader's pick, then every other pair of its SKU at these numerics, each opened by its target (a client's loader may pick any)
+        bs, bi = [None] if drafter else [], 0
         while bi < len(bs):
-            B = bs[bi]
+            pair = bs[bi]
             bi += 1
             try:
-                with model(drafter, numerics, B=B) as mo:
+                with model(drafter, numerics, bucket=pair) as mo:
                     if not mo.backend.spec:
                         break
                     b = mo.backend.bucket
                     arch = b["requires"]["arch"]
                     by.update((x["id"], x) for x in mo.backend.m["buckets"])
-                    if B == 1:
-                        wide = sorted({P.lanes(t) for t, *_ in P.spec_pairs(mo.backend.m, sku=b["sku"], want=P.wanted(numerics, single=False))
-                                       if P.lanes(t) > 1 and t["id"] != b["id"] and t["id"] not in pairs})
-                        bs.extend(wide)
+                    if pair is None:
+                        bs += list(dict.fromkeys(t["id"] for s in (True, False) for t, *_ in P.spec_pairs(mo.backend.m, sku=b["sku"], want=P.wanted(numerics, single=s))
+                                                 if t["id"] != b["id"] and t["id"] not in pairs))
                     if b["id"] in pairs or any(r[0] == b["id"] for r in spec_runs):
                         continue
                     # every acceptance rule a request may pick on this handle (its default first) is proved on this one handle
@@ -352,10 +354,10 @@ def _check(model, drafter, n, draws):
                     # exact only where prefill is chunk invariant
                     restored = turn(mo) if numerics == "invariant" and mo.backend.caps["state_restore"] else None
                 if restored:
-                    cold(b["id"], drafter, B, restored)
+                    cold(b["id"], drafter, 1, restored, pair)
             except P.PackError:
-                if B == 1:
-                    break                    # the pack serves nothing at these numerics on this device
+                if pair is None:
+                    break                    # the pack serves nothing at these numerics on this device; a forced pair that does not open stays unchecked
         wide = []
         try:
             with model(None, numerics) as mo:

@@ -395,19 +395,39 @@ def test_pack_check_splits_a_prompt_before_its_last_token_and_at_its_last_block_
     assert set(split) <= set(r["failures"]) and not any("16-token chunks" in f for f in r["failures"]), r
 
 
-@pytest.mark.parametrize("second", [False, True])
-def test_a_paired_variant_is_listed_only_when_pack_check_ran_every_pair_of_the_arch(tmp_path, key, mocklib, monkeypatch, second):
-    """pack check runs the pair the loader picks; a pair it never ran (a client whose device fits only that one gets it) keeps the
-    variant out of the index, named."""
+@pytest.mark.parametrize("second,bad", [(False, False), (True, False), (True, True)])
+def test_pack_check_runs_every_pair_of_the_arch_and_a_broken_second_pair_fails(tmp_path, key, mocklib, monkeypatch, second, bad):
+    """pack check runs the pair the loader picks, then every other pair of the arch opened by its target, so one check lists a variant
+    whose client may get either; a second pair whose runtime is wrong (the loader never picks it) fails the check itself."""
     monkeypatch.setenv("GCK_MOCK_SPEC", "sample")
+    if bad:
+        monkeypatch.setenv("GCK_MOCK_BAD_BUCKET", "target.mock.K1.8w.256")
     monkeypatch.setattr(sign, "TRUSTED_KEY_IDS", (key.kid,))
     pack, d = spec_pack(tmp_path, key, mocklib, attested=False, alone=True, second_pair=second)
     with pytest.raises(SystemExit) as done:
         P.main(["check", pack, "--weights", str(d / "w.gguf"), str(d / "d.gguf"), "--sku", "mock"])
     r = json.load(open(pack + ".check.json"))["arches"]["sm_120a"]
-    assert done.value.code == 0 and r["pairs"] == ["target.mock.K1.8v.256"] and not r["failures"], r
-    if second:
-        with pytest.raises(I.IndexError_, match="q4 on sm_120a: no passing pack check of pair target.mock.K1.8w.256"):
+    assert r["pairs"] == ["target.mock.K1.8v.256"] + ["target.mock.K1.8w.256"] * second, r
+    assert done.value.code == bad and bool(r["failures"]) == bad and all(f.startswith("target.mock.K1.8w.256: ") for f in r["failures"]), r
+    if bad:
+        with pytest.raises(I.IndexError_, match="q4 on sm_120a: no passing pack check"):
             I.entries(pack, trusted=(key.kid,))
     else:
         assert [e["arch"] for e in I.entries(pack, trusted=(key.kid,))] == ["sm_120a"]
+    if second and not bad:   # a record that ran only the loader's pick (an engine before every pair was opened) lists nothing of the variant
+        rec = json.load(open(pack + ".check.json"))
+        rec["arches"]["sm_120a"]["pairs"] = ["target.mock.K1.8v.256"]
+        json.dump(rec, open(pack + ".check.json", "w"))
+        with pytest.raises(I.IndexError_, match="q4 on sm_120a: no passing pack check of pair target.mock.K1.8w.256"):
+            I.entries(pack, trusted=(key.kid,))
+
+
+def test_a_pair_opens_by_its_target_bucket_and_a_bucket_that_is_no_target_is_refused(tmp_path, key, mocklib):
+    from goethe_engine.api import Model, manifest
+    pack, d = spec_pack(tmp_path, key, mocklib, attested=False, alone=True, second_pair=True)
+    m, w, dw = manifest(pack), str(d / "w.gguf"), str(d / "d.gguf")
+    alone = next(b["id"] for b in m["buckets"] if b["role"] == "target" and b["id"] not in {s["target"] for s in m["spec"]})
+    with Model(pack, w, drafter=dw, sku="mock", trusted=(key.kid,), bucket="target.mock.K1.8w.256") as mo:
+        assert mo.backend.spec and mo.backend.bucket["id"] == "target.mock.K1.8w.256"
+    with pytest.raises(P.PackError, match=f"no pair of target {alone} opens"):
+        Model(pack, w, drafter=dw, sku="mock", trusted=(key.kid,), bucket=alone)
