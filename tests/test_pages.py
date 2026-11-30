@@ -88,6 +88,33 @@ def test_next_turn_resumes_from_the_end_of_the_last_turn():
     assert st["cached_tokens"] == len(p1) + len(a) - 1 and toks(out)[("b", 0)] == fake_greedy(p2, 8)
 
 
+@pytest.mark.parametrize("bounded", [False, True])
+def test_a_batch_of_next_turns_each_resumes_from_its_own_snapshot(bounded):
+    """B conversations end their first turns in snapshots; their next turns arrive together and run as one batch, each resuming from
+    its own snapshot (a hit at its position) and continuing as it alone without the cache: a page pack, and a bounded paged pack."""
+    from conftest import FakeBounded
+    B = 3
+    new = lambda: FakeBounded(96, 4, seqs=B, spare=4 * B) if bounded else FakePages(seqs=B, spare=4 * B, max_len=120)   # 2 snapshots a turn
+    be = new()
+    e = Engine(be, Config(max_model_len=100, max_num_seqs=B))
+    t1 = [prompt(17 + i, i + 1) for i in range(B)]
+    for i, p in enumerate(t1):
+        e.add_request(("t1", i), p, P(max_tokens=6))
+    out1 = toks(run(e))
+    for i in range(B):   # other requests reuse the freed pages, so a turn resumes only through its snapshot
+        e.add_request(("other", i), prompt(9, 20 + i), P(max_tokens=6))
+    run(e)
+    t2 = [p + out1[(("t1", i), 0)] + [4, 5] for i, p in enumerate(t1)]
+    sizes, step = [], be.step
+    be.step = lambda w: (sizes.append(len(w)), step(w))[1]
+    for i, p in enumerate(t2):
+        e.add_request(i, p, P(max_tokens=6))
+    out = run(e)
+    st = {o.rid: o.stats for o in out if o.finished}
+    assert [toks(out)[(i, 0)] for i in range(B)] == [go(new(), [(p, P(max_tokens=6))], prefix_cache=False)[1][(0, 0)] for p in t2]
+    assert [st[i]["cached_tokens"] for i in range(B)] == [len(p) + 6 - 1 for p in t1] and B in sizes, (st, sizes)
+
+
 def test_forks_get_their_own_page_on_first_write():
     _, got, _ = go(FakePages(seqs=4), [(prompt(9), P(n=3, temperature=0.9, seed=4, max_tokens=7))], max_num_seqs=4)
     assert len({tuple(v) for v in got.values()}) > 1 and len(got) == 3
