@@ -435,3 +435,13 @@ def test_a_pair_opens_by_its_target_bucket_and_a_bucket_that_is_no_target_is_ref
         assert mo.backend.spec and mo.backend.bucket["id"] == "target.mock.K1.8w.256"
     with pytest.raises(P.PackError, match=f"no pair of target {alone} opens"):
         Model(pack, w, drafter=dw, sku="mock", trusted=(key.kid,), bucket=alone)
+
+
+def test_pack_check_proves_a_prefix_hit_continues_as_cold(tmp_path, key, mocklib, monkeypatch):
+    """A runtime that reads a sequence's cached prefix rows wrong passes every cold proof and fails the prefix-hit proof of each
+    target, at B=1 and at B = min(8, lanes), with the first differing run named."""
+    monkeypatch.setenv("GCK_MOCK_HIT_SKEW", "1")
+    pack, w, _ = day_one_pack(tmp_path, key, mocklib)
+    r = B.check(pack, w, trusted=(key.kid,), sku="mock")
+    hit = {f"target.mock.K1.{n}.256: a request that hits a cached prefix continues unlike it cold (B={b}, greedy)" for n in (2, 8) for b in (1, n)}
+    assert hit <= set(r["failures"]) and not any("16-token chunks" in f or "split" in f for f in r["failures"]), r
