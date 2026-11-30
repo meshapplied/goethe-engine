@@ -406,3 +406,85 @@ def test_host_sampler_parameters_and_logprobs(srv):
                               (dict(min_p=2), "invalid_parameter", "min_p")):
         st, r = call(base, "/v1/chat/completions", dict(dict(messages=msgs, max_tokens=2), **body))
         assert st == 400 and (r["error"]["code"], r["error"]["param"]) == (code, param), (body, r)
+
+
+def ref_server(step_s=0.0, monkeypatch=None, tok=None):
+    """A --ref server whose engine steps take step_s more (a model's prefill and decode time); tok replaces its tokenizer."""
+    import time
+    if tok is not None:
+        real = serve.build
+        monkeypatch.setattr(serve, "build", lambda a: (lambda e, _, c: (e, tok, c))(*real(a)))
+    httpd, s = serve.make_server(serve.parser().parse_args(["--ref", "--port", "0"]))
+    step = s.engine.step
+    s.engine.step = lambda: (time.sleep(step_s), step())[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd, s
+
+
+def test_the_chat_template_compiles_before_the_first_request(monkeypatch):
+    from goethe_engine.tokenizer import ByteTokenizer
+    seen = []
+
+    class Tok(ByteTokenizer):
+        def chat(self, messages, **kw):
+            seen.append(messages)
+            return super().chat(messages, **kw)
+    httpd, s = ref_server(monkeypatch=monkeypatch, tok=Tok())
+    assert len(seen) == 1
+    httpd.shutdown()
+    s.stop = True
+
+
+@pytest.mark.parametrize("step_s,with_token", [(0.05, True), (1.3, False)])
+def test_a_stream_opening_leaves_with_its_first_token(step_s, with_token):
+    """The status, headers and first events of a stream reach the client in the same segment as its first token (a relay that holds a
+    small segment until the last one is acknowledged then costs no round trip); without a token for a second the opening goes alone."""
+    import re
+    import socket
+    httpd, s = ref_server(step_s)
+    body = json.dumps(dict(messages=[{"role": "user", "content": "hi"}], max_tokens=2, temperature=0, stream=True)).encode()
+    c = socket.create_connection(httpd.server_address, timeout=30)
+    c.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body))
+    first = c.recv(1 << 16)
+    assert first.startswith(b"HTTP/1.1 200") and b'"role": "assistant"' in first and bool(re.search(rb'"content": "[^"]', first)) == with_token, first
+    c.close()
+    httpd.shutdown()
+    s.stop = True
+
+
+def test_a_kept_alive_stream_never_waits_on_delayed_acks():
+    """Token events of a stream on a reused connection leave as they are written (no Nagle: a delayed-ACK stall is 40 ms on loopback)."""
+    import http.client
+    import time
+    httpd, s = ref_server()
+    c = http.client.HTTPConnection(*httpd.server_address, timeout=30)
+    body = json.dumps(dict(prompt="hello", max_tokens=8, temperature=0, stream=True))
+    worst = []
+    for _ in range(4):
+        c.request("POST", "/v1/completions", body, {"Content-Type": "application/json"})
+        r, ts = c.getresponse(), []
+        while (line := r.readline()) and b"[DONE]" not in line:
+            ts.append(time.perf_counter())
+        r.read()
+        worst.append(max(b - a for a, b in zip(ts, ts[1:])))
+    assert min(worst[1:]) < 0.025, worst
+    httpd.shutdown()
+    s.stop = True
+
+
+def test_a_client_that_resets_its_connection_is_not_an_error(capfd):
+    """A client that resets a kept-alive connection between requests leaves no traceback in the server's log."""
+    import socket
+    import struct
+    import time
+    httpd, s = ref_server()
+    c = socket.create_connection(httpd.server_address, timeout=30)
+    body = json.dumps(dict(prompt="hi", max_tokens=1, temperature=0)).encode()
+    c.sendall(b"POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body))
+    assert c.recv(1 << 16).startswith(b"HTTP/1.1 200")
+    c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))   # close with a reset
+    c.close()
+    time.sleep(0.3)
+    httpd.shutdown()
+    s.stop = True
+    assert "Traceback" not in capfd.readouterr().err
