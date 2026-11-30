@@ -157,14 +157,14 @@ def test_pack_check_verifies_batched_spec_pass_and_fail(monkeypatch):
         )
 
         class FakeModel:
-            def __init__(self, pack, weights, *, drafter=None, B=1, numerics="invariant", **kw):
+            def __init__(self, pack, weights, *, drafter=None, B=1, numerics="invariant", bucket=None, **kw):
                 if numerics == "tolerance":
                     raise P.PackError("no tolerance")
                 is_spec = drafter is not None
-                b = (b4 if B > 1 else b1) if is_spec else b1
-                be = FakeBatchedSpecBackend(max_seqs=seqs if (is_spec and B > 1) else 1,
+                b = b4 if is_spec and bucket == b4["id"] else b1   # the loader picks the single pair; pack check opens the other by its target
+                be = FakeBatchedSpecBackend(max_seqs=seqs if b is b4 else 1,
                                             spec_width=4 if is_spec else 0,
-                                            corrupt_batch=corrupt_batch and is_spec and B > 1, corrupt_greedy=corrupt_greedy if is_spec else 0)
+                                            corrupt_batch=corrupt_batch and b is b4, corrupt_greedy=corrupt_greedy if is_spec else 0)
                 be.spec = is_spec
                 be.bucket = b
                 be.m = manifest

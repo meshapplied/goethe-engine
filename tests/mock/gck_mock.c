@@ -59,6 +59,7 @@ struct gc_handle {
   int64_t *rpos;
   seqent seqs[MAXSEQ];
   int policy_reject;                        /* the open policy said accept=rejection */
+  int bad;                                  /* it opened bucket GCK_MOCK_BAD_BUCKET: its pair's rows are wrong */
   int32_t buf[MAXSEQ][SPECCTX], sbuf[4][SPECCTX];   /* a pair's stream per slot (rows kept past release); sbuf: snapshot pages (GCK_MOCK_SPEC_STATE) */
   uint32_t nbuf[MAXSEQ], rounds, snb[4];
   double busy, idle, cost;   /* device timeline: busy until, seconds idle between steps, the cost of the step just run */
@@ -202,6 +203,7 @@ GC_API int gc_open(const gc_open_params *p, gc_handle **out) {
   gc_handle *h = calloc(1, sizeof *h);
   h->spec = spec;
   h->policy_reject = p->spec_policy && strstr(p->spec_policy, "accept=rejection");
+  for (uint32_t i = 0; i < p->n_buckets && getenv("GCK_MOCK_BAD_BUCKET"); i++) h->bad |= p->buckets[i] && !strcmp(p->buckets[i], getenv("GCK_MOCK_BAD_BUCKET"));
   h->nblk = p->pool_blocks ? p->pool_blocks : NBLK;
   h->tok = calloc(NBLK * BSZ, sizeof(int32_t));
   h->rpos = malloc(NBLK * BSZ * sizeof(int64_t));
@@ -314,6 +316,7 @@ static int spec_step(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
     uint64_t hh = 7;
     uint32_t n = h->nbuf[at];
     for (uint32_t p = 0; p < n; p++) hh = fold(hh, buf[p], p);
+    hh ^= h->bad;
     uint32_t k = (w->flags & GC_W_SPEC) ? 1 + (++h->rounds) % SPECW : 1;
     rounds += (w->flags & GC_W_SPEC) != 0;
     if (o->tokens_cap < r + k) { o->n_rows = r + k; return fail(h, GC_E_CAPACITY, "tokens_cap"); }

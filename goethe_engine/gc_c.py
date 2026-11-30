@@ -230,7 +230,7 @@ class GcBackend:
                  drafter_weights=None, policy=None, trusted=None, device=-1, state_pages=4,
                  numerics="invariant", act="auto", kv="auto", store=None, plen=None, price=None, allow_broken=False, bucket=None):
         """bucket: open exactly this manifest bucket id (verification: a batch bucket with its ladder, a stream bucket alone, a prefill
-        bucket beside the narrowest batch ladder of its contract) instead of selecting. store: the pack 4 blob store (P.open_store). plen: the prompt length the handle serves (picks among priced prefill buckets). state_pages: snapshot pages a page pack (no paged KV) or a bounded paged pack gets for its prefix cache."""
+        bucket beside the narrowest batch ladder of its contract; with drafter weights, the pair whose target it is) instead of selecting. store: the pack 4 blob store (P.open_store). plen: the prompt length the handle serves (picks among priced prefill buckets). state_pages: snapshot pages a page pack (no paged KV) or a bounded paged pack gets for its prefix cache."""
         if B is None:
             B = 1 if drafter_weights is not None else 8
         self.h = self.stage = None
@@ -284,7 +284,7 @@ class GcBackend:
                 # the pack's strategies in preference order (lanes == 1 first for B == 1, else narrowest fitting; manifest order on ties)
                 why = []
                 pre = getattr(want, "prefer", None)
-                pairs = sorted(P.spec_pairs(m, sku=sku, dev=dev, contract=contract, ctx=ctx, want=want),
+                pairs = sorted((p for p in P.spec_pairs(m, sku=sku, dev=dev, contract=contract, ctx=ctx, want=want) if bucket in (None, p[0]["id"])),
                                key=lambda p: (bool(pre and p[0].get("determinism") != pre), P.lanes(p[0])))
                 for t, d, pol, name in pairs:
                     try:
@@ -296,6 +296,7 @@ class GcBackend:
                     self.spec_name = name
                     got.update(ids=[t["id"], d["id"]], pol=pol, lad=[t], pf=None, fit=(pb, res))
                     return t, [t, d], t
+                P.need(bucket is None, f"no pair of target {bucket} opens: " + ("; ".join(why) or "the pack has none for this device"))
                 self.spec, self.spec_note = False, "speculative decoding off: " + ("; ".join(why) or "the pack has no pair for this device")
             if bucket is not None:
                 lad, pf = forced(m, dev, bucket)

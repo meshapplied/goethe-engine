@@ -203,7 +203,7 @@ pack built and signed with one key is re-signed with another without a rebuild. 
 
 Runs, on the visible device, the target of a signed pack alone, with or without speculative pairs: its runtime serves at least each
 batch bucket's `lanes` (its `max_seqs`) and, at invariant numerics, a concurrent seeded batch of a bucket's `lanes` samples what each
-sequence samples alone. Then it runs each speculative pair the loader serves (per numerics tier) at temperature 1 with seeds 1, 2
+sequence samples alone. Then it runs every speculative pair of the device's SKU (per numerics tier; the one the loader picks, then each other one opened by its target bucket) at temperature 1 with seeds 1, 2
 and 3, and greedy: a pair passes when its runtime serves exactly the target bucket's `lanes` (its `max_seqs`), greedy equals its target
 alone (one sequence and, for `lanes` > 1, a batch), each seed samples what its target alone
 samples and the seeds differ, each with every acceptance rule the handle serves per request (a rejection rule: sampling stays in the vocabulary and live, and its sampled tokens 2-3 over 4096 seeds are distributed as the target alone's by a
