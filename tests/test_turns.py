@@ -1,0 +1,88 @@
+"""TURNS rows against each family's own chat template (tests/turns.json: the template, bos, eos and the added tokens it writes, at the
+repo and revision it names). A turn the template renders reads back, through the row the vocabulary matches, as the reasoning, content
+and tool calls it was rendered from."""
+import json
+import os
+
+import pytest
+
+pytest.importorskip("transformers")
+FIX = json.load(open(os.path.join(os.path.dirname(__file__), "turns.json")))
+TOOLS = [dict(type="function", function=dict(name=n, description=n, parameters=dict(type="object", properties=dict(city=dict(type="string")))))
+         for n in ("weather", "time")]
+CALLS = [("weather", {"city": "Paris"}), ("time", {"city": "Rome", "utc": True})]
+R, C = "The user wants two cities.", "Checking both."
+
+
+def tokenizer(d, fam):
+    """A byte-level tokenizer (no merges) whose added tokens are the family's, under the family's template: the HFTokenizer of dir d."""
+    from tokenizers import AddedToken, Tokenizer, decoders, models, pre_tokenizers
+    from goethe_engine.tokenizer import HFTokenizer
+    f = FIX[fam]
+    t = Tokenizer(models.BPE({c: i for i, c in enumerate(pre_tokenizers.ByteLevel.alphabet())}, []))
+    t.pre_tokenizer, t.decoder = pre_tokenizers.ByteLevel(add_prefix_space=False), decoders.ByteLevel()
+    t.add_tokens([AddedToken(s, special=sp, normalized=False) for s, sp in f["added"].items()])
+    os.makedirs(d)
+    t.save(os.path.join(d, "tokenizer.json"))
+    json.dump(dict(tokenizer_class="PreTrainedTokenizerFast", chat_template=f["template"], bos_token=f["bos"], eos_token=f["eos"]),
+              open(os.path.join(d, "tokenizer_config.json"), "w"))
+    return HFTokenizer(d)
+
+
+def call(i, n, a, as_text):
+    return dict(id=f"call{i:05d}", type="function", function=dict(name=n, arguments=json.dumps(a) if as_text else a))
+
+
+# family, (reasoning, content, calls) of the assistant turn, the arguments as a JSON string (a template that concatenates them), and
+# lead: the reasoning the model writes after a generation prompt that opens it, where the template drops it from the rendered turn
+CASES = [("qwen3", (R, C, CALLS), False, False), ("qwen3", (R, C, []), False, False),
+         ("qwen2.5", (None, C, CALLS), False, False), ("qwen2.5", (None, C, []), False, False),
+         ("deepseek-r1", (R, C, CALLS), True, True), ("deepseek-r1", (R, C, []), True, True),
+         ("deepseek-v3", (None, None, CALLS), True, False), ("deepseek-v3", (None, C, []), True, False),
+         ("mistral", (None, None, CALLS), False, False), ("mistral", (None, C, []), False, False),
+         ("llama3", (None, C, []), False, False), ("gemma3", (None, C, []), False, False), ("internlm2", (None, C, []), False, False)]
+
+
+@pytest.mark.parametrize("fam,turn,as_text,lead", CASES, ids=[f"{c[0]}-{i}" for i, c in enumerate(CASES)])
+def test_a_turn_the_template_renders_reads_back_as_its_parts(tmp_path, fam, turn, as_text, lead):
+    from goethe_engine.tokenizer import Turn, kinds
+    tok = tokenizer(str(tmp_path / "tok"), fam)
+    r, c, cs = turn
+    tools = TOOLS if cs else None
+    user = [dict(role="user", content="Weather and time in Paris and Rome?")]
+    msg = dict(role="assistant", content=c, **({"reasoning_content": r} if r else {}),
+               **({"tool_calls": [call(i, n, a, as_text) for i, (n, a) in enumerate(cs)]} if cs else {}))
+    head = tok.chat(user, tools)
+    # the turn straight through the template (transformers drops a None content, which a template may test for: DeepSeek-V3's calls)
+    from transformers.utils.chat_template_utils import _compile_jinja_template
+    f = FIX[fam]
+    whole = tok.encode(_compile_jinja_template(f["template"]).render(messages=user + [msg], tools=tools, add_generation_prompt=False,
+                                                                     bos_token=f["bos"], eos_token=f["eos"]))
+    k = next((i for i, (x, y) in enumerate(zip(head, whole)) if x != y), len(head))
+    assert lead or k == len(head), "the template's turn extends its generation prompt"
+    out = (tok.encode(r + "\n</think>\n\n") if lead else []) + whole[k:]
+    t, parts = Turn(tok, tok.turn, head), []
+    for i in out:   # streamed one id at a time, as serve feeds it
+        parts += t.feed([i])
+    parts += t.feed([], True)
+    text = lambda kind: "".join(v for x, v in parts if x == kind).strip() or None
+    got = [(v["name"], json.loads(v["arguments"])) for x, v in parts if x == "tool"]
+    assert (text("reasoning"), text("content"), got) == (r, c, cs), parts
+    assert ("tool" in kinds(tok.turn)) == (fam not in ("llama3", "gemma3", "internlm2")), "tools are read only where a row reads calls"
+
+
+@pytest.mark.parametrize("fam,repo", [(k, v["repo"]) for k, v in FIX.items()])
+def test_each_family_matches_its_own_row(tmp_path, fam, repo):
+    """The first row whose markers the vocabulary holds is the family's: a more general row (ChatML) never shadows it; a vocabulary
+    holding no family's markers has no row."""
+    from goethe_engine.tokenizer import TURNS
+    FIX["none"] = dict(FIX[fam], added={})
+    try:
+        assert tokenizer(str(tmp_path / "none"), "none").turn is None
+    finally:
+        del FIX["none"]
+    tok = tokenizer(str(tmp_path / "tok"), fam)
+    want = {"qwen3": 1, "qwen2.5": 2, "deepseek-r1": 3, "deepseek-v3": 4, "mistral": 5, "llama3": 6, "gemma3": 7, "internlm2": 8}[fam]
+    one = lambda s: tok.t.convert_tokens_to_ids(s) not in (None, tok.t.unk_token_id)
+    held = [all(map(one, [*r.get("marks", ()), *(x for o, (_, c) in r["parts"].items() for x in (o, c) if x)])) for r in TURNS]
+    assert held.index(True) == want and set(tok.turn["parts"]) == {tok.t.convert_tokens_to_ids(o) for o in TURNS[want]["parts"]}, repo
