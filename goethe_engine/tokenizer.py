@@ -58,10 +58,37 @@ def template_messages(messages, fmt):
     return [dict(m, tool_calls=[text(c) for c in m["tool_calls"]]) if m.get("tool_calls") else m for m in messages]
 
 
+# One earlier tool call (and its result) every template that keeps tool history writes into the prompt; the user turn names nothing of it.
+HISTORY = [dict(role="user", content="Hi."),
+           dict(role="assistant", content="", tool_calls=[dict(id="call00000", type="function",   # nine alphanumerics: the strictest id a template checks
+                                                               function=dict(name="lookup_city", arguments={"city": "Paris", "days": 3}))]),
+           dict(role="tool", tool_call_id="call00000", content="sunny")]
+
+
+def keeps_history(render):
+    """True when render(HISTORY) (the prompt text) carries the earlier call: its name and, as a JSON object, its arguments. A template
+    that drops the call (one that writes it only when the turn's content is None, a key transformers 5 deletes) or refuses the
+    conversation does not. O(len(text)^2) over one short fixed prompt, once per tokenizer."""
+    f = HISTORY[1]["tool_calls"][0]["function"]
+    try:
+        text = render(HISTORY)
+    except (KeyError, AttributeError, TypeError, ValueError):
+        return False
+
+    def objects():
+        for i in (i for i, c in enumerate(text) if c == "{"):
+            try:
+                yield json.JSONDecoder().raw_decode(text, i)[0]
+            except ValueError:
+                pass
+    return f["name"] in text and f["arguments"] in objects()
+
+
 class ByteTokenizer:
     """Ids 0..255 are bytes; 256 is the end token."""
 
     vocab_size, eos_ids, turn = 257, (256,), None
+    tool_history = False   # its template writes no tool calls
 
     def encode(self, text):
         return list(text.encode())
@@ -106,6 +133,8 @@ class HFTokenizer:
                            for s in [*r.get("marks", ()), *(x for o, (_, c) in r["parts"].items() for x in (o, c) if x)])
         self.turn = next((dict(parts={tid(o): (k, c and tid(c)) for o, (k, c) in r["parts"].items()}, args=r.get("args"), call=r.get("call"),
                                text_args=r.get("text_args", False), edges=frozenset(self.t.get_added_vocab().values())) for r in TURNS if ok(r)), None)
+        # a request with earlier tool calls is refused (serve) where the template would drop them; this also compiles the template now
+        self.tool_history = keeps_history(lambda ms: self.decode(self.chat(ms)))
 
     def encode(self, text):
         return self.t.encode(text, add_special_tokens=False)

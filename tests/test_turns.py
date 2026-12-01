@@ -106,3 +106,26 @@ def test_earlier_tool_calls_reach_the_template_in_the_rows_form_and_read_back_as
     assert back(tok.encode(_compile_jinja_template(f["template"]).render(messages=own, tools=TOOLS, add_generation_prompt=True,
                                                                          bos_token=f["bos"], eos_token=f["eos"]))) == CALLS
     assert fam == "deepseek-v3" or back(tok.chat(ms, TOOLS)) == CALLS
+
+
+@pytest.mark.parametrize("fam", FIX)
+def test_a_template_that_drops_earlier_tool_calls_is_found_as_the_tokenizer_loads(tmp_path, monkeypatch, fam):
+    """The canonical earlier call, rendered through the family's own template on serve's path as the tokenizer loads, carries its
+    name and arguments, or the tokenizer keeps no tool history: DeepSeek-V3 (a call only where content is None, which transformers
+    drops), Gemma (refuses the tool turn) and InternLM2 (no call syntax) drop it."""
+    from goethe_engine.tokenizer import HFTokenizer
+    seen, chat = [], HFTokenizer.chat
+    monkeypatch.setattr(HFTokenizer, "chat", lambda self, ms, **kw: seen.append(ms) or chat(self, ms, **kw))
+    tok = tokenizer(str(tmp_path / "tok"), fam)
+    assert len(seen) == 1, "the template renders (and compiles) as the tokenizer loads, not in the first request"
+    assert tok.tool_history == (fam not in ("deepseek-v3", "gemma3", "internlm2"))
+
+
+def test_a_planted_template_keeps_tool_history_only_when_it_writes_the_calls_name_and_arguments(tmp_path):
+    loop = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}{% for c in m.tool_calls or [] %}X{% endfor %}<|im_end|>\n{% endfor %}"
+    for i, call_text in enumerate(("", "{{ c.function.name }}", "{{ c.function.name }}{{ c.function.arguments | tojson }}")):
+        FIX["planted"] = dict(FIX["qwen2.5"], template=loop.replace("X", call_text))
+        try:
+            assert tokenizer(str(tmp_path / f"planted{i}"), "planted").tool_history is (i == 2), call_text
+        finally:
+            del FIX["planted"]
