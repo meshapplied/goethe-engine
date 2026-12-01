@@ -57,13 +57,15 @@ ABI and the GPU before it loads anything, and refuses the pack if any check fail
 ### `serve`
 
 Serves a pack with its weights, or `--ref` for the CPU reference model. Listens on 127.0.0.1:30000. Needs `[serve]`.
-Exit 1: pack refused, or `--pack`/`--weights` missing without `--ref`.
+Exit 1: pack or flag refused, or `--pack`/`--weights` missing without `--ref`.
 
 - `--pack FILE`, `--weights PATH...` (target, then a drafter; a media model: projector, then text model), `--overlay FILE` (repeatable), `--store DIR`
   (pack 4 blob store, default `$GOETHE_BLOB_STORE`), `--index DIR` (the signed pack index, `index.json` and `index.sig`: its entry's
   spec cell stands in where the pack has no pack check record), `--tokenizer DIR`, `--instruction TEXT` (media models), `--device N`
 - `--host H`, `--port P`, `--api-key K`, `--served-model-name S`, `--context-length N`, `--max-running-requests N`
 - `--numerics TIER` (below), `--act auto|a8|a16`, `--kv auto|f16|fp8`
+- `--kv-pool-tokens N`: the KV pool holds N tokens instead of filling the device's free memory; needs a `--context-length` of at most
+  N (one request at the served context), refused when it does not fit the free memory or the pack keeps no paged pool
 - `--ref`, `--ref-type decoder|embedding|encoder-decoder`
 
     goethe-engine serve --pack model.gcpack --weights model.gguf --numerics invariant

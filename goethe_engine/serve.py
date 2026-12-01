@@ -19,6 +19,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import numerics_kw as NK, pack as P_
+from .errors import EngineError, InvalidParameter, Refused
 from .tokenizer import ByteTokenizer, HFTokenizer, Turn, kinds
 
 MAX_BODY = 8 << 20
@@ -208,7 +209,6 @@ def sampling(body, srv, plen, chat=False):
     req = dict(temperature=body.get("temperature", 1.0), top_p=body.get("top_p"), top_k=body.get("top_k"), seed=body.get("seed"),
                max_tokens=srv.ctx if mt is None else mt, n=body.get("n"), logprobs=lp,
                **{k: body.get(k) for k in ("min_p", "repetition_penalty", "presence_penalty", "frequency_penalty", "logit_bias")})
-    from .errors import EngineError
     from .sampling import from_request
     try:
         return from_request(checked("generate", req, srv))
@@ -219,7 +219,6 @@ def sampling(body, srv, plen, chat=False):
 def checked(task, req, srv):
     """params.check against the served pack's bucket (the one mechanism of api.Model), as an HTTP 400 with the error code."""
     from . import params
-    from .errors import EngineError
     try:
         return params.check(task, req, getattr(getattr(srv.engine, "be", None) or getattr(srv.engine, "backend", None), "bucket", None))
     except EngineError as e:
@@ -867,6 +866,12 @@ def build(args):
     """(engine, tokenizer, ctx) from the CLI args: a pack backend, or the CPU reference model with --ref."""
     from . import registry
     from .scheduler import Config
+    pool = args.kv_pool_tokens   # a pack's KV pool, checked before anything loads: it holds one request at the served context
+    if pool is not None and args.ref:
+        raise InvalidParameter("--kv-pool-tokens sizes a pack's KV pool; the reference model's is fixed", "kv_pool_tokens")
+    if pool is not None and not (args.context_length and pool >= args.context_length):
+        raise InvalidParameter(f"--kv-pool-tokens {pool} needs a --context-length of at most {pool}: the pool holds one request at the served context",
+                               "kv_pool_tokens")
     if args.ref and args.ref_type == "encoder-decoder":
         from .seq2seq import RefSeq2Seq, RefSeq2SeqBackend
         tok, ctx = ByteTokenizer(), args.context_length or 64
@@ -896,7 +901,7 @@ def build(args):
         mo = api.Model([args.pack] + list(args.overlay or []), args.weights if media else args.weights[0],
                        drafter=args.weights[1] if len(args.weights) > 1 and not media else None,
                        device=args.device, store=args.store, B=args.max_running_requests or 8, numerics=args.numerics, act=args.act, index=args.index,
-                       kv=args.kv, config=dict(max_num_seqs=args.max_running_requests, max_model_len=args.context_length,
+                       kv=args.kv, pool_tokens=pool, config=dict(max_num_seqs=args.max_running_requests, max_model_len=args.context_length,
                                                kv_dtype=None if args.kv == "auto" else args.kv))
         if mo.type == "media":                   # the library tokenizes; the text model GGUF carries the template and the pieces
             return mo.runner, None, args.context_length or mo.backend.bucket["maxctx"]
@@ -932,6 +937,8 @@ def parser():
                          "activations); tolerance: deterministic until a tolerance bucket exists; old names exact | deterministic warn")
     ap.add_argument("--act", choices=("auto", "a8", "a16"), default="auto", help="activation precision of deterministic buckets")
     ap.add_argument("--kv", choices=("auto", "f16", "fp8"), default="auto", help="KV cache dtype (auto: f16 when the pack has it, else fp8)")
+    ap.add_argument("--kv-pool-tokens", type=int, metavar="N", help="KV pool size in tokens instead of all free device memory (a pack's "
+                                                                    "paged pool; at least --context-length, which it needs)")
     ap.add_argument("--ref", action="store_true", help="CPU reference model (dev, tests)")
     ap.add_argument("--ref-type", choices=("decoder", "embedding", "encoder-decoder"), default="decoder", help="model type of the --ref model")
     ap.add_argument("--overlay", action="append", metavar="FILE", help="signed overlay of the pack (more arches, formats): repeatable")
@@ -954,12 +961,11 @@ def make_server(args):
 
 
 def main(argv):
-    from .pack import PackError
     args = parser().parse_args(argv)
     try:
         httpd, s = make_server(args)
-    except PackError as e:
-        sys.exit(f"goethe-engine: pack REFUSED: {e}")
+    except EngineError as e:   # the pack, the device or a flag refuses: one line, never a traceback
+        sys.exit(f"goethe-engine: {'pack ' if isinstance(e, Refused) else ''}REFUSED: {e}")
     print(f"goethe-engine serving {s.name} on http://{args.host}:{httpd.server_address[1]}", file=sys.stderr, flush=True)
     try:
         httpd.serve_forever()
