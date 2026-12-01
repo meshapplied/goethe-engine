@@ -161,6 +161,32 @@ def test_serve_opens_the_pack_with_its_index_and_concurrency_pin(tmp_path, monke
     assert (got["index"], got["drafter"], got["config"]["max_num_seqs"]) == (str(tmp_path), "d", 8), got
 
 
+def test_a_kv_pool_in_tokens_reaches_the_pack_or_is_refused_before_it_loads(monkeypatch):
+    """--kv-pool-tokens goes to the pack's open; one below the served context, without --context-length, or on the reference model
+    is refused (invalid_parameter, one line on exit) before anything loads."""
+    from goethe_engine import api, registry
+    from goethe_engine.errors import InvalidParameter
+    got = {}
+    def opened(pack, weights, **kw):
+        got.update(kw)
+        raise SystemExit("opened")
+    monkeypatch.setattr(api, "Model", opened)
+    monkeypatch.setattr(registry, "pack_type", lambda p: "decoder")
+    pack = ["--pack", "p", "--weights", "w", "--kv-pool-tokens"]
+    with pytest.raises(SystemExit, match="opened"):
+        serve.build(serve.parser().parse_args(pack + ["9000", "--context-length", "8192"]))
+    assert got["pool_tokens"] == 9000
+    got.clear()
+    for a, why in ((pack + ["9000"], "needs a --context-length of at most 9000"), (pack + ["8000", "--context-length", "8192"], "at most 8000"),
+                   (["--ref", "--kv-pool-tokens", "64", "--context-length", "64"], "reference model")):
+        with pytest.raises(InvalidParameter, match=why) as e:
+            serve.build(serve.parser().parse_args(a))
+        assert e.value.code == "invalid_parameter" and e.value.param == "kv_pool_tokens"
+    with pytest.raises(SystemExit, match="^goethe-engine: REFUSED: --kv-pool-tokens 9000 needs"):
+        serve.main(pack + ["9000"])
+    assert not got, "refused before the pack opens"
+
+
 def test_hf_chat_accepts_a_mapping_result():
     """transformers 5 returns {"input_ids": [...], ...} from apply_chat_template, older versions a list."""
     from goethe_engine.tokenizer import HFTokenizer

@@ -227,20 +227,21 @@ def forced(m, dev, bid):
 
 
 class GcBackend:
-    def __init__(self, pack, weights, *, B=None, ctx=None, contract=None, sku=None, pool_blocks=None,
+    def __init__(self, pack, weights, *, B=None, ctx=None, contract=None, sku=None, pool_blocks=None, pool_tokens=None,
                  drafter_weights=None, policy=None, trusted=None, device=-1, state_pages=4,
                  numerics="invariant", act="auto", kv="auto", store=None, plen=None, price=None, allow_broken=False, bucket=None,
                  seqs=None, index=None, cells=True):
         """bucket: open exactly this manifest bucket id (verification: a batch bucket with its ladder, a stream bucket alone, a prefill
         bucket beside the narrowest batch ladder of its contract; with drafter weights, the pair whose target it is) instead of selecting. store: the pack 4 blob store (P.open_store). plen: the prompt length the handle serves (picks among priced prefill buckets). state_pages: snapshot pages a page pack (no paged KV) or a bounded paged pack gets for its prefix cache.
-        seqs: the concurrency the caller pins (its max_num_seqs; None: the pair's lanes). index: a directory with a signed pack index
+        seqs: the concurrency the caller pins (its max_num_seqs; None: the pair's lanes). pool_tokens: the KV pool pinned in tokens (serve
+        --kv-pool-tokens) instead of the largest that fits; refused where it does not fit (pack.fit). index: a directory with a signed pack index
         (index.json, index.sig). A pair's spec cell (pack check's record beside the pack, else the index entry of this manifest and arch)
         opens its target alone instead where it measured the pair slower at that concurrency, and turns its rounds off per step where it
         measured them slower; cells=False reads none (pack check's own handles)."""
         if B is None:
             B = 1 if drafter_weights is not None else 8
         self.h = self.stage = None
-        self.note, self.launch_ws, failed = None, 0, []
+        self.note, self.launch_ws, self.pool_tokens, failed = None, 0, pool_tokens, []
         self.stage = P.stage(pack, trusted=trusted, defer=True, store=store)
         self.cells = (pack, index, trusted) if cells else None
         try:
@@ -317,7 +318,7 @@ class GcBackend:
                 for t, d, pol, name in pairs:
                     try:
                         P.need(B <= P.lanes(t), f"the pair serves {P.lanes(t)} stream(s), {B} lanes asked")
-                        pb, res = P.fit([t, d], state_pages, free, pool_blocks, self.launch_ws + P.overhead(m, t["sku"]), t["id"])
+                        pb, res = P.fit([t, d], state_pages, free, pool_blocks, self.launch_ws + P.overhead(m, t["sku"]), t["id"], tokens=self.pool_tokens)
                     except P.PackError as e:
                         why.append(f"{name}: {e}")
                         continue
@@ -340,7 +341,7 @@ class GcBackend:
                     self.spec, self.spec_note = False, "speculative decoding off: " + ("; ".join(why) or "the pack has no pair for this device")
             if bucket is not None:
                 lad, pf = forced(m, dev, bucket)
-                P.fit(lad + ([pf] if pf else []), state_pages, free, pool_blocks, self.launch_ws + P.overhead(m, lad[0]["sku"]), lad[0]["id"])
+                P.fit(lad + ([pf] if pf else []), state_pages, free, pool_blocks, self.launch_ws + P.overhead(m, lad[0]["sku"]), lad[0]["id"], tokens=self.pool_tokens)
                 load = lad + ([pf] if pf else [])
                 got.update(ids=[x["id"] for x in load], pol=None, lad=lad, pf=pf)
                 return (pf or lad[-1]), load, lad[-1]
@@ -356,7 +357,7 @@ class GcBackend:
                 return b, P.ladder(m, b), P.prefill(m, b, plen)   # prefill: a prompt chunk of W tokens a launch (ignored on a paged pack)
             # the requested batch, then the narrower batch buckets: the widest whose weights, slots, pool and scratch fit is opened
             widths = [B] + sorted({x["ncol"] for x in m["buckets"] if x["batch"] and x["role"] == "target" and 1 < x["ncol"] < B}, reverse=True)
-            b, lad, pf = P.open_fit(at, m, ctx, lambda bl: P.fit(bl, state_pages, free, pool_blocks, self.launch_ws + P.overhead(m, bl[0]["sku"]), bl[0]["id"]), widths)
+            b, lad, pf = P.open_fit(at, m, ctx, lambda bl: P.fit(bl, state_pages, free, pool_blocks, self.launch_ws + P.overhead(m, bl[0]["sku"]), bl[0]["id"], tokens=self.pool_tokens), widths)
             load = lad + ([pf] if pf else [])
             got.update(ids=[x["id"] for x in load], pol=None, lad=lad, pf=pf)
             return b, load, lad[-1]
@@ -374,7 +375,7 @@ class GcBackend:
         if self.spec:
             pool_blocks, self.resident = got["fit"]
         else:   # weights, slots and the smallest pool must fit the device; no pool_blocks: the largest that fits
-            pool_blocks, self.resident = P.fit(lad + ([pf] if pf else []), state_pages, free, pool_blocks, self.launch_ws + P.overhead(m, b["sku"]), b["id"])
+            pool_blocks, self.resident = P.fit(lad + ([pf] if pf else []), state_pages, free, pool_blocks, self.launch_ws + P.overhead(m, b["sku"]), b["id"], tokens=self.pool_tokens)
         libpath = br.lib
         self.L = bind(libpath)
         paths = ws + ([None] + dws if self.spec and dws else [])     # groups: the target's files, a NULL, a drafter's (the runtime finds tensors by name)
