@@ -6,7 +6,8 @@ import re
 
 # Turn formats, one row per model family, each read from the family's own chat template (tests/turns.json names repo and revision):
 # opening marker -> (part, closing marker; None: until the next marker), the call's arguments key, and where a call is not a JSON object
-# {name, arguments key} (or a list of them) its form, a regex with groups name and args (a JSON object); marks: more markers of the family.
+# {name, arguments key} (or a list of them) its form, a regex with groups name and args (a JSON object); marks: more markers of the family;
+# text_args: the template writes a call's arguments as given, so earlier calls reach it as JSON text, not as the object serve parsed.
 # A vocabulary holding every marker of a row as one token reads its output by the first such row; text outside every part is content.
 # A row without a tool part reads no calls: serve refuses tools for it.
 _THINK = {"<think>": ("reasoning", "</think>")}
@@ -19,8 +20,8 @@ TURNS = (dict(parts={"<|message_model|>": ("head", None), "<|content_thinking|>"
                      "<|content_text|>": ("content", "<|end_message|>"), "<|content_invoke_tool_json|>": ("tool", "<|end_message|>")}, args="args"),
          dict(parts={**_THINK, **_QWEN}, args="arguments"),                                       # Qwen3
          dict(parts=_QWEN, args="arguments"),                                                    # Qwen2.5
-         dict(parts={**_THINK, **_DS}, args="args", call=_DS_CALL),                              # DeepSeek-R1
-         dict(parts=_DS, args="args", call=_DS_CALL),                                            # DeepSeek-V3
+         dict(parts={**_THINK, **_DS}, args="args", call=_DS_CALL, text_args=True),              # DeepSeek-R1
+         dict(parts=_DS, args="args", call=_DS_CALL, text_args=True),                            # DeepSeek-V3
          dict(parts={"[TOOL_CALLS]": ("tool", None)}, args="arguments", marks=("[INST]", "[/INST]")),   # Mistral, Mixtral (v3 vocabulary)
          dict(parts={}, marks=("<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>")),        # Llama 3: calls are bare JSON, not read
          dict(parts={}, marks=("<start_of_turn>", "<end_of_turn>")),                              # Gemma
@@ -46,6 +47,15 @@ def calls(text, args, form=None):
         return None
     ok = js and all(isinstance(j, dict) and isinstance(j.get("name"), str) and isinstance(j.get(args, {}), dict) for j in js)
     return [dict(name=j["name"], arguments=json.dumps(j.get(args, {}), ensure_ascii=False)) for j in js] if ok else None
+
+
+def template_messages(messages, fmt):
+    """messages with each earlier tool call's arguments in the form the turn format's template takes: JSON text where it says
+    text_args, else the object serve parsed. O(calls)."""
+    if not (fmt or {}).get("text_args"):
+        return messages
+    text = lambda c: dict(c, function=dict(c["function"], arguments=json.dumps(c["function"]["arguments"], ensure_ascii=False)))
+    return [dict(m, tool_calls=[text(c) for c in m["tool_calls"]]) if m.get("tool_calls") else m for m in messages]
 
 
 class ByteTokenizer:
@@ -95,7 +105,7 @@ class HFTokenizer:
         ok = lambda r: all(isinstance(tid(s), int) and tid(s) != self.t.unk_token_id
                            for s in [*r.get("marks", ()), *(x for o, (_, c) in r["parts"].items() for x in (o, c) if x)])
         self.turn = next((dict(parts={tid(o): (k, c and tid(c)) for o, (k, c) in r["parts"].items()}, args=r.get("args"), call=r.get("call"),
-                               edges=frozenset(self.t.get_added_vocab().values())) for r in TURNS if ok(r)), None)
+                               text_args=r.get("text_args", False), edges=frozenset(self.t.get_added_vocab().values())) for r in TURNS if ok(r)), None)
 
     def encode(self, text):
         return self.t.encode(text, add_special_tokens=False)
@@ -109,7 +119,7 @@ class HFTokenizer:
             raise ValueError("the tokenizer has no chat template: use /v1/completions")
         from jinja2 import TemplateError
         try:
-            r = self.t.apply_chat_template(messages, tools=tools, add_generation_prompt=True, tokenize=True, **kw)
+            r = self.t.apply_chat_template(template_messages(messages, self.turn), tools=tools, add_generation_prompt=True, tokenize=True, **kw)
         except TemplateError as e:
             raise ValueError(f"the chat template refused the request: {e}")
         return list(r["input_ids"] if hasattr(r, "keys") else r)   # transformers 5 returns a mapping
