@@ -107,7 +107,8 @@ Writes `index.json` and `index.sig` into `--out` for the signed packs given with
 With `--index F --sig F` (the current index) its entries for other pack files are kept, after it verifies, except those of each
 `--drop F` pack, and `--serial` must be above its own. A paired target is listed only on the arches its pack check passed and ran every pair of that variant on, no variant on an arch
 whose pack check failed, and a variant only when its sources pin a revision; an entry carries its variant's `max_ctx` and `lanes`
-(`pack plan`) and, when pack check measured one on that arch, its widest TTFT, decode and shared-prefix cells (`ttft`, `decode`, `prefix`); what is left out is named in the output (`left_out`), and a pack with nothing to list is refused. The index is verified before anything is written. Exit 1: a pack older than abi minor 2, weights without sha256, files of two
+(`pack plan`) and, when pack check measured one on that arch (with cells), its widest TTFT, decode and shared-prefix cells (`ttft`, `decode`, `prefix`), else
+none and the entry is listed all the same; what is left out is named in the output (`left_out`), and a pack with nothing to list is refused. The index is verified before anything is written. Exit 1: a pack older than abi minor 2, weights without sha256, files of two
 formats in one variant, a current index that does not verify, a serial not above it.
 
 - `--pack F` (repeatable), `--serial N`, `--expires YYYY-MM-DDTHH:MM:SSZ`, `--key PEM`, `--out DIR` (all required), `--index F --sig F`
@@ -222,7 +223,8 @@ as a cold one, greedy and with each seed, and that the turn hit a snapshot at al
 `spec_caps.round_step` has its sampled rounds chained, so the seed check proves those too. From pack ABI minor 5 each checked target
 bucket's declarations are claims too: every `invariant_over` value is proved on a handle of that bucket (`batch` by the batch check,
 `chunk` by the chunk and split checks, `restore` by the restored turn, for a target alone through its prefix cache, `chained_rounds` by
-the seed check), and `spec_caps.max_beam` above 1, `checkpoints` `block`, or `checkpoints` `turn` without a restore proof fail. For
+the seed check), and `spec_caps.max_beam` above 1, `checkpoints` `block`, or `checkpoints` `turn` without a restore proof fail. Every check above always runs; the cells below run only with `--cells`
+(default `--no-cells`, so the proofs fit one session and the cells are measured in their own). With `--cells`, for
 each target bucket alone with `lanes` B > 1 it measures, and never fails on, a TTFT cell: B new prompts admitted in one step against
 B single prefills, recorded as `ttft` per bucket (`lanes`, `serial_ms`, `batch_ms` and `gain`, their ratio); for those and each pair
 bucket with `lanes` B > 1, a decode cell: the greedy decode tokens/s of B requests together against one request's on the same handle,
@@ -231,8 +233,9 @@ those whose handle keeps a prefix cache, a shared-prefix cell: B prompts behind 
 against the same prompts without the cache, recorded as `prefix` per bucket (`lanes`, `cold_ms`, `hit_ms`, `gain`, their ratio, and
 `shared`, the fewest cached tokens any of the B hit). For each pair that serves exact acceptance it measures a spec cell: the greedy
 decode tokens/s at each batch size b (powers of two up to `lanes`, and `lanes`) with its speculative rounds and without them on the
-same handle, recorded as `spec` per bucket (`b`, `on_tok_s`, `off_tok_s`), and proves that the decode without rounds equals its
-target alone's (greedy and each seed). A pair's cell comes from a passing record, else from the signed index entry of its manifest and
+same handle, recorded as `spec` per bucket (`b`, `on_tok_s`, `off_tok_s`). For each such pair, with or without `--cells`, it proves that the
+decode without rounds equals its target alone's (greedy and each seed). A record says `cells` true or false; one without cells
+carries no `ttft`, `decode`, `prefix` or `spec`. A pair's cell comes from a passing record, else from the signed index entry of its manifest and
 arch (the index `serve` is given). At open, where the cell measured the pair slower without rounds at the concurrency served (the
 caller's pin of running requests, else the pair's lanes; each size by the smallest measured b at or above it), the engine opens its target alone
 instead; an opened pair runs no round in a step whose number of active sequences the cell measured faster without them. Every path
@@ -242,12 +245,13 @@ sampler over the same logits; a passing record lists its buckets as `sampled`, a
 `seed`) only on those (elsewhere it refuses the parameter, `unsupported_parameter`). Records
 the result per arch in `FILE.check.json`, bound to the manifest's sha256 (a run on another arch's device adds that arch). `index build`
 lists a paired target (from minor 5 any target) only on arches with a passing record, and no variant on an arch whose record failed.
-Prints `{"pairs", "targets", "failures", "proved"}` (`proved`: per bucket the `invariant_over` values whose proof passed); exit 1 when
+Prints `{"pairs", "targets", "failures", "proved", "cells"}` (`proved`: per bucket the `invariant_over` values whose proof passed); exit 1 when
 a check fails.
 
-- `FILE`, `--weights TARGET DRAFTER` (required; `--weights TARGET` for a pack without speculative pairs), `--sku S`
+- `FILE`, `--weights TARGET DRAFTER` (required; `--weights TARGET` for a pack without speculative pairs), `--sku S`, `--cells`
+  or `--no-cells` (default)
 
-    goethe-engine pack check model.gcpack --weights ./model ./model/mtp.safetensors
+    goethe-engine pack check model.gcpack --weights ./model ./model/mtp.safetensors --cells
 ### Numerics tiers
 
 `--numerics` on `serve`, `pack verify` and `pack need` (default `invariant`). A tier picks the buckets whose measured contract matches.

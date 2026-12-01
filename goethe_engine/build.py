@@ -130,8 +130,8 @@ def chi2_two_sample(a, b):
     return chi2_sf(x, len(set(ca) | set(cb)) - 1)
 
 
-def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS):
-    """{arch, pairs, targets, failures, proved} on this device, each a claim the pack makes proved by running it. Any pack (drafter None: one
+def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS, cells=False):
+    """{arch, pairs, targets, failures, proved, cells} on this device, each a claim the pack makes proved by running it. Any pack (drafter None: one
     without pairs): its target alone runs on a runtime that serves at least each batch bucket's lanes (max_seqs), and at invariant numerics
     a concurrent seeded batch of a bucket's lanes samples what each sequence alone samples and a prompt continues the same whole and
     chunked; targets lists the target buckets so checked. Every speculative pair of the device's SKU at each numerics (the one the loader
@@ -146,7 +146,8 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
     1.4) is checked on that one handle. Rejection samples from the target's distribution rather than its transcript, so its sampled
     rounds are checked for staying in vocabulary and for live, non-degenerate sampling instead of an exact seeded match, and its sampled tokens 2 and 3 (the first the pair verifies: token 1 is the target's own) over `draws` seeds are
     tested against the target alone's over as many other seeds by a two-sample chi-square (refused below p 0.01; chi2 records N and p per
-    pair). Each target bucket alone with lanes B > 1 has a TTFT cell, a measurement and never a failure: B new prompts admitted together
+    pair). The cells below run only with cells (cells records whether they ran; without them the record has no ttft, decode, prefix or
+    spec, and every proof above and below still runs). Each target bucket alone with lanes B > 1 has a TTFT cell, a measurement and never a failure: B new prompts admitted together
     (one step) against B single prefills (ttft records per bucket lanes B, serial_ms for the B singles, batch_ms for the step, and gain
     serial_ms / batch_ms: about 1 where the runtime serializes prefill, up to B where it batches). Each of those, and each pair bucket with
     lanes B > 1, also has a decode cell, a measurement and never a failure: the aggregate greedy decode tokens/s of B requests against one
@@ -166,7 +167,7 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
     _check_transcribe."""
     from .registry import pack_type
     with handles(pack, weights, trusted, sku) as model:
-        return _check_transcribe(model, n) if pack_type(pack) == "encoder-decoder" else _check(model, drafter, n, draws)
+        return _check_transcribe(model, n) if pack_type(pack) == "encoder-decoder" else _check(model, drafter, n, draws, cells)
 
 
 @contextmanager
@@ -248,7 +249,7 @@ def _check_transcribe(model, n):
     return dict(arch=arch, pairs=[], targets=targets, failures=failures, proved={}, **({} if failures else {"sampled": targets}))
 
 
-def _check(model, drafter, n, draws):
+def _check(model, drafter, n, draws, cells):
     pairs, targets, failures, arch, chi2, ttft, decode, prefix, spec = [], [], [], None, {}, {}, {}, {}, {}
     proof, chunked, by = {}, {}, {}   # bucket id -> {invariant_over value: passed}; -> (prompt, {split: its continuation}); -> bucket
     def runs(mo, prompt, seeds=SEEDS, accept=None):
@@ -288,7 +289,7 @@ def _check(model, drafter, n, draws):
         one = lanes * min(first_tokens(mo, [new()])[0] for _ in range(TTFT_REPS))
         return one, min(first_tokens(mo, [new() for _ in range(lanes)])[0] for _ in range(TTFT_REPS))
     def share(mo, bid, lanes):   # the shared-prefix cell of a handle with a prefix cache: lanes prompts behind one cached prefix in one
-        if not mo.runner.cfg.prefix_cache:   # step, against the same prompts on a fresh runner without the cache, TTFT_REPS each
+        if not cells or not mo.runner.cfg.prefix_cache:   # step, against the same prompts on a fresh runner without the cache, TTFT_REPS each
             return
         v, g, c = mo.backend.vocab_size - 2, mo.backend.geometry, iter(range(1 << 30))
         k = max(2, min(256, mo.backend.max_len // 2, (g.num_blocks // lanes - 1) * g.block_size))
@@ -338,17 +339,21 @@ def _check(model, drafter, n, draws):
             best = max(best, toks / max(time.perf_counter() - t, 1e-9))
         return best
     def cell(mo, bid, lanes):   # the decode cell of a handle that serves lanes > 1
+        if not cells:
+            return
         try:
             one, both = rate(mo, 1), rate(mo, lanes)
         except RuntimeError as e:
             failures.append(f"{bid}: a decode request fails: {e}")
         else:
             decode[bid] = dict(lanes=lanes, gain=round(both / one, 3), one_tok_s=round(one, 1), batch_tok_s=round(both, 1))
-    def rounds(mo, bid, lanes):   # the spec cell of a pair handle that serves exact acceptance: greedy decode tok/s at each batch size b
-        bs = sorted({1 << i for i in range(lanes.bit_length()) if 1 << i < lanes} | {lanes})   # (powers of two, lanes) with rounds and
-        on, off = mo.with_config(dict(spec_off=frozenset())), mo.with_config(dict(spec_off=frozenset(range(1, lanes + 1))))   # without
-        try:   # them on the same handle, and the decode without them, greedy and each seed, compared with the target alone's below
+    def rounds(mo, bid, lanes):   # a pair handle that serves exact acceptance: its decode without rounds, greedy and each seed, compared
+        off = mo.with_config(dict(spec_off=frozenset(range(1, lanes + 1))))   # with the target alone's below; with cells its spec cell
+        try:   # too: greedy decode tok/s at each batch size b (powers of two up to lanes, and lanes) with its rounds and without them
             plain[bid] = runs(off, list(range(1, 9)), (None,) + SEEDS)
+            if not cells:
+                return
+            bs, on = sorted({1 << i for i in range(lanes.bit_length()) if 1 << i < lanes} | {lanes}), mo.with_config(dict(spec_off=frozenset()))
             r = [(rate(on, k), rate(off, k)) for k in bs]
         except RuntimeError as e:
             failures.append(f"{bid}: a decode with or without speculative rounds fails: {e}")
@@ -529,7 +534,7 @@ def _check(model, drafter, n, draws):
                         elif got != alone:
                             i = [g == r for g, r in zip(got, alone)].index(False)
                             failures.append(f"{t['id']}: a sequence sampled in a batch of {len(items)} differs from it alone (item {i}, seed {items[i][1]}): not batch invariant")
-                    if mo.backend.max_seqs >= P.lanes(t) > 1:   # ponytail: batched pairs get no TTFT cell yet (no mock runtime serves one)
+                    if cells and mo.backend.max_seqs >= P.lanes(t) > 1:   # ponytail: batched pairs get no TTFT cell yet (no mock runtime serves one)
                         try:
                             one, both = gain(mo, P.lanes(t))
                         except RuntimeError as e:
@@ -634,7 +639,7 @@ def _check(model, drafter, n, draws):
             failures.append(f"{bid}: declares {', '.join(miss)}, which no pack check proof ran for on this device")
     P.need(targets, "this device serves none of the pack's target buckets: nothing to check")
     P.need(pairs or drafter is None, "this device serves none of the pack's speculative pairs: nothing to check")
-    return dict(arch=arch, pairs=pairs, targets=targets, failures=list(dict.fromkeys(failures)), proved={k: sorted(x for x, ok in v.items() if ok) for k, v in sorted(proof.items())},
+    return dict(arch=arch, pairs=pairs, targets=targets, failures=list(dict.fromkeys(failures)), proved={k: sorted(x for x, ok in v.items() if ok) for k, v in sorted(proof.items())}, cells=cells,
                 **({"chi2": chi2} if chi2 else {}), **({"ttft": ttft} if ttft else {}), **({"decode": decode} if decode else {}),
                 **({"prefix": prefix} if prefix else {}), **({"spec": spec} if spec else {}))
 

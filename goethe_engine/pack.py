@@ -1307,12 +1307,12 @@ check runs the signed pack's target alone with --weights TARGET (and every specu
 bucket, with --weights TARGET DRAFTER) and records in PACK.check.json, per arch, the targets and pairs it checked and their failures: the runtime serves at least each
 batch bucket's lanes, at invariant numerics a batch samples what each sequence alone samples and a prefill in 16-token chunks, split
 before its last token and split at its last block boundary continues as a whole one, and on a handle with a prefix cache a request
-that hits a cached prefix continues as it cold (greedy and each seed, at B=1 and B = min(8, lanes)) (and, measured and never a failure, B new prompts in one step against B single prefills: ttft {bucket: {lanes, gain, serial_ms, batch_ms}},
+that hits a cached prefix continues as it cold (greedy and each seed, at B=1 and B = min(8, lanes)) (and, with --cells only, measured and never a failure, B new prompts in one step against B single prefills: ttft {bucket: {lanes, gain, serial_ms, batch_ms}},
 and B requests decoding together against one, on that bucket's handle and on a pair's with lanes B > 1: decode {bucket: {lanes, gain,
 one_tok_s, batch_tok_s}}, and where that handle keeps a prefix cache B prompts behind one cached prefix against the same prompts without
 it: prefix {bucket: {lanes, gain, cold_ms, hit_ms, shared}}; and on each pair that serves exact acceptance the decode tokens/s at each batch
-size b with its rounds and without: spec {bucket: {b, on_tok_s, off_tok_s}}, the decode without rounds proved equal to its target alone's;
-the engine opens a pair's target alone at a concurrency its cell measured faster without rounds, and an opened pair runs no round at the
+size b with its rounds and without: spec {bucket: {b, on_tok_s, off_tok_s}}; the decode without rounds is proved equal to its target alone's
+with or without --cells; the record says cells true or false, and one without cells carries none of ttft, decode, prefix, spec; the engine opens a pair's target alone at a concurrency its cell measured faster without rounds, and an opened pair runs no round at the
 batch sizes it measured faster without); an encoder-decoder pack instead
 proves a transcription sampled on the device equal to the host sampler's (greedy and each seed), sampled [bucket] in a passing record,
 the buckets serve takes a transcription temperature on;
@@ -1327,6 +1327,7 @@ what each variant downloads and whether the visible device runs it (runs null wi
 """)
     ap.add_argument("cmd", choices=("verify", "show", "need", "runs", "plan", "build", "sign", "check"))
     ap.add_argument("--weights", nargs="+", help="check: the target model, then its drafter (a pack with speculative pairs)")
+    ap.add_argument("--cells", action=argparse.BooleanOptionalAction, default=False, help="check: also measure the cells (ttft, decode, prefix, spec); default --no-cells: the proofs only")
     ap.add_argument("file")
     ap.add_argument("--sig")
     ap.add_argument("--store", help="pack 4 blob store directory (default $GOETHE_BLOB_STORE)")
@@ -1378,7 +1379,7 @@ def main(a):
                 raw = read_container_v(f, os.path.getsize(o.file))[3]
             need(o.weights and len(o.weights) == 1 + bool(json.loads(raw).get("spec")),
                  "check takes --weights TARGET DRAFTER for a pack with speculative pairs, else --weights TARGET")
-            r, rec = check(o.file, o.weights[0], o.weights[1] if len(o.weights) > 1 else None, sku=o.sku), checks(o.file, hashlib.sha256(raw).hexdigest())
+            r, rec = check(o.file, o.weights[0], o.weights[1] if len(o.weights) > 1 else None, sku=o.sku, cells=o.cells), checks(o.file, hashlib.sha256(raw).hexdigest())
             from . import __version__
             arch = r.pop("arch")
             rec[arch] = dict(r, engine=__version__)

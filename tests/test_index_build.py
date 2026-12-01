@@ -246,16 +246,16 @@ def test_pack_check_proves_a_chunked_prefill_and_a_declared_restore(tmp_path, ke
     assert (not f) if fails is None else any(fails in x for x in f), f
 
 
-@pytest.mark.parametrize("env,lanes,fails", [
-    ({}, None, None),
-    ({"GCK_MOCK_CHUNK_SKEW": "1"}, None, "16-token chunks"),
-    ({"GCK_MOCK_BATCH_SKEW": "1"}, None, "not batch invariant"),
-    ({}, 128, "lanes is 128, the runtime serves max_seqs=64"),
-    ({"GCK_MOCK_SERIAL_PREFILL": "1"}, None, None),   # a speed measurement, never a failure: listed with its low gain
-    ({"GCK_MOCK_DECODE_US": "2000"}, None, None),
-    ({"GCK_MOCK_DECODE_US": "2000", "GCK_MOCK_SERIAL_DECODE": "1"}, None, None),   # a serial decode loop: recorded, never a failure
+@pytest.mark.parametrize("env,lanes,fails,cells", [
+    *[(e, n, f, c) for e, n, f in (({}, None, None),
+                                   ({"GCK_MOCK_CHUNK_SKEW": "1"}, None, "16-token chunks"),
+                                   ({"GCK_MOCK_BATCH_SKEW": "1"}, None, "not batch invariant"),
+                                   ({}, 128, "lanes is 128, the runtime serves max_seqs=64")) for c in (True, False)],   # proofs: caught either way
+    ({"GCK_MOCK_SERIAL_PREFILL": "1"}, None, None, True),   # a speed measurement, never a failure: listed with its low gain
+    ({"GCK_MOCK_DECODE_US": "2000"}, None, None, True),
+    ({"GCK_MOCK_DECODE_US": "2000", "GCK_MOCK_SERIAL_DECODE": "1"}, None, None, True),   # a serial decode loop: recorded, never a failure
 ])
-def test_pack_check_proves_a_pack_without_pairs_and_index_build_lists_it_only_when_it_passes(tmp_path, key, mocklib, monkeypatch, env, lanes, fails):
+def test_pack_check_proves_a_pack_without_pairs_and_index_build_lists_it_only_when_it_passes(tmp_path, key, mocklib, monkeypatch, env, lanes, fails, cells):
     for k, v in env.items():
         monkeypatch.setenv(k, v)
     sp = spec_dir(str(tmp_path / "s"), mocklib)   # two batch targets (2 and 8 lanes), no drafter
@@ -268,10 +268,19 @@ def test_pack_check_proves_a_pack_without_pairs_and_index_build_lists_it_only_wh
     assert I.entries(pack, trusted=(key.kid,)), "a pack without pairs and without a record is listed, as before pack check covered it"
     monkeypatch.setattr(sign, "TRUSTED_KEY_IDS", (key.kid,))
     with pytest.raises(SystemExit) as done:
-        P.main(["check", pack, "--weights", str(tmp_path / "s" / "w.gguf"), "--sku", "mock"])
+        P.main(["check", pack, "--weights", str(tmp_path / "s" / "w.gguf"), "--sku", "mock", "--cells" if cells else "--no-cells"])
     r = json.load(open(pack + ".check.json"))["arches"]["sm_120a"]
     assert done.value.code == int(bool(fails)) and r["pairs"] == [] and r["targets"] == ["target.mock.K1.2.256", "target.mock.K1.8.256"], r
     assert (not r["failures"]) if fails is None else any(fails in f for f in r["failures"]), r
+    if not cells:   # the record says so and carries no cell; index build lists the entry without one and names them left out
+        assert r["cells"] is False and not {"ttft", "decode", "prefix", "spec"} & set(r), r
+        left = []
+        if not fails:
+            es = I.entries(pack, trusted=(key.kid,), left=left)
+            assert [(e["arch"], e["tier"]) for e in es] == [("sm_120a", "base")] and not set(I.CELLS) & set(es[0]), es
+            assert left == ["the cells of q4 on sm_120a: its pack check ran without --cells"], left
+        return
+    assert r["cells"] is True, r
     # the TTFT cell: every batch target's gain and times recorded; the mock's prefill step costs 5 ms once batched and once per prompt
     # serialized, so the gain is about B (2, 8) batched and about 1 serialized
     serial = "GCK_MOCK_SERIAL_PREFILL" in env
