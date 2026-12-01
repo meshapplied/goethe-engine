@@ -86,3 +86,23 @@ def test_each_family_matches_its_own_row(tmp_path, fam, repo):
     one = lambda s: tok.t.convert_tokens_to_ids(s) not in (None, tok.t.unk_token_id)
     held = [all(map(one, [*r.get("marks", ()), *(x for o, (_, c) in r["parts"].items() for x in (o, c) if x)])) for r in TURNS]
     assert held.index(True) == want and set(tok.turn["parts"]) == {tok.t.convert_tokens_to_ids(o) for o in TURNS[want]["parts"]}, repo
+
+
+@pytest.mark.parametrize("fam", ["deepseek-r1", "deepseek-v3", "qwen3"])
+def test_earlier_tool_calls_reach_the_template_in_the_rows_form_and_read_back_as_sent(tmp_path, fam):
+    """A follow-up's tool history (OpenAI shape: arguments as JSON text), parsed by serve and put in the row's form, renders in the
+    family's template, and its calls read back as sent: rendered as the template is (it tests a call-only turn's content for none, which
+    transformers drops, so DeepSeek-V3 renders no earlier call through it) and, for the others, as serve renders it."""
+    from transformers.utils.chat_template_utils import _compile_jinja_template
+    from goethe_engine import serve
+    from goethe_engine.tokenizer import Turn, template_messages
+    tok, f = tokenizer(str(tmp_path / "tok"), fam), FIX[fam]
+    sent = [call(i, n, a, True) for i, (n, a) in enumerate(CALLS)]
+    ms = [serve.message(m) for m in [dict(role="user", content="Weather and time in Paris and Rome?"),
+                                     dict(role="assistant", content=None, tool_calls=sent),
+                                     *(dict(role="tool", tool_call_id=c["id"], content="sunny") for c in sent)]]
+    back = lambda ids: [(v["name"], json.loads(v["arguments"])) for x, v in Turn(tok, tok.turn).feed(ids, True) if x == "tool"]
+    own = [dict(m, content=None) if m.get("tool_calls") else m for m in template_messages(ms, tok.turn)]
+    assert back(tok.encode(_compile_jinja_template(f["template"]).render(messages=own, tools=TOOLS, add_generation_prompt=True,
+                                                                         bos_token=f["bos"], eos_token=f["eos"]))) == CALLS
+    assert fam == "deepseek-v3" or back(tok.chat(ms, TOOLS)) == CALLS
