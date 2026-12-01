@@ -148,6 +148,19 @@ def test_cli_refuses_unsigned_pack(tmp_path, capsys):
     assert "REFUSED" in str(e.value)
 
 
+def test_serve_opens_the_pack_with_its_index_and_concurrency_pin(tmp_path, monkeypatch):
+    from goethe_engine import api, registry
+    got = {}
+    def opened(pack, weights, **kw):
+        got.update(kw)
+        raise SystemExit("opened")
+    monkeypatch.setattr(api, "Model", opened)
+    monkeypatch.setattr(registry, "pack_type", lambda p: "decoder")
+    with pytest.raises(SystemExit, match="opened"):
+        serve.build(serve.parser().parse_args(["--pack", "p", "--weights", "w", "d", "--index", str(tmp_path), "--max-running-requests", "8"]))
+    assert (got["index"], got["drafter"], got["config"]["max_num_seqs"]) == (str(tmp_path), "d", 8), got
+
+
 def test_hf_chat_accepts_a_mapping_result():
     """transformers 5 returns {"input_ids": [...], ...} from apply_chat_template, older versions a list."""
     from goethe_engine.tokenizer import HFTokenizer

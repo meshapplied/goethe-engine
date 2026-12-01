@@ -11,7 +11,7 @@ import sys
 
 import numpy as np
 
-from . import pack as P
+from . import index as I, pack as P, sign
 from .backend import KVGeometry, Work as W
 from .pack_backend import caps_of_bucket, numerics_of
 from .spec import rounds_off
@@ -229,21 +229,28 @@ def forced(m, dev, bid):
 class GcBackend:
     def __init__(self, pack, weights, *, B=None, ctx=None, contract=None, sku=None, pool_blocks=None,
                  drafter_weights=None, policy=None, trusted=None, device=-1, state_pages=4,
-                 numerics="invariant", act="auto", kv="auto", store=None, plen=None, price=None, allow_broken=False, bucket=None):
+                 numerics="invariant", act="auto", kv="auto", store=None, plen=None, price=None, allow_broken=False, bucket=None,
+                 seqs=None, index=None, cells=True):
         """bucket: open exactly this manifest bucket id (verification: a batch bucket with its ladder, a stream bucket alone, a prefill
-        bucket beside the narrowest batch ladder of its contract; with drafter weights, the pair whose target it is) instead of selecting. store: the pack 4 blob store (P.open_store). plen: the prompt length the handle serves (picks among priced prefill buckets). state_pages: snapshot pages a page pack (no paged KV) or a bounded paged pack gets for its prefix cache."""
+        bucket beside the narrowest batch ladder of its contract; with drafter weights, the pair whose target it is) instead of selecting. store: the pack 4 blob store (P.open_store). plen: the prompt length the handle serves (picks among priced prefill buckets). state_pages: snapshot pages a page pack (no paged KV) or a bounded paged pack gets for its prefix cache.
+        seqs: the concurrency the caller pins (its max_num_seqs; None: the pair's lanes). index: a directory with a signed pack index
+        (index.json, index.sig). A pair's spec cell (pack check's record beside the pack, else the index entry of this manifest and arch)
+        opens its target alone instead where it measured the pair slower at that concurrency, and turns its rounds off per step where it
+        measured them slower; cells=False reads none (pack check's own handles)."""
         if B is None:
             B = 1 if drafter_weights is not None else 8
         self.h = self.stage = None
         self.note, self.launch_ws, failed = None, 0, []
         self.stage = P.stage(pack, trusted=trusted, defer=True, store=store)
+        self.cells = (pack, index, trusted) if cells else None
         try:
             while True:
                 self._open(weights, B, ctx, contract, sku, pool_blocks, drafter_weights, policy, device, state_pages, (numerics, act, kv), plen,
-                           price, allow_broken, bucket)
+                           price, allow_broken, bucket, seqs)
                 if self.spec:
                     self._warm_round()
                     break
+                drafter_weights = None   # a retry narrows the target alone's ladder: the pair was left out above (said once)
                 top = self.ladder[-1]["ncol"]
                 try:
                     self._warm()
@@ -266,24 +273,30 @@ class GcBackend:
                     self.h, B = None, max(failed)
                     continue
                 break
-            self.spec_off = frozenset()
-            if self.spec:   # pack check's spec cell of this pair on this arch
-                try:
-                    self.spec_off = rounds_off((self.record(pack).get("spec") or {}).get(self.bucket["id"]), self.max_seqs)
-                except (ValueError, KeyError, TypeError, AttributeError) as e:
-                    self._say(f"the pack check record's spec cell is ignored: {e}")
-                if self.spec_off:
-                    self._say(f"speculative rounds off at {sorted(self.spec_off)} active sequences: faster without them, as pack check measured")
         except BaseException:
             self.close()
             raise
 
-    def record(self, pack):
-        """pack check's passing record of this handle's arch in PACK.check.json ({} when absent, failed or of another manifest)."""
-        rec = P.checks(pack[0] if isinstance(pack, (list, tuple)) else pack, self.stage.manifest_sha256).get(self.bucket["requires"]["arch"])
+    def record(self, pack, arch=None):
+        """pack check's passing record of arch (default this handle's) in PACK.check.json ({} when absent, failed or of another manifest)."""
+        rec = P.checks(pack[0] if isinstance(pack, (list, tuple)) else pack, self.stage.manifest_sha256).get(arch or self.bucket["requires"]["arch"])
         return rec if isinstance(rec, dict) and not rec.get("failures") else {}
 
-    def _open(self, weights, B, ctx, contract, sku, pool_blocks, drafter_weights, policy, device, state_pages, req, plen=None, price=None, allow_broken=False, bucket=None):
+    def spec_cell(self, t):
+        """pack check's spec cell {b, on_tok_s, off_tok_s} of pair target bucket t on its arch: a passing record's, else the verified
+        index entry's of this manifest and arch; None without one or when this handle reads no cells. O(index entries)."""
+        if not self.cells:
+            return None
+        pack, index, trusted = self.cells
+        c = (self.record(pack, t["requires"]["arch"]).get("spec") or {}).get(t["id"])
+        if c is None and index:
+            ix, _ = I.verify(P.read_capped(os.path.join(index, "index.json")), P.read_capped(os.path.join(index, "index.sig"), sign.MAX_SIG),
+                             trusted=trusted)
+            c = next(((e.get("spec") or {}).get(t["id"]) for e in ix["entries"]
+                      if e["manifest_sha256"] == self.stage.manifest_sha256 and e["arch"] == t["requires"]["arch"]), None)
+        return c
+
+    def _open(self, weights, B, ctx, contract, sku, pool_blocks, drafter_weights, policy, device, state_pages, req, plen=None, price=None, allow_broken=False, bucket=None, seqs=None):
         lim = P.ctx_limit(self.stage.manifest, ctx)       # a model limit refuses a longer context before anything loads
         self.device = device
         self.spec = drafter_weights is not None
@@ -293,6 +306,7 @@ class GcBackend:
         free, got = P.device_free(device), {}
 
         def pick(m, dev):
+            nonlocal B
             want = P.wanted(*req, single=B == 1)
             if self.spec:
                 # the pack's strategies in preference order (lanes == 1 first for B == 1, else narrowest fitting; manifest order on ties)
@@ -307,11 +321,23 @@ class GcBackend:
                     except P.PackError as e:
                         why.append(f"{name}: {e}")
                         continue
+                    n = min(seqs or P.lanes(t), P.lanes(t))   # the concurrency served: the caller's pin, else the pair's lanes
+                    try:
+                        cell = self.spec_cell(t)
+                        alone = bucket is None and n in rounds_off(cell, n)
+                    except (ValueError, KeyError, TypeError, AttributeError, OSError, P.PackError, I.IndexError_) as e:
+                        self._say(f"the spec cell of {t['id']} is ignored: {e}")
+                        cell, alone = None, False
+                    if alone:   # its decode without rounds is proved equal to its target alone's, which then serves the n sequences
+                        self.spec, self.spec_note = False, f"speculative pair {name} off: pack check measured it faster without rounds at {n} sequences; its target alone serves them"
+                        B, want = n, P.wanted(*req, single=n == 1)
+                        break
                     self.spec_name = name
-                    got.update(ids=[t["id"], d["id"]], pol=pol, lad=[t], pf=None, fit=(pb, res))
+                    got.update(ids=[t["id"], d["id"]], pol=pol, lad=[t], pf=None, fit=(pb, res), cell=cell)
                     return t, [t, d], t
-                P.need(bucket is None, f"no pair of target {bucket} opens: " + ("; ".join(why) or "the pack has none for this device"))
-                self.spec, self.spec_note = False, "speculative decoding off: " + ("; ".join(why) or "the pack has no pair for this device")
+                else:
+                    P.need(bucket is None, f"no pair of target {bucket} opens: " + ("; ".join(why) or "the pack has none for this device"))
+                    self.spec, self.spec_note = False, "speculative decoding off: " + ("; ".join(why) or "the pack has no pair for this device")
             if bucket is not None:
                 lad, pf = forced(m, dev, bucket)
                 P.fit(lad + ([pf] if pf else []), state_pages, free, pool_blocks, self.launch_ws + P.overhead(m, lad[0]["sku"]), lad[0]["id"])
@@ -394,6 +420,9 @@ class GcBackend:
         self.reject_bit = W_REJECT if per_item else 0
         self.numerics = numerics_of(m, b)
         self.stats = dict(steps=0)
+        self.spec_off = rounds_off(got.get("cell"), self.max_seqs) if self.spec else frozenset()   # validated by the pick above
+        if self.spec_off:
+            self._say(f"speculative rounds off at {sorted(self.spec_off)} active sequences: faster without them, as pack check measured")
         self._init_bufs()
 
     def _init_bufs(self):

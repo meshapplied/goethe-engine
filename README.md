@@ -60,7 +60,8 @@ Serves a pack with its weights, or `--ref` for the CPU reference model. Listens 
 Exit 1: pack refused, or `--pack`/`--weights` missing without `--ref`.
 
 - `--pack FILE`, `--weights PATH...` (target, then a drafter; a media model: projector, then text model), `--overlay FILE` (repeatable), `--store DIR`
-  (pack 4 blob store, default `$GOETHE_BLOB_STORE`), `--tokenizer DIR`, `--instruction TEXT` (media models), `--device N`
+  (pack 4 blob store, default `$GOETHE_BLOB_STORE`), `--index DIR` (the signed pack index, `index.json` and `index.sig`: its entry's
+  spec cell stands in where the pack has no pack check record), `--tokenizer DIR`, `--instruction TEXT` (media models), `--device N`
 - `--host H`, `--port P`, `--api-key K`, `--served-model-name S`, `--context-length N`, `--max-running-requests N`
 - `--numerics TIER` (below), `--act auto|a8|a16`, `--kv auto|f16|fp8`
 - `--ref`, `--ref-type decoder|embedding|encoder-decoder`
@@ -227,8 +228,11 @@ against the same prompts without the cache, recorded as `prefix` per bucket (`la
 `shared`, the fewest cached tokens any of the B hit). For each pair that serves exact acceptance it measures a spec cell: the greedy
 decode tokens/s at each batch size b (powers of two up to `lanes`, and `lanes`) with its speculative rounds and without them on the
 same handle, recorded as `spec` per bucket (`b`, `on_tok_s`, `off_tok_s`), and proves that the decode without rounds equals its
-target alone's (greedy and each seed). A pair opened beside a passing record runs no round in a step whose number of active sequences
-the cell measured faster without them (each size by the smallest measured b at or above it); both paths give the same tokens. An encoder-decoder pack is checked
+target alone's (greedy and each seed). A pair's cell comes from a passing record, else from the signed index entry of its manifest and
+arch (the index `serve` is given). At open, where the cell measured the pair slower without rounds at the concurrency served (the
+caller's pin of running requests, else the pair's lanes; each size by the smallest measured b at or above it), the engine opens its target alone
+instead; an opened pair runs no round in a step whose number of active sequences the cell measured faster without them. Every path
+gives the same tokens. `index build` carries each pair's cell in its entry as `spec` (`{bucket: {b, on_tok_s, off_tok_s}}`). An encoder-decoder pack is checked
 for its transcription instead: a request sampled on the device, greedy and at temperature 1 with each seed, must equal the engine's host
 sampler over the same logits; a passing record lists its buckets as `sampled`, and `serve` takes a transcription `temperature` (and
 `seed`) only on those (elsewhere it refuses the parameter, `unsupported_parameter`). Records
