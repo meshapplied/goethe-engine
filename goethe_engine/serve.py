@@ -458,7 +458,11 @@ class Handler(BaseHTTPRequestHandler):
                 ms = body.get("messages")
                 if not isinstance(ms, list) or not ms:
                     raise ApiError(400, "messages must be a non-empty list", code="invalid_parameter", param="messages")
-                return tok.chat([message(m) for m in ms], **chat_options(body, tok))
+                ms = [message(m) for m in ms]
+                if not tok.tool_history and any(m.get("tool_calls") for m in ms):
+                    raise ApiError(400, "earlier tool calls are not supported: this model's chat template leaves them out of the prompt",
+                                   code="unsupported_parameter", param="messages")
+                return tok.chat(ms, **chat_options(body, tok))
             k = next((k for k in CHAT_ONLY if body.get(k) is not None), None)
             if k:
                 raise ApiError(400, f"{k} is a chat parameter: use /v1/chat/completions", code="unsupported_parameter", param=k)
@@ -939,12 +943,7 @@ def parser():
 
 
 def make_server(args):
-    eng, tok, ctx = build(args)
-    try:
-        if tok is not None:
-            tok.chat([dict(role="user", content="")])   # the chat template compiles now, not in the first request (18 ms, measured)
-    except (KeyError, AttributeError, TypeError, ValueError):
-        pass   # a template that refuses this message refuses requests as before
+    eng, tok, ctx = build(args)   # an HFTokenizer compiled its chat template as it loaded (tool_history), not in the first request
     s = Server(eng, tok, args.served_model_name or "goethe-engine", ctx, args.api_key)
     s.instruction = getattr(args, "instruction", None)
     s.thread.start()

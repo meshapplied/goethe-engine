@@ -80,7 +80,8 @@ Worker protocol v1 (`goethe_engine/spec/proto/worker.proto`). Needs `[worker]`.
 
 Prints `{"reasoning", "tools"}` for a Hugging Face tokenizer directory: whether the turn format the engine reads the model's output by
 (one row per model family) has a reasoning part and a tool-call part; both false when no row matches its vocabulary. `serve` refuses
-`tools` for a model whose row has no tool-call part. Needs `[serve]`.
+`tools` for a model whose row has no tool-call part, and earlier tool calls in a conversation for a model whose chat template leaves
+them out of the prompt (checked once as the tokenizer loads). Needs `[serve]`.
 
 - `DIR` (required)
 

@@ -326,6 +326,29 @@ def test_tools_are_refused_where_the_engine_cannot_read_calls_back(srv):
         assert st == 400 and j["error"]["code"] == "unsupported_parameter", (body, j)
 
 
+def test_earlier_tool_calls_are_refused_where_the_template_drops_them(srv):
+    """A tokenizer without tool history refuses a conversation carrying earlier tool calls, in every request shape; one without
+    them is served."""
+    base, s = srv
+    calls = [dict(id="c1", type="function", function=dict(name="f", arguments='{"x": 1}'))]
+    chat = [{"role": "user", "content": "x"}, {"role": "assistant", "content": None, "tool_calls": calls},
+            {"role": "tool", "tool_call_id": "c1", "content": "r"}]
+    anth = [{"role": "user", "content": "x"}, {"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "f", "input": {"x": 1}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "r"}]}]
+    resp = [{"type": "function_call", "call_id": "c1", "name": "f", "arguments": '{"x": 1}'}, {"type": "function_call_output", "call_id": "c1", "output": "r"}]
+    asks = [("/v1/chat/completions", dict(messages=chat)), ("/v1/messages", dict(messages=anth)), ("/v1/responses", dict(input=resp))]
+    assert s.tok.tool_history is False
+    for path, body in asks:
+        st, j = call(base, path, dict(body, max_tokens=2, max_output_tokens=2) if path == "/v1/responses" else dict(body, max_tokens=2))
+        assert st == 400 and j["error"]["code"] == "unsupported_parameter" and "earlier tool calls" in j["error"]["message"], (path, j)
+    assert call(base, "/v1/chat/completions", dict(messages=chat[:1], max_tokens=2))[0] == 200
+    s.tok.tool_history = True   # a template that keeps them: the same conversation is served
+    try:
+        assert call(base, "/v1/chat/completions", dict(messages=chat, max_tokens=2))[0] == 200
+    finally:
+        del s.tok.tool_history
+
+
 def test_turn_reports_the_parts_of_the_models_turn_format(monkeypatch):
     from goethe_engine import cli, tokenizer
     for fmt, want in ((FMT, dict(reasoning=True, tools=True)), (dict(parts={1004: ("content", 1002)}, args="args"), dict(reasoning=False, tools=False)), (None, dict(reasoning=False, tools=False))):
@@ -480,20 +503,6 @@ def ref_server(step_s=0.0, monkeypatch=None, tok=None):
     s.engine.step = lambda: (time.sleep(step_s), step())[1]
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     return httpd, s
-
-
-def test_the_chat_template_compiles_before_the_first_request(monkeypatch):
-    from goethe_engine.tokenizer import ByteTokenizer
-    seen = []
-
-    class Tok(ByteTokenizer):
-        def chat(self, messages, **kw):
-            seen.append(messages)
-            return super().chat(messages, **kw)
-    httpd, s = ref_server(monkeypatch=monkeypatch, tok=Tok())
-    assert len(seen) == 1
-    httpd.shutdown()
-    s.stop = True
 
 
 @pytest.mark.parametrize("step_s,with_token", [(0.05, True), (1.3, False)])
