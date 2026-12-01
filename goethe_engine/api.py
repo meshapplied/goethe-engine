@@ -51,15 +51,18 @@ def files(weights):
 
 
 class Model:
-    """A pack (a file, or [base, overlays...]) opened on one device for its task kind. B, ctx, plen, numerics, act, kv, drafter: decoder
-    handles only. config: scheduler Config fields over the defaults the backend implies (its max_len, prefix cache, max_seqs cap)."""
+    """A pack (a file, or [base, overlays...]) opened on one device for its task kind. B, ctx, plen, numerics, act, kv, drafter, pool_tokens
+    (the KV pool in tokens; default the largest that fits): decoder handles only. config: scheduler Config fields over the defaults the backend implies (its max_len, prefix cache, max_seqs cap)."""
 
     def __init__(self, pack, weights, *, drafter=None, B=1, ctx=None, plen=None, numerics="invariant", act="auto", kv="auto", device=-1,
-                 sku=None, trusted=None, store=None, config=None, eos_ids=(), **kw):
+                 sku=None, trusted=None, store=None, config=None, eos_ids=(), pool_tokens=None, **kw):
         self.type = R.pack_type(pack)
         self.kind = KIND[self.type]
         if self.type in ("decoder", "encoder-decoder"):
-            kw.update(B=B, ctx=ctx, plen=plen, act=act, kv=kv, drafter_weights=drafter and files(drafter))
+            kw.update(B=B, ctx=ctx, plen=plen, act=act, kv=kv, drafter_weights=drafter and files(drafter), seqs=(config or {}).get("max_num_seqs"),
+                      pool_tokens=pool_tokens)
+        else:
+            P.need(pool_tokens is None, f"this {self.type} model keeps no KV pool to size")
         self.backend = R.open_backend(pack, files(weights), mesh=R.Mesh.single(device), sku=sku, trusted=trusted, store=store,
                                       numerics=numerics, **kw)
         self._kv, self._eos_ids = kv, eos_ids

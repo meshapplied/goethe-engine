@@ -61,6 +61,17 @@ def test_entries_per_arch_and_target_with_the_drafter_and_the_index_verifies_and
         I.validate_entry(dict(vix["entries"][0], lanes=0), 0)
 
 
+def test_an_entry_carries_the_spec_cell_of_each_pair_its_record_measured(tmp_path, key, mocklib):
+    pack, _ = spec_pack(tmp_path, key, mocklib)
+    r = json.load(open(pack + ".check.json"))
+    cell = dict(b=[1, 8], on_tok_s=[90.0, 400.0], off_tok_s=[50.0, 420.0])
+    r["arches"]["sm_120a"]["spec"] = {t: cell for t in r["arches"]["sm_120a"]["pairs"]}
+    json.dump(r, open(pack + ".check.json", "w"))
+    es = I.entries(pack, trusted=(key.kid,))
+    assert [e["spec"] for e in es] == [{"target.mock.K1.8v.256": cell}], es
+    I.validate_entry(es[0], 0)
+
+
 def test_a_target_lists_only_the_drafters_paired_with_it(tmp_path, key, mocklib):
     pack, _ = spec_pack(tmp_path, key, mocklib, unpaired_target=True)
     assert {e["model"]["structure"][0]["variant"]: [w["variant"] for w in e["model"].get("with", [])] for e in I.entries(pack, trusted=(key.kid,))} == \
@@ -372,7 +383,8 @@ def test_pack_check_reopens_a_handle_a_proof_left_with_a_request_in_flight(monke
     class Handle:
         def __init__(self, *a, **k):
             opened.append(k["B"])
-            self.runner, self.busy = self, False
+            self.runner = self.backend = self
+            self.busy = False
         has_work = lambda self: self.busy
         with_config = lambda self, config: self
         __exit__ = lambda self, *a: None

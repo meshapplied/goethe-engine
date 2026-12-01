@@ -962,14 +962,16 @@ def overhead(m, sku):
     return ((m.get("runtime") or {}).get("overhead") or {}).get(sku, 1024 * MIB)
 
 
-def fit(lad, state_pages, free, pool_blocks=None, margin=1024 * MIB, what="pack"):
+def fit(lad, state_pages, free, pool_blocks=None, margin=1024 * MIB, what="pack", tokens=None):
     """(pool_blocks or None, resident bytes) for opening the ladder lad on a device with free bytes, keeping margin bytes (overhead(m, sku)):
     resident = the union of the ladder's weight parts + fixed regions + slot bytes * (slots + state_pages) + block bytes * pool_blocks, from each bucket's manifest `resident`.
-    pool_blocks None: the largest pool that fits (None when the pack's full pool does, or the pack has no paged KV). Refuses, with
-    the numbers, a pack whose weights and smallest pool (one full context) do not fit, or an explicit pool_blocks that does not.
+    pool_blocks None: the largest pool that fits (None when the pack's full pool does, or the pack has no paged KV). tokens: a pool
+    pinned in tokens instead (serve --kv-pool-tokens), as the blocks that hold them; refused where the ladder declares no paged KV.
+    Refuses, with the numbers, a pack whose weights and smallest pool (one full context) do not fit, or an explicit pool that does not.
     free None or a bucket without `resident` (an older pack): no check."""
     rs = [b.get("resident") for b in lad]
-    if free is None or not all(rs):
+    need(tokens is None or all(rs), f"{what}: the pack declares no KV block size, so a pool of {tokens} tokens cannot be sized")
+    if not all(rs) or (free is None and tokens is None):
         return pool_blocks, None
     roles = [b.get("role") for b in lad]
     if "drafter" in roles and "target" in roles:
@@ -985,6 +987,11 @@ def fit(lad, state_pages, free, pool_blocks=None, margin=1024 * MIB, what="pack"
         i = max((j for j, r in enumerate(rs) if r["block"]), default=len(rs) - 1)   # the pool's owner: the last paged bucket (a prefill bucket after it pages nothing)
         top = rs[i]
         slots, slot_b, blk, rows, maxctx = top["slots"], top["slot"], top["block"], top["block_rows"], lad[i]["maxctx"]
+    if tokens is not None:
+        need(blk and rows, f"{what}: keeps no paged KV pool, so a pool of {tokens} tokens does not apply")
+        pool_blocks = -(-tokens // rows)
+    if free is None:
+        return pool_blocks, None
     # a handle relays each weight part once across its buckets: the union of the buckets' parts (resident.wparts), else per weight set
     weights = sum({k: v for r in rs for k, v in (r.get("wparts") or {r["wset"]: r["weights"]}).items()}.values())
     # scratch: a bucket's launch workspace when the manifest declares it (runtime.overhead covers it otherwise)
@@ -999,14 +1006,16 @@ def fit(lad, state_pages, free, pool_blocks=None, margin=1024 * MIB, what="pack"
         need(base <= budget, f"{what}: needs {gb(base)} on the device (weights {gb(weights)}, {slots} sequence slots), "
                              f"{gb(max(free, 0))} free with a {gb(margin)} margin kept; fewer columns or a smaller context")
         return pool_blocks, base
+    if pool_blocks:   # an explicit pool is checked by itself; the largest that fits needs room for one full context
+        most = max(budget - base, 0) // blk
+        pool, most = (f"a pool of {tokens} tokens", f"{most * rows} tokens") if tokens else (f"pool_blocks {pool_blocks}", f"{most} blocks")
+        need(base + blk * pool_blocks <= budget, f"{what}: {pool} needs {gb(base + blk * pool_blocks)}, {gb(max(free, 0))} free "
+                                                  f"with a {gb(margin)} margin kept (at most {most} fit)")
+        return pool_blocks, base + blk * pool_blocks
     least = base + blk * per_seq
     need(least <= budget, f"{what}: needs {gb(least)} on the device (weights {gb(weights)}, {slots} sequence slots {gb(slot_b * (slots + state_pages))}, "
                           f"one full context of KV {gb(blk * per_seq)}), {gb(max(free, 0))} free with a {gb(margin)} margin kept; "
                           f"open a ladder with fewer columns or a smaller maxctx")
-    if pool_blocks:
-        need(base + blk * pool_blocks <= budget, f"{what}: pool_blocks {pool_blocks} needs {gb(base + blk * pool_blocks)}, {gb(max(free, 0))} free "
-                                                  f"with a {gb(margin)} margin kept (at most {(budget - base) // blk} blocks fit)")
-        return pool_blocks, base + blk * pool_blocks
     fits = int((budget - base) // blk)
     return (None, base + blk * full) if fits >= full else (fits, base + blk * fits)
 
@@ -1301,7 +1310,12 @@ before its last token and split at its last block boundary continues as a whole 
 that hits a cached prefix continues as it cold (greedy and each seed, at B=1 and B = min(8, lanes)) (and, measured and never a failure, B new prompts in one step against B single prefills: ttft {bucket: {lanes, gain, serial_ms, batch_ms}},
 and B requests decoding together against one, on that bucket's handle and on a pair's with lanes B > 1: decode {bucket: {lanes, gain,
 one_tok_s, batch_tok_s}}, and where that handle keeps a prefix cache B prompts behind one cached prefix against the same prompts without
-it: prefix {bucket: {lanes, gain, cold_ms, hit_ms, shared}});
+it: prefix {bucket: {lanes, gain, cold_ms, hit_ms, shared}}; and on each pair that serves exact acceptance the decode tokens/s at each batch
+size b with its rounds and without: spec {bucket: {b, on_tok_s, off_tok_s}}, the decode without rounds proved equal to its target alone's;
+the engine opens a pair's target alone at a concurrency its cell measured faster without rounds, and an opened pair runs no round at the
+batch sizes it measured faster without); an encoder-decoder pack instead
+proves a transcription sampled on the device equal to the host sampler's (greedy and each seed), sampled [bucket] in a passing record,
+the buckets serve takes a transcription temperature on;
 the runtime serves exactly each pair's lanes, each pair's greedy equals its target alone's (one sequence and a batch), and each samples at
 temperature 1 what its target alone samples, with every acceptance rule its handle serves per request (rejection: sampling stays in the vocabulary and live, and its
 tokens 2-3 over 4096 seeds pass a chi-square test against the target alone's, recorded as chi2 {pair: {n, p}}); from minor 5 each checked

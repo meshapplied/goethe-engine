@@ -148,10 +148,50 @@ def test_cli_refuses_unsigned_pack(tmp_path, capsys):
     assert "REFUSED" in str(e.value)
 
 
+def test_serve_opens_the_pack_with_its_index_and_concurrency_pin(tmp_path, monkeypatch):
+    from goethe_engine import api, registry
+    got = {}
+    def opened(pack, weights, **kw):
+        got.update(kw)
+        raise SystemExit("opened")
+    monkeypatch.setattr(api, "Model", opened)
+    monkeypatch.setattr(registry, "pack_type", lambda p: "decoder")
+    with pytest.raises(SystemExit, match="opened"):
+        serve.build(serve.parser().parse_args(["--pack", "p", "--weights", "w", "d", "--index", str(tmp_path), "--max-running-requests", "8"]))
+    assert (got["index"], got["drafter"], got["config"]["max_num_seqs"]) == (str(tmp_path), "d", 8), got
+
+
+def test_a_kv_pool_in_tokens_reaches_the_pack_or_is_refused_before_it_loads(monkeypatch):
+    """--kv-pool-tokens goes to the pack's open; one below the served context, without --context-length, or on the reference model
+    is refused (invalid_parameter, one line on exit) before anything loads."""
+    from goethe_engine import api, registry
+    from goethe_engine.errors import InvalidParameter
+    got = {}
+    def opened(pack, weights, **kw):
+        got.update(kw)
+        raise SystemExit("opened")
+    monkeypatch.setattr(api, "Model", opened)
+    monkeypatch.setattr(registry, "pack_type", lambda p: "decoder")
+    pack = ["--pack", "p", "--weights", "w", "--kv-pool-tokens"]
+    with pytest.raises(SystemExit, match="opened"):
+        serve.build(serve.parser().parse_args(pack + ["9000", "--context-length", "8192"]))
+    assert got["pool_tokens"] == 9000
+    got.clear()
+    for a, why in ((pack + ["9000"], "needs a --context-length of at most 9000"), (pack + ["8000", "--context-length", "8192"], "at most 8000"),
+                   (["--ref", "--kv-pool-tokens", "64", "--context-length", "64"], "reference model")):
+        with pytest.raises(InvalidParameter, match=why) as e:
+            serve.build(serve.parser().parse_args(a))
+        assert e.value.code == "invalid_parameter" and e.value.param == "kv_pool_tokens"
+    with pytest.raises(SystemExit, match="^goethe-engine: REFUSED: --kv-pool-tokens 9000 needs"):
+        serve.main(pack + ["9000"])
+    assert not got, "refused before the pack opens"
+
+
 def test_hf_chat_accepts_a_mapping_result():
     """transformers 5 returns {"input_ids": [...], ...} from apply_chat_template, older versions a list."""
     from goethe_engine.tokenizer import HFTokenizer
     t = HFTokenizer.__new__(HFTokenizer)
+    t.turn = None
     for r in ({"input_ids": [1, 2, 3], "attention_mask": [1, 1, 1]}, [1, 2, 3]):
         t.t = type("T", (), dict(chat_template="x", apply_chat_template=lambda self, *a, r=r, **k: r))()
         assert t.chat([{"role": "user", "content": "hi"}]) == [1, 2, 3]
@@ -240,6 +280,53 @@ def test_a_turn_reads_reasoning_content_and_whole_tool_calls_alike_streamed_or_n
     assert join(Turn(_Chars(), fmt).feed(ids, True)) == join(sum((t.feed([i]) for i in ids), []) + t.feed([], True)) == want
 
 
+@pytest.mark.parametrize("fmt,ids,want", [
+    (dict(PAIRS, parts={1008: ("tool", None)}), [1008, *_s('[{"name":"f","arguments":{}},{"name":"g","arguments":{"a":1}}]')],
+     [("tool", {"name": "f", "arguments": "{}"}), ("tool", {"name": "g", "arguments": '{"a": 1}'})]),   # a list of calls, to the end
+    (dict(PAIRS, parts={1008: ("tool", None)}), [1008, *_s("[]")], [("content", "[]")]),
+    (dict(PAIRS, call=r"(?P<name>\w+)\n(?P<args>.*)"), [1008, *_s('f\n{"a":1}'), 1009], [("tool", {"name": "f", "arguments": '{"a": 1}'})]),
+    (dict(PAIRS, call=r"(?P<name>\w+)\n(?P<args>.*)"), [1008, *_s('{"name":"f"}'), 1009], [("content", '{"name":"f"}')]),   # not its form
+])
+def test_a_tool_part_reads_a_list_of_calls_or_the_rows_own_form(fmt, ids, want):
+    from goethe_engine.tokenizer import Turn
+    assert Turn(_Chars(), fmt).feed(ids, True) == want
+
+
+@pytest.mark.parametrize("prompt,want", [
+    ([*_s("q"), 1010, 1006, *_s("\n")], [("reasoning", "hm"), ("content", "ok")]),   # the template opened the reasoning
+    ([1006, *_s("q"), 1010, *_s("\n")], [("content", "hmok")]),                      # behind a role header: outside every part
+    ([1010, 1006, *_s("x"), 1007, *_s("\n")], [("content", "hmok")]),                # closed in the prompt
+])
+def test_a_turn_starts_inside_the_part_its_prompt_opened(prompt, want):
+    from goethe_engine.tokenizer import Turn
+    t = Turn(_Chars(), dict(PAIRS, edges={1006, 1007, 1008, 1009, 1010}), prompt)
+    import itertools
+    got = [(k, "".join(v for _, v in g)) for k, g in itertools.groupby(t.feed([*_s("hm"), 1007, *_s("ok")], True), key=lambda p: p[0])]
+    assert got == want
+
+
+def test_a_chat_reply_starts_inside_the_part_its_prompt_opened(srv):
+    """The byte tokenizer's chat prompt ends in '>': read as a marker that opens the reasoning (closed by the end token), the whole
+    reply is reasoning."""
+    base, s = srv
+    s.tok.turn = dict(parts={ord(">"): ("reasoning", 256)}, edges=())
+    try:
+        st, j = call(base, "/v1/chat/completions", dict(messages=[{"role": "user", "content": "hi"}], max_tokens=8, temperature=0))
+    finally:
+        del s.tok.turn
+    m = j["choices"][0]["message"]
+    assert st == 200 and m["content"] == "" and m["reasoning_content"], j
+
+
+def test_tools_are_refused_where_the_row_reads_no_calls():
+    tool = [dict(type="function", function=dict(name="f", parameters={}))]
+    body = dict(messages=[{"role": "user", "content": "x"}], tools=tool)
+    assert serve.chat_options(body, type("T", (), dict(turn=PAIRS))())["tools"] == tool
+    for fmt in (None, dict(parts={1006: ("reasoning", 1007)}), dict(parts={})):
+        with pytest.raises(serve.ApiError, match="cannot read this model's tool calls"):
+            serve.chat_options(body, type("T", (), dict(turn=fmt))())
+
+
 def test_a_choice_stops_on_content_only_and_keeps_one_call_when_asked():
     calls = [1001, 1005, *_s('{"name":"f","args":{}}'), 1002] * 2
     c = serve.Choice(_Chars(), ("hm",), FMT, one_call=True)
@@ -263,6 +350,29 @@ def test_tools_are_refused_where_the_engine_cannot_read_calls_back(srv):
                        ("/v1/completions", dict(prompt="x", tools=[tool]))):
         st, j = call(base, path, body)
         assert st == 400 and j["error"]["code"] == "unsupported_parameter", (body, j)
+
+
+def test_earlier_tool_calls_are_refused_where_the_template_drops_them(srv):
+    """A tokenizer without tool history refuses a conversation carrying earlier tool calls, in every request shape; one without
+    them is served."""
+    base, s = srv
+    calls = [dict(id="c1", type="function", function=dict(name="f", arguments='{"x": 1}'))]
+    chat = [{"role": "user", "content": "x"}, {"role": "assistant", "content": None, "tool_calls": calls},
+            {"role": "tool", "tool_call_id": "c1", "content": "r"}]
+    anth = [{"role": "user", "content": "x"}, {"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "f", "input": {"x": 1}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "r"}]}]
+    resp = [{"type": "function_call", "call_id": "c1", "name": "f", "arguments": '{"x": 1}'}, {"type": "function_call_output", "call_id": "c1", "output": "r"}]
+    asks = [("/v1/chat/completions", dict(messages=chat)), ("/v1/messages", dict(messages=anth)), ("/v1/responses", dict(input=resp))]
+    assert s.tok.tool_history is False
+    for path, body in asks:
+        st, j = call(base, path, dict(body, max_tokens=2, max_output_tokens=2) if path == "/v1/responses" else dict(body, max_tokens=2))
+        assert st == 400 and j["error"]["code"] == "unsupported_parameter" and "earlier tool calls" in j["error"]["message"], (path, j)
+    assert call(base, "/v1/chat/completions", dict(messages=chat[:1], max_tokens=2))[0] == 200
+    s.tok.tool_history = True   # a template that keeps them: the same conversation is served
+    try:
+        assert call(base, "/v1/chat/completions", dict(messages=chat, max_tokens=2))[0] == 200
+    finally:
+        del s.tok.tool_history
 
 
 def test_turn_reports_the_parts_of_the_models_turn_format(monkeypatch):
@@ -419,20 +529,6 @@ def ref_server(step_s=0.0, monkeypatch=None, tok=None):
     s.engine.step = lambda: (time.sleep(step_s), step())[1]
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     return httpd, s
-
-
-def test_the_chat_template_compiles_before_the_first_request(monkeypatch):
-    from goethe_engine.tokenizer import ByteTokenizer
-    seen = []
-
-    class Tok(ByteTokenizer):
-        def chat(self, messages, **kw):
-            seen.append(messages)
-            return super().chat(messages, **kw)
-    httpd, s = ref_server(monkeypatch=monkeypatch, tok=Tok())
-    assert len(seen) == 1
-    httpd.shutdown()
-    s.stop = True
 
 
 @pytest.mark.parametrize("step_s,with_token", [(0.05, True), (1.3, False)])

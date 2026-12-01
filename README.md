@@ -57,12 +57,15 @@ ABI and the GPU before it loads anything, and refuses the pack if any check fail
 ### `serve`
 
 Serves a pack with its weights, or `--ref` for the CPU reference model. Listens on 127.0.0.1:30000. Needs `[serve]`.
-Exit 1: pack refused, or `--pack`/`--weights` missing without `--ref`.
+Exit 1: pack or flag refused, or `--pack`/`--weights` missing without `--ref`.
 
 - `--pack FILE`, `--weights PATH...` (target, then a drafter; a media model: projector, then text model), `--overlay FILE` (repeatable), `--store DIR`
-  (pack 4 blob store, default `$GOETHE_BLOB_STORE`), `--tokenizer DIR`, `--instruction TEXT` (media models), `--device N`
+  (pack 4 blob store, default `$GOETHE_BLOB_STORE`), `--index DIR` (the signed pack index, `index.json` and `index.sig`: its entry's
+  spec cell stands in where the pack has no pack check record), `--tokenizer DIR`, `--instruction TEXT` (media models), `--device N`
 - `--host H`, `--port P`, `--api-key K`, `--served-model-name S`, `--context-length N`, `--max-running-requests N`
 - `--numerics TIER` (below), `--act auto|a8|a16`, `--kv auto|f16|fp8`
+- `--kv-pool-tokens N`: the KV pool holds N tokens instead of filling the device's free memory; needs a `--context-length` of at most
+  N (one request at the served context), refused when it does not fit the free memory or the pack keeps no paged pool
 - `--ref`, `--ref-type decoder|embedding|encoder-decoder`
 
     goethe-engine serve --pack model.gcpack --weights model.gguf --numerics invariant
@@ -78,7 +81,9 @@ Worker protocol v1 (`goethe_engine/spec/proto/worker.proto`). Needs `[worker]`.
 ### `turn`
 
 Prints `{"reasoning", "tools"}` for a Hugging Face tokenizer directory: whether the turn format the engine reads the model's output by
-(one row per model family) has a reasoning part and a tool-call part; both false when no row matches its vocabulary. Needs `[serve]`.
+(one row per model family) has a reasoning part and a tool-call part; both false when no row matches its vocabulary. `serve` refuses
+`tools` for a model whose row has no tool-call part, and earlier tool calls in a conversation for a model whose chat template leaves
+them out of the prompt (checked once as the tokenizer loads). Needs `[serve]`.
 
 - `DIR` (required)
 
@@ -224,7 +229,17 @@ bucket with `lanes` B > 1, a decode cell: the greedy decode tokens/s of B reques
 recorded as `decode` per bucket (`lanes`, `one_tok_s`, `batch_tok_s` and `gain`, their ratio: about 1 for a serial loop); for each of
 those whose handle keeps a prefix cache, a shared-prefix cell: B prompts behind one cached prefix (up to 256 tokens) admitted together
 against the same prompts without the cache, recorded as `prefix` per bucket (`lanes`, `cold_ms`, `hit_ms`, `gain`, their ratio, and
-`shared`, the fewest cached tokens any of the B hit). Records
+`shared`, the fewest cached tokens any of the B hit). For each pair that serves exact acceptance it measures a spec cell: the greedy
+decode tokens/s at each batch size b (powers of two up to `lanes`, and `lanes`) with its speculative rounds and without them on the
+same handle, recorded as `spec` per bucket (`b`, `on_tok_s`, `off_tok_s`), and proves that the decode without rounds equals its
+target alone's (greedy and each seed). A pair's cell comes from a passing record, else from the signed index entry of its manifest and
+arch (the index `serve` is given). At open, where the cell measured the pair slower without rounds at the concurrency served (the
+caller's pin of running requests, else the pair's lanes; each size by the smallest measured b at or above it), the engine opens its target alone
+instead; an opened pair runs no round in a step whose number of active sequences the cell measured faster without them. Every path
+gives the same tokens. `index build` carries each pair's cell in its entry as `spec` (`{bucket: {b, on_tok_s, off_tok_s}}`). An encoder-decoder pack is checked
+for its transcription instead: a request sampled on the device, greedy and at temperature 1 with each seed, must equal the engine's host
+sampler over the same logits; a passing record lists its buckets as `sampled`, and `serve` takes a transcription `temperature` (and
+`seed`) only on those (elsewhere it refuses the parameter, `unsupported_parameter`). Records
 the result per arch in `FILE.check.json`, bound to the manifest's sha256 (a run on another arch's device adds that arch). `index build`
 lists a paired target (from minor 5 any target) only on arches with a passing record, and no variant on an arch whose record failed.
 Prints `{"pairs", "targets", "failures", "proved"}` (`proved`: per bucket the `invariant_over` values whose proof passed); exit 1 when

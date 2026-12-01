@@ -31,10 +31,9 @@ def turn_parser():
 
 def turn(d):
     """{"reasoning", "tools"}: the parts of the turn format the engine reads this tokenizer's output by (tokenizer.TURNS); false without one."""
-    from .tokenizer import HFTokenizer
-    t = HFTokenizer(d).turn
-    kinds = {k for k, _ in (t or {}).get("parts", {}).values()}
-    return dict(reasoning="reasoning" in kinds, tools="tool" in kinds)
+    from .tokenizer import HFTokenizer, kinds
+    k = kinds(HFTokenizer(d).turn)
+    return dict(reasoning="reasoning" in k, tools="tool" in k)
 
 
 def main(argv=None):

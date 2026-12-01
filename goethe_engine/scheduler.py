@@ -21,6 +21,7 @@ class Config:
     policy: str = "lpm"  # "fcfs" | "lpm"
     prefix_cache: bool | None = None  # None: on where the backend can share KV pages (paged, no recurrent state), else off
     spec_k: int = 0
+    spec_off: frozenset | None = None  # active batch sizes at which a pair's decodes run without rounds; None: the backend's (spec.rounds_off)
     kv_dtype: str = "f16"  # api.Model sets the backend's: fp8 when asked, or with kv=auto on a pack that has only fp8 KV
 
 
@@ -145,7 +146,7 @@ class Scheduler:
                         continue
                     trees[s.sid] = t.fit(cfg.spec_k, s.limit - s.nout - 1)
         snaps = bool(kv.snaps or kv.bsnaps)
-        i, empty, spec_round = 0, _EMPTY_TREE, self.spec_round
+        i, empty, spec_round = 0, _EMPTY_TREE, self.spec_round and len(running) not in (cfg.spec_off or ())
         while i < len(running) and budget > 0:
             s = running[i]
             need = len(s.tokens) - s.computed

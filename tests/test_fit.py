@@ -78,3 +78,47 @@ def test_weights_are_the_union_of_parts_and_the_margin_is_the_measured_overhead(
     with pytest.raises(P.PackError):
         P.fit(lad, 0, 5 * G, margin=P.overhead(m, "s1"))                   # 4 GiB parts + 2 GiB overhead > 5 GiB free
     assert P.fit(lad, 0, 6 * G, margin=P.overhead(m, "s1"))[1] == 4 * G
+
+
+def test_a_pool_pinned_in_tokens_is_the_blocks_that_hold_them_checked_by_itself():
+    """serve --kv-pool-tokens: ceil(tokens / block rows) blocks, sized without a device too; refused with the numbers in tokens where
+    they do not fit, and where the ladder keeps no paged KV or declares no block size. A pinned pool smaller than one full context
+    opens where the largest pool would need that context."""
+    base = 15 * G + 10 ** 8 + 8 * G // 10                                  # weights + fixed + 8 slots; a block 2 MB of 32 rows
+    assert P.fit([bucket(8)], 0, 20 * G, margin=G, tokens=3201) == (101, base + 101 * 2 * 10 ** 6)
+    assert P.fit([bucket(8)], 0, None, tokens=3201) == (101, None)
+    with pytest.raises(P.PackError, match=r"a pool of 10000000 tokens needs .*at most 49600 tokens fit"):
+        P.fit([bucket(8)], 0, 20 * G, margin=G, tokens=10 ** 7)
+    with pytest.raises(P.PackError, match="keeps no paged KV pool"):
+        P.fit([bucket(8, block=0, rows=0)], 0, 20 * G, margin=G, tokens=64)
+    b = bucket(8); del b["resident"]
+    with pytest.raises(P.PackError, match="declares no KV block size"):
+        P.fit([b], 0, 20 * G, margin=G, tokens=64)
+    with pytest.raises(P.PackError, match="one full context of KV"):
+        P.fit([bucket(8, block=G)], 0, 20 * G, margin=G)                    # one full context: 128 blocks of 1 GB
+    assert P.fit([bucket(8, block=G)], 0, 20 * G, margin=G, tokens=64) == (2, base + 2 * G)
+
+
+def test_open_sizes_the_pool_to_pinned_tokens_or_refuses(tmp_path, key, mocklib, monkeypatch):
+    """A decoder handle opens a pool of the pinned tokens (the library's num_blocks), and refuses a pool the free memory cannot hold
+    (code oom); a model type without a KV pool refuses the pin before anything opens."""
+    from goethe_engine import api, registry
+    from goethe_engine.errors import OutOfMemory
+    from goethe_engine.gc_c import GcBackend
+    from toypack import toy_pack
+    G = 1 << 30
+
+    def mut(m):
+        for b in m["buckets"]:
+            b["resident"] = dict(weights=G, wset="w", fixed=0, slot=G // 100, slots=b["ncol"], block=G // 100, block_rows=4)
+    pack, w, _ = toy_pack(str(tmp_path), key, mocklib, mutate=mut)
+    monkeypatch.setattr(P, "device_free", lambda i=None: 3 * G)
+    be = GcBackend(pack, w, B=2, sku="mock", trusted=(key.kid,), pool_tokens=101)
+    assert be.geometry.num_blocks == 26
+    be.close()
+    with pytest.raises(OutOfMemory, match="a pool of 1000 tokens needs") as e:
+        GcBackend(pack, w, B=2, sku="mock", trusted=(key.kid,), pool_tokens=1000)
+    assert e.value.code == "oom"
+    monkeypatch.setattr(registry, "pack_type", lambda p: "embedding")
+    with pytest.raises(P.PackError, match="keeps no KV pool"):
+        api.Model(pack, w, pool_tokens=101)

@@ -3,7 +3,8 @@ frames [T, F] and writes that sequence's cross-attention KV into a pool of its o
 cross_geometry), read-only; the decoder is the ordinary step plus cross attention, so the Engine loop runs unchanged.
 
 Seq2SeqRunner  Engine whose requests carry frames; a sequence is encoded the first time it reaches a step (also after a preemption:
-               release frees both pools, the encoder is deterministic), and the prefix cache is off (a decoder prefix depends on its audio)
+               release frees both pools, the encoder is deterministic), and the prefix cache is off (a decoder prefix depends on its audio);
+               a temperature above 0 only where the backend's sampling is proved (GcSeq2Seq: its pack check record lists it as sampled)
 GcSeq2Seq      backend over a gc-c pack whose library reports GC_L_SEQ2SEQ: gc.h 1.2 gc_encode, then gc_step as for a decoder
 RefSeq2Seq     CPU reference model and its backend: ref_seq2seq.py (torch), importable from here"""
 import ctypes as C
@@ -12,6 +13,7 @@ import numpy as np
 
 from .backend import KVGeometry
 from .engine import Engine
+from .errors import UnsupportedParameter
 from .embed import Layout12
 from .gc_c import GcBackend, Layout
 from .scheduler import Config
@@ -44,6 +46,8 @@ class GcSeq2Seq(GcBackend):
         self.cross_geometry = KVGeometry(io.get("max_frames", self.enc_frames), self.max_seqs, io.get("layers", 0), io.get("heads", 0),
                                          io.get("head_dim", 0))
         self.prefix_cache = False
+        s = self.record(pack).get("sampled")   # pack check proved its device-sampled transcription equal to the host sampler's
+        self.sampled = isinstance(s, list) and self.bucket["id"] in s
 
     def encode(self, sid, frames):
         f = np.ascontiguousarray(frames.detach().cpu().numpy() if hasattr(frames, "detach") else frames, dtype=np.float32)
@@ -90,6 +94,9 @@ class Seq2SeqRunner(Engine):
         be = self.backend._be
         if frames is None or frames.ndim != 2 or frames.shape[1] != be.enc_feat or not 1 <= frames.shape[0] <= be.enc_frames:
             raise ValueError(f"an encoder-decoder request needs frames [1 .. {be.enc_frames}, {be.enc_feat}]")
+        if params is not None and params.temperature > 0 and not be.sampled:
+            raise UnsupportedParameter("temperature: this pack's check record does not prove a sampled transcription equal to the host "
+                                       "sampler on this device's arch; transcription is greedy here (temperature 0)", "temperature")
         super().add_request(rid, prompt, params)
         self.frames[rid] = frames
 

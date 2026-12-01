@@ -17,8 +17,10 @@ index.json (signed by index.sig, sign.py scheme, detached over the exact bytes):
                 "max_ctx": int, "lanes": int,                         # optional: pack plan's numbers for the variant
                 "ttft": {"lanes": int >= 2, "gain": number, "serial_ms": number, "batch_ms": number},     # optional: pack check's widest
                 "decode": {"lanes": int >= 2, "gain": number, "one_tok_s": number, "batch_tok_s": number},   # TTFT, decode and
-                "prefix": {"lanes": int >= 2, "gain": number, "cold_ms": number, "hit_ms": number}}]}   # shared-prefix cells of
+                "prefix": {"lanes": int >= 2, "gain": number, "cold_ms": number, "hit_ms": number},   # shared-prefix cells of
                                                               #   the variant on that arch (measurements, never a gate)
+                "spec": {pair target bucket id: {"b": [int], "on_tok_s": [number], "off_tok_s": [number]}}}]}   # optional: pack
+                                                              #   check's spec cell of each pair; a client without the record opens by it
 Unknown extra keys are ignored; any other "version" is refused."""
 import argparse
 import glob
@@ -30,6 +32,7 @@ import sys
 from datetime import datetime, timezone
 
 from . import __version__, pack, sign, structure
+from .spec import rounds_off
 
 SCHEMA, VERSION = "gc-pack-index", 3
 HEX = re.compile(r"^[0-9a-f]{64}$")
@@ -95,6 +98,12 @@ def validate_entry(e, i):
         need(t is None or (isinstance(t, dict) and isinstance(t.get("lanes"), int) and t["lanes"] >= 2
                            and all(type(t.get(k)) in (int, float) and t[k] >= 0 for k in ("gain",) + ks)),
              f"{w}: {c} is {{lanes >= 2, gain, {', '.join(ks)}}}")
+    sp = e.get("spec")
+    try:   # the one shape rule of a spec cell: the one its reader applies
+        ok = sp is None or (isinstance(sp, dict) and all(isinstance(c, dict) and c and rounds_off(c, 1) is not None for c in sp.values()))
+    except (KeyError, TypeError, ValueError):
+        ok = False
+    need(ok, f"{w}: spec is {{pair target bucket: {{b, on_tok_s, off_tok_s}}}}")
 
 
 def verify(raw, sig, last_serial=0, now=None, trusted=None):
@@ -139,8 +148,8 @@ def entries(path, tier="base", min_engine=__version__, trusted=None, left=None, 
     whose sources pin no revision (nothing a client could download), a paired target (from minor 5 any target) on an arch without a passing pack check
     of every pair of that variant on that arch (with
     untested, listed at tier "untested" instead, so a client can say so), any variant on an arch whose pack check failed. Each entry
-    carries its variant's max_ctx and lanes (pack plan), so a client sizes the model before it downloads the pack, and its widest cell
-    of each kind (CELLS: ttft, decode, prefix) on that arch when pack check measured one. A pack left with no entry is refused. O(variants x buckets)."""
+    carries its variant's max_ctx and lanes (pack plan), so a client sizes the model before it downloads the pack, its widest cell
+    of each kind (CELLS: ttft, decode, prefix) on that arch when pack check measured one, and the spec cell of each of its pairs there. A pack left with no entry is refused. O(variants x buckets)."""
     f, _, _, size, raw, _, v = pack._open_signed(path, None, None, trusted)
     f.close()
     need(v == 3, f"{path}: pack {v}: this index lists pack 3")
@@ -179,6 +188,8 @@ def entries(path, tier="base", min_engine=__version__, trusted=None, left=None, 
                      f"{path}: --min-engine {min_engine} is below goethe-engine {c['engine']}, which ran its pack check on {arch}")
             ids = [b["id"] for b in m["buckets"] if b["variant"] == vid and b["requires"]["arch"] == arch]
             cells = {k: max(xs, key=lambda x: x["lanes"]) for k in CELLS if (xs := [x for x in map((c or {}).get(k, {}).get, ids) if x])}
+            if sp := {i: x for i in ids if (x := (c or {}).get("spec", {}).get(i))}:
+                cells["spec"] = sp
             out.append(dict(model=model, arch=arch, abi_major=3, runtime=m["runtime"], tier=tier if checked else "untested", file=os.path.basename(path),
                             manifest_sha256=hashlib.sha256(raw).hexdigest(), sig=sig, size=size, min_engine=min_engine,
                             max_ctx=plan[vid]["max_ctx"], lanes=plan[vid]["lanes"], **cells))
