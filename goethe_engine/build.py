@@ -186,8 +186,7 @@ def handles(pack, weights, trusted, sku):
             drop()
             opens.append(("pair" if d else "alone", numerics, B) + ((bucket,) if bucket else ()))
             held.append(((d, numerics, B, bucket), Model(pack, weights, drafter=d, B=B, numerics=numerics, trusted=trusted, sku=sku,
-                                                         **({"bucket": bucket} if bucket else {}))))
-            held[0][1].backend.spec_off = frozenset()   # the proofs run a pair's rounds: a recorded spec cell never steers them
+                                                         cells=False, **({"bucket": bucket} if bucket else {}))))   # a recorded cell never steers a proof
         mo = held[0][1].with_config(cfg or None)
         try:
             yield mo

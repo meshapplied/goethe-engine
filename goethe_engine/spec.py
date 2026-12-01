@@ -305,7 +305,7 @@ def rounds_off(cell, n):
         return frozenset()
     b, on, off = cell["b"], cell["on_tok_s"], cell["off_tok_s"]
     if not (0 < len(b) == len(on) == len(off) and b == sorted(set(b)) and all(type(x) is int and x > 0 for x in b)
-            and all(isinstance(x, (int, float)) for x in on + off)):
+            and all(type(x) in (int, float) and x >= 0 for x in on + off)):
         raise ValueError(f"spec cell {cell!r}: b ascending positive sizes, on_tok_s and off_tok_s one number each")
     at = lambda k: min(bisect_left(b, k), len(b) - 1)
     return frozenset(k for k in range(1, n + 1) if off[at(k)] > on[at(k)])

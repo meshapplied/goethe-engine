@@ -59,7 +59,7 @@ class Model:
         self.type = R.pack_type(pack)
         self.kind = KIND[self.type]
         if self.type in ("decoder", "encoder-decoder"):
-            kw.update(B=B, ctx=ctx, plen=plen, act=act, kv=kv, drafter_weights=drafter and files(drafter))
+            kw.update(B=B, ctx=ctx, plen=plen, act=act, kv=kv, drafter_weights=drafter and files(drafter), seqs=(config or {}).get("max_num_seqs"))
         self.backend = R.open_backend(pack, files(weights), mesh=R.Mesh.single(device), sku=sku, trusted=trusted, store=store,
                                       numerics=numerics, **kw)
         self._kv, self._eos_ids = kv, eos_ids

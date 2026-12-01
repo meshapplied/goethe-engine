@@ -891,7 +891,7 @@ def build(args):
         media = registry.pack_type(args.pack) == "media"         # a media model's weights are its projector and its text model
         mo = api.Model([args.pack] + list(args.overlay or []), args.weights if media else args.weights[0],
                        drafter=args.weights[1] if len(args.weights) > 1 and not media else None,
-                       device=args.device, store=args.store, B=args.max_running_requests or 8, numerics=args.numerics, act=args.act,
+                       device=args.device, store=args.store, B=args.max_running_requests or 8, numerics=args.numerics, act=args.act, index=args.index,
                        kv=args.kv, config=dict(max_num_seqs=args.max_running_requests, max_model_len=args.context_length,
                                                kv_dtype=None if args.kv == "auto" else args.kv))
         if mo.type == "media":                   # the library tokenizes; the text model GGUF carries the template and the pieces
@@ -932,6 +932,8 @@ def parser():
     ap.add_argument("--ref-type", choices=("decoder", "embedding", "encoder-decoder"), default="decoder", help="model type of the --ref model")
     ap.add_argument("--overlay", action="append", metavar="FILE", help="signed overlay of the pack (more arches, formats): repeatable")
     ap.add_argument("--store", metavar="DIR", help="pack 4 blob store directory (default $GOETHE_BLOB_STORE)")
+    ap.add_argument("--index", metavar="DIR", help="the signed pack index (index.json, index.sig) whose entry's spec cell chooses a pair or "
+                                                   "its target alone where the pack has no pack check record")
     ap.add_argument("--device", type=int, default=-1, help="device ordinal (default: the current device)")
     return ap
 
