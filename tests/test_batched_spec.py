@@ -191,7 +191,7 @@ def test_pack_check_verifies_batched_spec_pass_and_fail(monkeypatch):
 
     import goethe_engine.api as api_mod
     monkeypatch.setattr(api_mod, "Model", make_fake_model(corrupt_batch=False))
-    res_ok = B.check("toy.gcpack", "w", "d", n=8)
+    res_ok = B.check("toy.gcpack", "w", "d", n=8, cells=True)
     assert res_ok["failures"] == []
     assert set(res_ok["pairs"]) == {"target.mock.K1.4v.256", "target.mock.K1.4b4v.256"}
     assert [(k, x["lanes"]) for k, x in res_ok["decode"].items()] == [("target.mock.K1.4b4v.256", 4)], "a batched pair's decode cell"
@@ -571,12 +571,14 @@ def test_a_pair_decodes_without_rounds_where_its_spec_cell_measured_them_slower(
                 assert {n for n, spec in seen if spec} == {1, 2, 3, 4}, seen   # every size the staggered limits pass through
 
 
+@pytest.mark.parametrize("cells", [True, False])
 @pytest.mark.parametrize("env,fails", [({}, None), ({"GCK_MOCK_PLAIN_BAD": "1"}, f"{PAIR}: a decode without speculative rounds differs")])
-def test_pack_check_records_a_pairs_spec_cell_and_proves_its_decode_without_rounds(tmp_path, key, mocklib, monkeypatch, env, fails):
-    """pack check times a pair's decode with its rounds and without them at each batch size (1, 2, 4 of 4 lanes) on the same handle, and
-    proves the decode without rounds samples what the target alone samples (greedy and each seed). The mock's round costs 5 ms and
-    a decode without one nothing, so the cell measures rounds slower at every size and a pair opened beside the record runs none;
-    a decode without rounds that differs fails the check, and its record steers nothing."""
+def test_pack_check_records_a_pairs_spec_cell_and_proves_its_decode_without_rounds(tmp_path, key, mocklib, monkeypatch, env, fails, cells):
+    """pack check with --cells times a pair's decode with its rounds and without them at each batch size (1, 2, 4 of 4 lanes) on the
+    same handle, and with or without cells proves the decode without rounds samples what the target alone samples (greedy and each
+    seed). The mock's round costs 5 ms and a decode without one nothing, so the cell measures rounds slower at every size and a pair
+    opened beside the record runs none; a decode without rounds that differs fails the check, and its record steers nothing, as does
+    a record without cells."""
     from goethe_engine import sign
     from goethe_engine.api import Model
     monkeypatch.setenv("GCK_MOCK_DECODE_US", "5000")
@@ -585,9 +587,14 @@ def test_pack_check_records_a_pairs_spec_cell_and_proves_its_decode_without_roun
     pack, w, dw = lane_pair(tmp_path, key, mocklib, monkeypatch)
     monkeypatch.setattr(sign, "TRUSTED_KEY_IDS", (key.kid,))
     with pytest.raises(SystemExit) as done:
-        P.main(["check", pack, "--weights", w, dw, "--sku", "mock"])
+        P.main(["check", pack, "--weights", w, dw, "--sku", "mock"] + ["--cells"] * cells)
     r = json.load(open(pack + ".check.json"))["arches"]["sm_120a"]
     assert done.value.code == int(bool(fails)) and ((not r["failures"]) if fails is None else any(fails in f for f in r["failures"])), r
+    if not cells:
+        assert r["cells"] is False and "spec" not in r and "decode" not in r, r
+        with Model(pack, w, drafter=dw, B=4, sku="mock", trusted=(key.kid,)) as mo:
+            assert (mo.backend.spec, mo.backend.spec_off) == (True, set())
+        return
     c = r["spec"][PAIR]
     assert c["b"] == [1, 2, 4] and all(off > on for on, off in zip(c["on_tok_s"], c["off_tok_s"])), c
     d = r["decode"][PAIR]   # the pair's decode cell: its rounds at 4 against 1, from the same measurement
@@ -602,7 +609,7 @@ def test_pack_check_records_a_pairs_spec_cell_and_proves_its_decode_without_roun
                 offs.append(self.cfg.spec_off)
         monkeypatch.setattr(Engine, "__init__", spy)
         with pytest.raises(SystemExit):
-            P.main(["check", pack, "--weights", w, dw, "--sku", "mock"])
+            P.main(["check", pack, "--weights", w, dw, "--sku", "mock", "--cells"])
         assert offs.count(frozenset({1, 2, 3, 4})) == 1 and set(offs) == {frozenset(), frozenset({1, 2, 3, 4})}, offs
 
 
