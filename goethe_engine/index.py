@@ -149,7 +149,8 @@ def entries(path, tier="base", min_engine=__version__, trusted=None, left=None, 
     of every pair of that variant on that arch (with
     untested, listed at tier "untested" instead, so a client can say so), any variant on an arch whose pack check failed. Each entry
     carries its variant's max_ctx and lanes (pack plan), so a client sizes the model before it downloads the pack, its widest cell
-    of each kind (CELLS: ttft, decode, prefix) on that arch when pack check measured one, and the spec cell of each of its pairs there. A pack left with no entry is refused. O(variants x buckets)."""
+    of each kind (CELLS: ttft, decode, prefix) on that arch when pack check measured one, and the spec cell of each of its pairs there
+    (a record of a check without cells has none: the entry is listed without them, named in left). A pack left with no entry is refused. O(variants x buckets)."""
     f, _, _, size, raw, _, v = pack._open_signed(path, None, None, trusted)
     f.close()
     need(v == 3, f"{path}: pack {v}: this index lists pack 3")
@@ -190,6 +191,8 @@ def entries(path, tier="base", min_engine=__version__, trusted=None, left=None, 
             cells = {k: max(xs, key=lambda x: x["lanes"]) for k in CELLS if (xs := [x for x in map((c or {}).get(k, {}).get, ids) if x])}
             if sp := {i: x for i in ids if (x := (c or {}).get("spec", {}).get(i))}:
                 cells["spec"] = sp
+            if c and c.get("cells") is False:   # listed all the same, without cells
+                left.append(f"the cells of {vid} on {arch}: its pack check ran without --cells")
             out.append(dict(model=model, arch=arch, abi_major=3, runtime=m["runtime"], tier=tier if checked else "untested", file=os.path.basename(path),
                             manifest_sha256=hashlib.sha256(raw).hexdigest(), sig=sig, size=size, min_engine=min_engine,
                             max_ctx=plan[vid]["max_ctx"], lanes=plan[vid]["lanes"], **cells))
