@@ -253,6 +253,53 @@ def test_a_turn_reads_reasoning_content_and_whole_tool_calls_alike_streamed_or_n
     assert join(Turn(_Chars(), fmt).feed(ids, True)) == join(sum((t.feed([i]) for i in ids), []) + t.feed([], True)) == want
 
 
+@pytest.mark.parametrize("fmt,ids,want", [
+    (dict(PAIRS, parts={1008: ("tool", None)}), [1008, *_s('[{"name":"f","arguments":{}},{"name":"g","arguments":{"a":1}}]')],
+     [("tool", {"name": "f", "arguments": "{}"}), ("tool", {"name": "g", "arguments": '{"a": 1}'})]),   # a list of calls, to the end
+    (dict(PAIRS, parts={1008: ("tool", None)}), [1008, *_s("[]")], [("content", "[]")]),
+    (dict(PAIRS, call=r"(?P<name>\w+)\n(?P<args>.*)"), [1008, *_s('f\n{"a":1}'), 1009], [("tool", {"name": "f", "arguments": '{"a": 1}'})]),
+    (dict(PAIRS, call=r"(?P<name>\w+)\n(?P<args>.*)"), [1008, *_s('{"name":"f"}'), 1009], [("content", '{"name":"f"}')]),   # not its form
+])
+def test_a_tool_part_reads_a_list_of_calls_or_the_rows_own_form(fmt, ids, want):
+    from goethe_engine.tokenizer import Turn
+    assert Turn(_Chars(), fmt).feed(ids, True) == want
+
+
+@pytest.mark.parametrize("prompt,want", [
+    ([*_s("q"), 1010, 1006, *_s("\n")], [("reasoning", "hm"), ("content", "ok")]),   # the template opened the reasoning
+    ([1006, *_s("q"), 1010, *_s("\n")], [("content", "hmok")]),                      # behind a role header: outside every part
+    ([1010, 1006, *_s("x"), 1007, *_s("\n")], [("content", "hmok")]),                # closed in the prompt
+])
+def test_a_turn_starts_inside_the_part_its_prompt_opened(prompt, want):
+    from goethe_engine.tokenizer import Turn
+    t = Turn(_Chars(), dict(PAIRS, edges={1006, 1007, 1008, 1009, 1010}), prompt)
+    import itertools
+    got = [(k, "".join(v for _, v in g)) for k, g in itertools.groupby(t.feed([*_s("hm"), 1007, *_s("ok")], True), key=lambda p: p[0])]
+    assert got == want
+
+
+def test_a_chat_reply_starts_inside_the_part_its_prompt_opened(srv):
+    """The byte tokenizer's chat prompt ends in '>': read as a marker that opens the reasoning (closed by the end token), the whole
+    reply is reasoning."""
+    base, s = srv
+    s.tok.turn = dict(parts={ord(">"): ("reasoning", 256)}, edges=())
+    try:
+        st, j = call(base, "/v1/chat/completions", dict(messages=[{"role": "user", "content": "hi"}], max_tokens=8, temperature=0))
+    finally:
+        del s.tok.turn
+    m = j["choices"][0]["message"]
+    assert st == 200 and m["content"] == "" and m["reasoning_content"], j
+
+
+def test_tools_are_refused_where_the_row_reads_no_calls():
+    tool = [dict(type="function", function=dict(name="f", parameters={}))]
+    body = dict(messages=[{"role": "user", "content": "x"}], tools=tool)
+    assert serve.chat_options(body, type("T", (), dict(turn=PAIRS))())["tools"] == tool
+    for fmt in (None, dict(parts={1006: ("reasoning", 1007)}), dict(parts={})):
+        with pytest.raises(serve.ApiError, match="cannot read this model's tool calls"):
+            serve.chat_options(body, type("T", (), dict(turn=fmt))())
+
+
 def test_a_choice_stops_on_content_only_and_keeps_one_call_when_asked():
     calls = [1001, 1005, *_s('{"name":"f","args":{}}'), 1002] * 2
     c = serve.Choice(_Chars(), ("hm",), FMT, one_call=True)

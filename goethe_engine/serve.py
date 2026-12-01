@@ -19,7 +19,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import numerics_kw as NK, pack as P_
-from .tokenizer import ByteTokenizer, HFTokenizer, Turn
+from .tokenizer import ByteTokenizer, HFTokenizer, Turn, kinds
 
 MAX_BODY = 8 << 20
 UNSUPPORTED = ("functions", "function_call", "suffix", "best_of", "echo")
@@ -51,8 +51,8 @@ class ApiError(Exception):
 class Choice:
     """One output sequence: its turn's parts, stop strings on its content, the first tool call only when one_call."""
 
-    def __init__(self, tok, stops, fmt=None, one_call=False):
-        self.turn, self.stops, self.one_call, self.held, self.text, self.reasoning = Turn(tok, fmt), stops, one_call, "", "", ""
+    def __init__(self, tok, stops, fmt=None, one_call=False, prompt=()):
+        self.turn, self.stops, self.one_call, self.held, self.text, self.reasoning = Turn(tok, fmt, prompt), stops, one_call, "", "", ""
         self.calls, self.stopped, self.finish, self.ntok = [], False, None, 0
         self.lp, self.lp_sent, self.lp_off = [], 0, 0   # (token, (log-probability, top)) per token; how many a stream sent; text offset
 
@@ -123,7 +123,7 @@ def chat_options(body, tok):
         raise ApiError(400, "tool_choice must be auto or none", code="unsupported_parameter", param="tool_choice")
     if tools is not None and not (isinstance(tools, list) and all(isinstance(t, dict) for t in tools)):
         raise ApiError(400, "tools must be a list of tool objects", code="invalid_parameter", param="tools")
-    if tools and tok.turn is None:
+    if tools and "tool" not in kinds(tok.turn):
         raise ApiError(400, "tools are not supported: the engine cannot read this model's tool calls", code="unsupported_parameter", param="tools")
     kw = dict(tools=tools if tools and choice != "none" else None)
     if body.get("reasoning_effort") is not None:
@@ -505,7 +505,7 @@ class Handler(BaseHTTPRequestHandler):
                     engine_done.add(o.index)
                 if o.index in closed:
                     continue
-                c = chs.setdefault(o.index, Choice(s.tok, stops, s.tok.turn if chat else None, body.get("parallel_tool_calls") is False))
+                c = chs.setdefault(o.index, Choice(s.tok, stops, s.tok.turn if chat else None, body.get("parallel_tool_calls") is False, prompt))
                 parts = c.feed(o.token_ids, final=o.finished, lps=o.logprobs)
                 if o.finished and not c.finish:
                     c.finish = "length" if o.finish_reason == "length" else "tool_calls" if c.calls else "stop"
