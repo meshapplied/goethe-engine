@@ -100,6 +100,8 @@ SEEDS = (1, 2, 3)
 DRAWS = 4096     # seeded continuations per side of a rejection pair's distribution test
 TTFT_REPS = 8    # timed single prefills and timed steps of B; each side keeps its fastest
 DECODE = (16, 3)   # decode cell: tokens per request after its first, runs per side; each side keeps its fastest
+DECODE_BY = ((0.7, 8), (1.0, 8), (0.0, 2048))   # the decode cell's other classes, one run per side: (temperature, prompt tokens), a long
+                                                # one cut to the pool
 HIT = 8          # tokens per request of the prefix-hit proof: B = 8 of them fit beside their shared prefix in a small pool at once
 
 
@@ -152,7 +154,8 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
     serial_ms / batch_ms: about 1 where the runtime serializes prefill, up to B where it batches). Each of those, and each pair bucket with
     lanes B > 1, also has a decode cell, a measurement and never a failure: the aggregate greedy decode tokens/s of B requests against one
     request's on the same handle (decode records per bucket lanes B, one_tok_s, batch_tok_s and gain batch_tok_s / one_tok_s: about 1
-    where the runtime decodes its lanes in a serial loop, up to B where it batches). Each of those whose handle keeps a prefix cache
+    where the runtime decodes its lanes in a serial loop, up to B where it batches; by: the same at each DECODE_BY class, sampled at
+    temperature 0.7 and 1.0 and greedy behind a long prompt cut to what B requests fit in the pool). Each of those whose handle keeps a prefix cache
     also has a shared-prefix cell, a measurement and never a failure: B prompts behind one cached prefix (up to 256 tokens) admitted
     together against the same prompts on a runner without the cache (prefix records per bucket lanes B, cold_ms, hit_ms, gain cold_ms /
     hit_ms, and shared: the fewest cached tokens any of the B hit, 0 where nothing was reused). Each pair handle that serves exact acceptance
@@ -323,11 +326,12 @@ def _check(model, drafter, n, draws, cells):
             if got != want:
                 s = seeds[[x == y for x, y in zip(got, want)].index(False)]
                 failures.append(f"{bid}: a request that hits a cached prefix continues unlike it cold (B={b}, {f'seed {s}' if s else 'greedy'})")
-    def rate(mo, k):   # greedy tokens/s of k requests decoding together once each has its first token, the fastest of DECODE[1] runs
-        v, r, best = mo.backend.vocab_size - 2, mo.runner, 0.0
-        for rep in range(DECODE[1]):
+    def rate(mo, k, temperature=0.0, plen=8, reps=DECODE[1]):   # tokens/s of k requests decoding together once each has its first token,
+        v, r, best = mo.backend.vocab_size - 2, mo.runner, 0.0          # the fastest of reps runs; sampled ones seeded per request
+        for rep in range(reps):
             for i in range(k):
-                r.add_request(i, [1 + (rep * 97 + i * 13 + j * 7) % v for j in range(8)], mo.sampling(max_tokens=DECODE[0] + 1, temperature=0.0))
+                r.add_request(i, [1 + (rep * 97 + i * 13 + j * 7) % v for j in range(plen)],
+                              mo.sampling(max_tokens=DECODE[0] + 1, temperature=temperature, seed=rep * k + i + 1 if temperature else None))
             first, t, toks = set(), None, 0
             while r.has_work():
                 for o in r.step():
@@ -346,7 +350,21 @@ def _check(model, drafter, n, draws, cells):
         except RuntimeError as e:
             failures.append(f"{bid}: a decode request fails: {e}")
         else:
-            decode[bid] = dict(lanes=lanes, gain=round(both / one, 3), one_tok_s=round(one, 1), batch_tok_s=round(both, 1))
+            decode[bid] = dict(lanes=lanes, gain=round(both / one, 3), one_tok_s=round(one, 1), batch_tok_s=round(both, 1), by=classes(mo, bid, lanes))
+    def classes(mo, bid, lanes):   # the decode cell's DECODE_BY classes beside its greedy short one: [{temperature, ctx, one/batch tok/s, gain}]
+        g, out = mo.backend.geometry, []   # room: a prompt that B requests with their tokens and a pair's chained rounds fit in the pool
+        room = min(mo.runner.cfg.max_model_len, g.num_blocks // lanes * g.block_size) - DECODE[0] - 2 - 2 * getattr(mo.backend, "spec_width", 0)
+        for t, want in DECODE_BY:
+            plen = min(want, room)
+            if plen < want and plen <= DECODE_BY[0][1]:   # no long prompt fits beside B of them: no long class
+                continue
+            try:
+                one, both = rate(mo, 1, t, plen, 1), rate(mo, lanes, t, plen, 1)   # one run each: the handle is warm from the cell's own
+            except RuntimeError as e:
+                failures.append(f"{bid}: a decode request fails (temperature {t}, {plen} prompt tokens): {e}")
+                continue
+            out.append(dict(temperature=t, ctx=plen, gain=round(both / one, 3), one_tok_s=round(one, 1), batch_tok_s=round(both, 1)))
+        return out
     def rounds(mo, bid, lanes):   # a pair handle that serves exact acceptance: its decode without rounds, greedy and each seed, compared
         off = mo.with_config(dict(spec_off=frozenset(range(1, lanes + 1))))   # with the target alone's below; with cells its spec cell
         try:   # too: greedy decode tok/s at each batch size b (powers of two up to lanes, and lanes) with its rounds and without them
@@ -360,7 +378,8 @@ def _check(model, drafter, n, draws, cells):
             return
         spec[bid] = dict(b=bs, on_tok_s=[round(x, 1) for x, _ in r], off_tok_s=[round(y, 1) for _, y in r])
         if lanes > 1:   # the decode cell of the pair: its rounds at B = lanes against one
-            decode[bid] = dict(lanes=lanes, gain=round(r[-1][0] / r[0][0], 3), one_tok_s=round(r[0][0], 1), batch_tok_s=round(r[-1][0], 1))
+            decode[bid] = dict(lanes=lanes, gain=round(r[-1][0] / r[0][0], 3), one_tok_s=round(r[0][0], 1), batch_tok_s=round(r[-1][0], 1),
+                               by=classes(on, bid, lanes))
     def prompt(mo, k):   # k varied ids inside the vocabulary and the handle's room for n more tokens
         return [1 + (i * 131 + 7) % (mo.backend.vocab_size - 2) for i in range(min(k, (mo.backend.max_len - 2 * n) // 2))]
     def turn(mo):   # turn 1 runs on past its snapshot, another conversation runs on the slot, then turn 2 (turn 1 + 16 tokens) restores turn 1

@@ -291,6 +291,10 @@ def test_pack_check_proves_a_pack_without_pairs_and_index_build_lists_it_only_wh
     assert lanes or sorted(r["decode"]) == r["targets"] and all(x["lanes"] in (2, 8) and (not timed or (x["gain"] < 1.5) == serial)
                                                                 and x["gain"] == pytest.approx(x["batch_tok_s"] / x["one_tok_s"], abs=0.01)
                                                                 for x in r["decode"].values()), r
+    # its classes: sampled at T 0.7 and 1.0, and greedy behind a long prompt (cut to the pool), each with the same gain rule
+    assert lanes or all([(c["temperature"], c["ctx"] > 8) for c in x["by"]] == [(0.7, False), (1.0, False), (0.0, True)]
+                        and all((not timed or (c["gain"] < 1.5) == serial) and c["gain"] == pytest.approx(c["batch_tok_s"] / c["one_tok_s"], abs=0.01)
+                                for c in x["by"]) for x in r["decode"].values()), r
     # the shared-prefix cell: B prompts behind one cached prefix, every one a hit of its whole blocks (the mock's are 4 rows)
     assert lanes or sorted(r["prefix"]) == r["targets"] and all(x["shared"] >= 8 and x["shared"] % 4 == 0
                                                                 and x["gain"] == pytest.approx(x["cold_ms"] / x["hit_ms"], abs=0.01)
