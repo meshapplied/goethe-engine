@@ -1,4 +1,4 @@
-/* Mock libgck: the whole gc.h ABI 1.3 (or 1.2 with -DGC_MOCK_ABI_12) on the CPU, deterministic, no model. Logits are a
+/* Mock libgck: the whole gc.h ABI 1.5 (or 1.2 with -DGC_MOCK_ABI_12) on the CPU, deterministic, no model. Logits are a
  * hash of the KV rows a sequence sees (same function as tests/conftest.py), so a wrong block table, stale row, wrong
  * tree path, or broken GC_W_PREV_TOKEN changes tokens. A step with prefill items costs PREFILL_US once (a runtime that batches
  * prefill), or once per prefill item with GCK_MOCK_SERIAL_PREFILL (one that serializes it), so pack check's TTFT cell can time it;
@@ -7,7 +7,9 @@
  * returns, gc_step_wait sleeps until it is done, and gck_mock_idle_s counts the seconds the device had nothing queued. A pair serves
  * GCK_MOCK_SPEC_LANES streams (default 1), each in its own slot, and reads GC_W_PREV_TOKEN at the slot's own position. With
  * GCK_MOCK_SEQ2SEQ a handle is an encoder-decoder (gc.h 1.2): gc_encode hashes a sequence's frames into every row it reads;
- * GCK_MOCK_SAMPLE_SKEW draws a device sample one step late (a device sampler off the host's contract). */
+ * GCK_MOCK_SAMPLE_SKEW draws a device sample one step late (a device sampler off the host's contract); GCK_MOCK_EDIT_SKEW drops a row's logit bias
+ * (1.5 device edits off the host's). */
+#include <stddef.h>
 #define _POSIX_C_SOURCE 199309L
 #include "../../abi/gc.h"
 #include <math.h>
@@ -53,6 +55,9 @@ typedef struct {
   uint64_t logits_cap;
   float *feats;
   uint64_t feats_cap;
+  float *lp;     /* 1.5 logprobs rows, as gc_step_out's */
+  int32_t *lpt;
+  uint64_t lp_cap;
   double done;   /* when the device finishes it */
 } async_slot;
 
@@ -104,7 +109,7 @@ static int argmax_masked(const float *lg, const uint32_t *mask, uint32_t mwords)
 }
 
 static int sample_row(const float *lg, const uint32_t *mask, uint32_t mwords,
-                      float temp, float top_p, uint32_t top_k, uint64_t seed, uint64_t step_idx) {
+                      float temp, float top_p, uint32_t top_k, float min_p, uint64_t seed, uint64_t step_idx) {
   for (int v = 0; v < VOCAB; v++) if (isnan(lg[v])) return -1;
   float x[VOCAB];
   float xmax = -INFINITY;
@@ -145,6 +150,7 @@ static int sample_row(const float *lg, const uint32_t *mask, uint32_t mwords,
     c[i] = acc;
   }
   if (top_k > 0 && (int)top_k < k) k = (int)top_k;
+  while (k > 1 && e[k - 1] < (double)min_p) k--;   /* e descends from 1: min_p keeps a prefix */
   if (k < 1) k = 1;
   double u = gc_uniform(seed, step_idx);
   double target = u * c[k - 1];
@@ -233,7 +239,8 @@ GC_API int gc_layout_get(gc_handle *h, gc_layout *o) {
   if (h->spec && getenv("GCK_MOCK_SPEC")) l.flags |= GC_L_DEVICE_SAMPLE;
   l.flags |= GC_L_ASYNC;
   if (!h->spec) {
-    l.flags |= GC_L_DEVICE_SAMPLE | GC_L_DEVICE_BITMASK | GC_L_FLAT;
+    l.flags |= GC_L_DEVICE_SAMPLE | GC_L_DEVICE_BITMASK | GC_L_FLAT | GC_L_DEVICE_MIN_P | GC_L_DEVICE_PENALTY | GC_L_DEVICE_BIAS |
+               GC_L_DEVICE_LOGPROBS;
     l.n_graph_buckets = 4;
     l.graph_buckets[0] = 1;
     l.graph_buckets[1] = 2;
@@ -333,7 +340,7 @@ static int spec_step(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
       float lg[VOCAB];
       for (int v = 0; v < VOCAB; v++) lg[v] = rowv(hh, v);
       int t = rej ? reject_row(lg, w->temperature, w->seed, step + j, !strcmp(mode, "reject_p"))
-            : samp ? sample_row(lg, NULL, 0, w->temperature, w->top_p, w->top_k, w->seed, step + j) : argmax_masked(lg, NULL, 0);
+            : samp ? sample_row(lg, NULL, 0, w->temperature, w->top_p, w->top_k, 0.0f, w->seed, step + j) : argmax_masked(lg, NULL, 0);
       o->tokens[r + j] = t;
       hh = fold(hh, t, n + j);
     }
@@ -366,7 +373,47 @@ typedef struct {
   uint64_t seed;
   uint64_t step_idx;
   const uint32_t *bitmask;
+  const gc_work *ext;   /* 1.5 fields: the caller's work when its size covers them */
 } item_view;
+
+#ifndef GC_MOCK_ABI_12
+/* GC_W_EDITS on a row, in gc.h's order (sampling.py processed() bit for bit on float32). */
+static int edit_row(float *x, const gc_work *w) {
+  for (uint32_t i = 0; i < w->n_bias; i++) {
+    if (w->bias_tokens[i] < 0 || w->bias_tokens[i] >= VOCAB) return 0;
+    if (!getenv("GCK_MOCK_EDIT_SKEW")) x[w->bias_tokens[i]] += w->bias[i];
+  }
+  float r = w->repetition_penalty;
+  for (uint32_t i = 0; i < w->n_counts; i++) {
+    int t = w->count_tokens[i];
+    if (t < 0 || t >= VOCAB) return 0;
+    if (r != 0.0f && r != 1.0f) x[t] = x[t] > 0 ? x[t] / r : x[t] * r;
+  }
+  for (uint32_t i = 0; i < w->n_counts; i++) {
+    int t = w->count_tokens[i];
+    x[t] -= w->frequency_penalty * (float)w->counts[i];
+    if (w->counts[i]) x[t] -= w->presence_penalty;
+  }
+  return 1;
+}
+
+/* GC_W_LOGPROBS: the token's log-probability and the top n of the raw row (log-softmax in double), ties by ascending id. O(n V). */
+static void logprob_row(const float *lg, int tok, uint32_t n, float *lp, int32_t *ids) {
+  double m = -INFINITY, s = 0.0;
+  for (int v = 0; v < VOCAB; v++) if (lg[v] > m) m = lg[v];
+  for (int v = 0; v < VOCAB; v++) s += exp((double)lg[v] - m);
+  double lse = m + log(s);
+  lp[0] = tok >= 0 ? (float)((double)lg[tok] - lse) : NAN;
+  int used[VOCAB] = {0};
+  for (uint32_t i = 0; i < n && i < VOCAB; i++) {
+    int b = -1;
+    for (int v = 0; v < VOCAB; v++) if (!used[v] && (b < 0 || lg[v] > lg[b])) b = v;
+    used[b] = 1;
+    ids[i] = b;
+    lp[1 + i] = (float)((double)lg[b] - lse);
+  }
+}
+#endif
 
 static int unpack_items(gc_handle *h, const gc_step_in *in, item_view *iv, uint32_t *out_n) {
 #ifndef GC_MOCK_ABI_12
@@ -412,7 +459,10 @@ static int unpack_items(gc_handle *h, const gc_step_in *in, item_view *iv, uint3
     iv[i].blocks = w->blocks;
     iv[i].n_blocks = w->n_blocks;
     iv[i].want = w->want;
-    if (w->size >= sizeof(gc_work)) {
+#ifndef GC_MOCK_ABI_12
+    iv[i].ext = w->size >= sizeof(gc_work) ? w : NULL;
+#endif
+    if (w->size >= offsetof(gc_work, min_p)) {   /* the 1.3 fields */
       iv[i].temperature = w->temperature;
       iv[i].top_p = w->top_p;
       iv[i].top_k = w->top_k;
@@ -469,6 +519,15 @@ static int exec_step(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
   if (dev_tok ? o->tokens_cap < rows : (!(in->flags & GC_S_HOST_LOGITS) || o->logits_cap < (uint64_t)rows * VOCAB))
     return fail(h, GC_E_CAPACITY, "output buffer too small");
   if (frows && o->feats_cap < (uint64_t)frows * FEAT) return fail(h, GC_E_CAPACITY, "feats buffer too small");
+#ifndef GC_MOCK_ABI_12
+  for (uint32_t i = 0; i < n; i++) {
+    const item_view *w = &iv[i];
+    if (!(w->flags & (GC_W_EDITS | GC_W_LOGPROBS))) continue;
+    if (!w->ext || !dev_tok || w->want > 1 || (w->flags & GC_W_SPEC)) return fail(h, GC_E_ARG, "edits or logprobs: a token row of work 1.5");
+    if ((w->flags & GC_W_LOGPROBS) && (o->size < sizeof(gc_step_out) || o->logprobs_cap < rows || w->ext->logprobs > GC_LOGPROBS_MAX))
+      return fail(h, GC_E_CAPACITY, "logprobs buffer too small");
+  }
+#endif
   int force_nan = getenv("GCK_MOCK_FORCE_NAN") != NULL;
   int break_prev = getenv("GCK_MOCK_BREAK_PREV_TOKEN") != NULL;
   uint32_t r = 0, fr = 0;
@@ -530,12 +589,25 @@ static int exec_step(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
         if (dev_tok) {
           const uint32_t *bm = ((w->flags & GC_W_BITMASK) && w->bitmask) ? w->bitmask + (uint64_t)local_r * w->bitmask_words : NULL;
           int picked;
+          float x[VOCAB], min_p = 0.0f;
+          memcpy(x, lg, sizeof x);
+#ifndef GC_MOCK_ABI_12
+          if (w->flags & GC_W_EDITS) {
+            if (!edit_row(x, w->ext)) return fail(h, GC_E_ARG, "an edit names a token outside the vocabulary");
+            min_p = w->ext->min_p;
+          }
+#endif
           if (w->flags & GC_W_SAMPLE) {
-            picked = sample_row(lg, bm, w->bitmask_words, w->temperature, w->top_p, w->top_k, w->seed,
+            picked = sample_row(x, bm, w->bitmask_words, w->temperature, w->top_p, w->top_k, min_p, w->seed,
                                 w->step_idx + local_r + (getenv("GCK_MOCK_SAMPLE_SKEW") != NULL));
           } else {
-            picked = argmax_masked(lg, bm, w->bitmask_words);
+            picked = argmax_masked(x, bm, w->bitmask_words);
           }
+#ifndef GC_MOCK_ABI_12
+          if (w->flags & GC_W_LOGPROBS)
+            logprob_row(lg, picked, w->ext->logprobs, o->logprobs + (uint64_t)r * (1 + GC_LOGPROBS_MAX),
+                        o->logprob_tokens + (uint64_t)r * GC_LOGPROBS_MAX);
+#endif
           o->tokens[r] = picked;
           e->last_tok = picked;
           e->has_last = picked >= 0;
@@ -604,8 +676,19 @@ GC_API int gc_step_begin(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
     sl->feats_cap = o->feats_cap;
     sl->feats = malloc(sl->feats_cap * sizeof(float));
   }
+  uint64_t lp_cap = o->size >= sizeof(gc_step_out) && o->logprobs ? o->logprobs_cap : 0;
+  if (lp_cap > sl->lp_cap) {
+    free(sl->lp);
+    free(sl->lpt);
+    sl->lp_cap = lp_cap;
+    sl->lp = malloc(lp_cap * (1 + GC_LOGPROBS_MAX) * sizeof(float));
+    sl->lpt = malloc(lp_cap * GC_LOGPROBS_MAX * sizeof(int32_t));
+  }
   gc_step_out tmp;
   memset(&tmp, 0, sizeof tmp);
+  tmp.logprobs = sl->lp;
+  tmp.logprob_tokens = sl->lpt;
+  tmp.logprobs_cap = lp_cap;
   tmp.size = sizeof tmp;
   tmp.tokens = sl->tokens;
   tmp.tokens_cap = o->tokens_cap;
@@ -643,6 +726,10 @@ GC_API int gc_step_wait(gc_handle *h, gc_step_out *o) {
   }
   if (o->feats && o->feats_cap && sl->feats) {
     memcpy(o->feats, sl->feats, o->feats_cap * sizeof(float));
+  }
+  if (sl->dev_tok && o->size >= sizeof(gc_step_out) && o->logprobs && o->logprobs_cap >= sl->n_rows && sl->lp) {
+    memcpy(o->logprobs, sl->lp, (uint64_t)sl->n_rows * (1 + GC_LOGPROBS_MAX) * sizeof(float));
+    memcpy(o->logprob_tokens, sl->lpt, (uint64_t)sl->n_rows * GC_LOGPROBS_MAX * sizeof(int32_t));
   }
   sl->used = 0;
   h->q_head = (h->q_head + 1) % MAX_Q;
@@ -728,6 +815,8 @@ GC_API void gc_close(gc_handle *h) {
     free(h->q[i].tokens);
     free(h->q[i].logits);
     free(h->q[i].feats);
+    free(h->q[i].lp);
+    free(h->q[i].lpt);
   }
   free(h->tok);
   free(h->rpos);

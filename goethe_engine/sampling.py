@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cached_property, lru_cache
 
 import numpy as np
 
@@ -34,6 +34,11 @@ class SamplingParams:
     def host_only(self):
         """The first parameter set to a value only the host sampler honors (it needs the request's logits), else None."""
         return next((k for k, off in HOST_ONLY if getattr(self, k) != off), None)
+
+    @cached_property
+    def host_params(self):
+        """Every parameter set to a value only the host sampler or a 1.5 device row honors."""
+        return frozenset(k for k, off in HOST_ONLY if getattr(self, k) != off)
 
     @cached_property
     def edits(self):
@@ -92,6 +97,14 @@ def from_request(r):
             from .errors import InvalidParameter
             raise InvalidParameter("logit_bias keys are token ids", "logit_bias")
     return SamplingParams(**r)
+
+
+@lru_cache(maxsize=256)
+def allowed_mask(ids, vocab):
+    """The packed LSB-first uint32 bitmask of ids (gc.h GC_W_BITMASK). O(vocab / 32 + len(ids)) once per distinct set."""
+    m, a = np.zeros((vocab + 31) // 32, np.uint32), np.asarray(ids, np.int64)
+    np.bitwise_or.at(m, a >> 5, np.left_shift(np.uint32(1), (a & 31).astype(np.uint32)))
+    return m
 
 
 def mix(seed, i):
