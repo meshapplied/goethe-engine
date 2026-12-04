@@ -28,7 +28,8 @@ CHAT_ONLY = ("tools", "tool_choice", "parallel_tool_calls", "reasoning_effort")
 # The body fields each route reads; any other non-null field is refused (unsupported_parameter), never silently ignored.
 FIELDS = {"generate": ("model", "messages", "prompt", "stream", "stream_options", "user", "max_tokens", "max_completion_tokens", "temperature",
                        "top_p", "top_k", "seed", "n", "stop", "frequency_penalty", "presence_penalty", "response_format", "min_p",
-                       "repetition_penalty", "logit_bias", "logprobs", "top_logprobs") + UNSUPPORTED + CHAT_ONLY,
+                       "repetition_penalty", "logit_bias", "logprobs", "top_logprobs", "prompt_logprobs", "allowed_token_ids") +
+                      UNSUPPORTED + CHAT_ONLY,
           "embed": ("model", "input", "encoding_format", "user", "normalize", "dimensions", "truncation")}
 
 
@@ -195,6 +196,8 @@ def sampling(body, srv, plen, chat=False):
             raise ApiError(400, f"{k} is not supported", code="unsupported_parameter", param=k)
     if (body.get("response_format") or {}).get("type", "text") != "text":
         raise ApiError(400, "response_format is not supported", code="unsupported_parameter", param="response_format")
+    if body.get("prompt_logprobs") is not None and body.get("stream"):
+        raise ApiError(400, "prompt_logprobs is not streamed: send it without stream", code="unsupported_parameter", param="prompt_logprobs")
     lp, top = body.get("logprobs"), body.get("top_logprobs")   # chat: a boolean and the top count; completions: the top count
     if chat:
         if lp not in (None, True, False):
@@ -208,7 +211,8 @@ def sampling(body, srv, plen, chat=False):
     mt = body.get("max_completion_tokens", body.get("max_tokens"))
     req = dict(temperature=body.get("temperature", 1.0), top_p=body.get("top_p"), top_k=body.get("top_k"), seed=body.get("seed"),
                max_tokens=srv.ctx if mt is None else mt, n=body.get("n"), logprobs=lp,
-               **{k: body.get(k) for k in ("min_p", "repetition_penalty", "presence_penalty", "frequency_penalty", "logit_bias")})
+               **{k: body.get(k) for k in ("min_p", "repetition_penalty", "presence_penalty", "frequency_penalty", "logit_bias", "prompt_logprobs",
+                                           "allowed_token_ids")})
     from .sampling import from_request
     try:
         return from_request(checked("generate", req, srv))
@@ -485,7 +489,7 @@ class Handler(BaseHTTPRequestHandler):
         stream = bool(body.get("stream"))
         rid, q = s.submit(prompt, params)
         w = (fmt or ChatOut)(self, body, chat, len(prompt))
-        chs, closed, engine_done = {}, set(), set()
+        chs, closed, engine_done, plp = {}, set(), set(), None
         try:
             if stream:
                 self._sse_start()
@@ -506,6 +510,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError(500, o.error or "engine error", "server_error")
                 if o.finished:
                     engine_done.add(o.index)
+                plp = o.prompt_logprobs or plp
                 if o.index in closed:
                     continue
                 c = chs.setdefault(o.index, Choice(s.tok, stops, dict(s.tok.turn, tools=body.get("tools")) if chat and s.tok.turn else None,
@@ -529,7 +534,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
             else:
-                self._json(200, w.body([chs[i] for i in sorted(chs)], u))
+                b = w.body([chs[i] for i in sorted(chs)], u)
+                if params.prompt_logprobs is not None:   # vLLM's shape: None for the first prompt token, then {id: {logprob,
+                    b["prompt_logprobs"] = [None] + [{str(i): dict(logprob=x, decoded_token=s.tok.decode([i])) for i, x in [(t, lp)] + top}
+                                                     for t, (lp, top) in zip(prompt[1:], (plp or [None])[1:])]   # decoded_token}} of it and the top n
+                self._json(200, b)
         except (BrokenPipeError, ConnectionResetError):
             s.cancel(rid)
             self.close_connection = True

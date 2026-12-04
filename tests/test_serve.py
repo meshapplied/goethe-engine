@@ -227,6 +227,21 @@ def test_parameter_refusals_have_one_shape(srv):
         assert e["code"] in codes
 
 
+def test_prompt_logprobs_and_allowed_token_ids(srv):
+    """prompt_logprobs: None for the first prompt token, then each one's entry holding it; allowed_token_ids bounds the text; a streamed
+    prompt_logprobs and an id outside the vocabulary refuse."""
+    base, _ = srv
+    st, j = call(base, "/v1/completions", dict(prompt="hello", max_tokens=2, temperature=0, prompt_logprobs=1))
+    pl = j["prompt_logprobs"]
+    assert st == 200 and len(pl) == 5 and pl[0] is None and all(str(t) in e and e[str(t)]["logprob"] <= 0 for t, e in zip(b"ello", pl[1:])), j
+    st, j = call(base, "/v1/completions", dict(prompt="hello", max_tokens=8, temperature=1.0, seed=3, allowed_token_ids=list(b"ab")))
+    assert st == 200 and set(j["choices"][0]["text"]) <= set("ab") and "prompt_logprobs" not in j, j
+    assert call(base, "/v1/completions", dict(prompt="h", max_tokens=1, prompt_logprobs=0))[1]["prompt_logprobs"] == [None]   # one token: none scored
+    for body, param in ((dict(prompt_logprobs=1, stream=True), "prompt_logprobs"), (dict(allowed_token_ids=[999]), "allowed_token_ids")):
+        st, r = call(base, "/v1/completions", dict(dict(prompt="hi", max_tokens=2), **body))
+        assert st == 400 and r["error"]["param"] == param, (body, r)
+
+
 def test_a_refused_request_leaves_a_kept_alive_connection_usable(srv):
     """A refusal before the body is used (bad key, no route, wrong task) still reads it: the next request on the connection (goethed
     pools them) is parsed from its own start."""

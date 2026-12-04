@@ -28,7 +28,7 @@ class Config:
 class Sequence:
     __slots__ = ("sid", "rid", "index", "params", "seed", "grammar", "tokens", "nprompt", "arrival", "limit",
                  "stop_len", "key", "blocks", "blocks_ver", "computed", "tpages", "restore", "hit", "prefilled",
-                 "preemptions", "preempted", "forks", "finished", "compiled")
+                 "preemptions", "preempted", "forks", "finished", "compiled", "plp")
 
     def __init__(self, sid, rid, index, prompt, params, arrival, seed, grammar, limit):
         self.sid, self.rid, self.index, self.params, self.seed, self.grammar = sid, rid, index, params, seed, grammar
@@ -43,6 +43,7 @@ class Sequence:
         self.forks = params.n - 1 if index == 0 else 0
         self.finished = None
         self.compiled = None
+        self.plp = None if params.prompt_logprobs is None else []   # (log-probability, top) of prompt tokens 1 .. nprompt - 1 so far
 
     @property
     def nout(self):
@@ -66,7 +67,13 @@ class Item:
     @property
     def want(self):
         s, nt = self.seq, len(self.tree.tokens)
-        return nt + 1 if s.computed + self.n - nt >= len(s.tokens) else 0
+        return self.prompt_rows + (nt + 1 if s.computed + self.n - nt >= len(s.tokens) else 0)
+
+    @property
+    def prompt_rows(self):
+        """Rows of this chunk wanted before its sampled one for prompt_logprobs: each that predicts a prompt token not yet scored."""
+        s = self.seq
+        return 0 if s.plp is None else max(0, min(s.computed + self.n, s.nprompt - 1) - max(s.computed, len(s.plp)))
 
     @property
     def parents(self):
