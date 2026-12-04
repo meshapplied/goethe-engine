@@ -567,7 +567,8 @@ def converted(conv, body):
         raise ApiError(400, f"bad request: {e}", code="invalid_request")
 
 
-MEDIA_PARTS = ("image_url", "input_image", "image", "input_audio", "audio_url", "video_url")   # content parts no chat model here reads yet
+MEDIA_PARTS = ("image_url", "input_image", "image", "input_audio", "audio_url", "video_url", "file", "input_file", "document")   # parts no
+# chat model here reads yet: refused, never dropped
 
 
 def _text(c, kinds=("text", "input_text", "output_text"), param="messages"):

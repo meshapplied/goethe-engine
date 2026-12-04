@@ -494,7 +494,7 @@ def test_a_malformed_messages_or_responses_request_is_a_400(conv, body):
 
 @pytest.mark.parametrize("kind", serve.MEDIA_PARTS)
 def test_a_media_content_part_is_refused_never_dropped(kind):
-    """Chat, Anthropic and Responses requests whose content holds an image, audio or video part are a 400 naming it, never answered as text
+    """Chat, Anthropic and Responses requests whose content holds an image, audio, video, file or document part are a 400 naming it, never answered as text
     alone."""
     part = {"type": kind, kind: {"url": "data:,"}}
     for go, param in ((lambda: serve.message(dict(role="user", content=[{"type": "text", "text": "hi"}, part])), "messages"),
