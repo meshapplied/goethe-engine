@@ -265,7 +265,9 @@ class Engine:
         return logits, feats
 
     def _can_chain(self, items, work, dev_tok):
-        if not (self._async and dev_tok and items) or self.inbox or self.sched.waiting or self._discard:
+        # an arrival (an add in the inbox, a waiting request) stops the chain only where admission can change the batch: a free slot
+        full = len(self.sched.running) >= self.cfg.max_num_seqs and all(op == "add" for op, _ in self.inbox)
+        if not (self._async and dev_tok and items) or (self.inbox or self.sched.waiting) and not full or self._discard:
             return False
         if self.drafter is not None or self.feats:
             return False
