@@ -36,7 +36,7 @@ class Engine:
         shut = spec and not caps_of(backend)["state_restore"]   # a pair keeps snapshot pages only when its pack restores them
         snaps = 0 if shut or (getattr(backend, "paged", True) and not bounded) else getattr(backend, "state_pages", 0)
         if cfg.max_num_seqs is None or cfg.prefix_cache is None:   # unset knobs follow what the backend can do; explicit ones are checked below
-            cfg = replace(cfg, max_num_seqs=(1 if linear else min(64, backend.max_seqs)) if cfg.max_num_seqs is None else cfg.max_num_seqs,
+            cfg = replace(cfg, max_num_seqs=(1 if linear else backend.max_seqs) if cfg.max_num_seqs is None else cfg.max_num_seqs,
                           prefix_cache=(snaps > 0 if bounded or not getattr(backend, "paged", True) else not shut and not caps_of(backend)["recurrent"] and getattr(backend, "prefix_cache", True)) if cfg.prefix_cache is None else cfg.prefix_cache)
         if cfg.spec_off is None:   # pack check's measured choice (gc_c reads its spec cell); none: rounds at every batch size
             cfg = replace(cfg, spec_off=getattr(backend, "spec_off", frozenset()))

@@ -15,7 +15,7 @@ _EMPTY_TREE = Tree([], [])
 
 @dataclass
 class Config:
-    max_num_seqs: int | None = None  # None: the backend's capability (up to 64 sequences; 1 on a linear stream)
+    max_num_seqs: int | None = None  # None: the backend's capability (its lanes; 1 on a linear stream)
     max_num_batched_tokens: int = 2048
     max_model_len: int = 4096
     policy: str = "lpm"  # "fcfs" | "lpm"
