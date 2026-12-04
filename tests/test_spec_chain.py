@@ -206,6 +206,34 @@ def test_can_chain_table():
     assert not e._can_chain(items, work, True)                       # a free slot: the arrival joins the next step
 
 
+def test_a_request_thread_appending_to_the_inbox_never_breaks_a_step():
+    """Request threads append to the inbox while the engine thread reads it: the engine reads a snapshot, never the deque as it changes."""
+    import sys
+    import threading
+    e, items, work = spec_round()
+    e.inbox.extend([("add", None)] * 2000)
+    stop, errs, was = threading.Event(), [], sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+
+    def arrive():
+        while not stop.is_set():
+            e.inbox.append(("add", None))
+            e.inbox.popleft()
+    t = threading.Thread(target=arrive)
+    t.start()
+    try:
+        for _ in range(300):
+            try:
+                e._can_chain(items, work, True)
+            except RuntimeError as x:
+                errs.append(x)
+    finally:
+        stop.set()
+        t.join()
+        sys.setswitchinterval(was)
+    assert not errs, errs[0]
+
+
 def test_rounds_keep_chaining_while_a_request_waits_for_a_slot():
     """With every slot taken a new request waits without breaking the chain, then runs once the slot frees; both are exact."""
     be = AsyncSpec()
