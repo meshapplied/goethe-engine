@@ -40,6 +40,11 @@ class RadixCache:
     def __init__(self, pool, bs):
         self.pool, self.bs, self.tick = pool, bs, 0
         self.root = Node([], [], None)
+        self.heap = []   # (last, id, node) per leaf use, lazily: an entry is live while its node is attached, a leaf, at that last
+
+    def _leaf(self, nd):
+        if not nd.children and nd is not self.root:
+            heapq.heappush(self.heap, (nd.last, id(nd), nd))
 
     def _page(self, tokens, i):
         return tuple(tokens[i * self.bs:(i + 1) * self.bs])
@@ -57,6 +62,7 @@ class RadixCache:
                 k += 1
             if touch:
                 child.last = self.tick
+                self._leaf(child)
             out += child.blocks[:k]
             if k < len(child.pages):
                 break
@@ -69,6 +75,7 @@ class RadixCache:
         for c in low.children.values():
             c.parent = low
         node.pages, node.blocks, node.children = node.pages[:k], node.blocks[:k], {low.pages[0]: low}
+        self._leaf(low)
 
     def insert(self, tokens, blocks, start=0):
         """Index blocks for tokens[:len(blocks) * bs]; pages below start are known to be in the tree already.
@@ -84,6 +91,7 @@ class RadixCache:
                     self.pool.incref(b)
                 new.last = self.tick
                 cur.children[new.pages[0]] = new
+                self._leaf(new)
                 canon += blocks[max(i, start):]
                 break
             k = 0
@@ -93,30 +101,35 @@ class RadixCache:
                 self._split(child, k)
             canon += child.blocks[max(0, start - i):]
             child.last = self.tick
+            self._leaf(child)
             cur, i = child, i + k
         return canon
 
     def evict(self, n):
-        """Free up to n blocks from least recently used leaves, trimming a leaf from its tail past unused blocks."""
-        heap, stack, freed = [], [self.root], 0
-        while stack:
-            nd = stack.pop()
-            stack += nd.children.values()
-            if not nd.children and nd is not self.root:
-                heap.append((nd.last, id(nd), nd))
-        heapq.heapify(heap)
-        while freed < n and heap:
-            _, _, nd = heapq.heappop(heap)
+        """Free up to n blocks from least recently used leaves, trimming a leaf from its tail past unused blocks. O((n + stale and in-use
+        leaf entries popped) log H) over the lazy heap H, rebuilt (O(nodes)) only once it outgrows twice the pool."""
+        if len(self.heap) > 2 * len(self.pool.ref) + 64:
+            self.heap = [(nd.last, id(nd), nd) for nd in self.nodes() if not nd.children and nd is not self.root]
+            heapq.heapify(self.heap)
+        freed, kept = 0, []
+        while freed < n and self.heap:
+            e = heapq.heappop(self.heap)
+            nd = e[2]
+            if nd.parent is None or nd.children or e[0] != nd.last:
+                continue   # stale: evicted, no longer a leaf, or touched since
             key = nd.pages[0]
             while freed < n and nd.blocks and self.pool.ref[nd.blocks[-1]] == 1:
                 nd.pages.pop()
                 self.pool.decref(nd.blocks.pop())
                 freed += 1
-            if not nd.blocks:
-                p = nd.parent
-                del p.children[key]
-                if not p.children and p is not self.root:
-                    heapq.heappush(heap, (p.last, id(p), p))
+            if nd.blocks:
+                kept.append(e)   # its tail is in use, or enough is free: a leaf still
+                continue
+            p, nd.parent = nd.parent, None
+            del p.children[key]
+            self._leaf(p)
+        for e in kept:
+            heapq.heappush(self.heap, e)
         return freed
 
     def nodes(self):
