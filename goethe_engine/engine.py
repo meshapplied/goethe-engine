@@ -469,7 +469,7 @@ class Engine:
             return "error"
         if (self.eos and not p.ignore_eos and t in self.eos) or (p.stop_token_ids and t in p.stop_token_ids):
             return "stop"
-        if p.stop_sequences:
+        if p.stop_sequences and len(toks) - s.nprompt >= p.min_tokens:   # no stop sequence before min_tokens (vLLM's rule)
             for q in p.stop_sequences:
                 if toks[-len(q):] == list(q):
                     return "stop"

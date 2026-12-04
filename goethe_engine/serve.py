@@ -53,8 +53,9 @@ class ApiError(Exception):
 class Choice:
     """One output sequence: its turn's parts, stop strings on its content, the first tool call only when one_call."""
 
-    def __init__(self, tok, stops, fmt=None, one_call=False, prompt=(), keep_stop=False):
-        self.keep_stop = keep_stop   # include_stop_str_in_output: the stop string ends the content with it
+    def __init__(self, tok, stops, fmt=None, one_call=False, prompt=(), keep_stop=False, min_tokens=0):
+        self.keep_stop, self.min_tokens = keep_stop, min_tokens   # include_stop_str_in_output: the stop string ends the content with it;
+        # no stop string is looked for before min_tokens tokens (vLLM's rule)
         self.turn, self.stops, self.one_call, self.held, self.text, self.reasoning = Turn(tok, fmt, prompt), stops, one_call, "", "", ""
         self.calls, self.stopped, self.finish, self.ntok = [], False, None, 0
         self.lp, self.lp_sent, self.lp_off = [], 0, 0   # (token, (log-probability, top)) per token; how many a stream sent; text offset
@@ -75,7 +76,7 @@ class Choice:
             elif not (self.one_call and self.calls):
                 self.calls.append(dict(id="call_" + uuid.uuid4().hex[:24], type="function", function=v))
                 out.append((k, dict(index=len(self.calls) - 1, **self.calls[-1])))
-        cut = min(((i, len(s)) for s in self.stops if (i := self.held.find(s)) >= 0), default=None)
+        cut = min(((i, len(s)) for s in self.stops if (i := self.held.find(s)) >= 0), default=None) if self.ntok >= self.min_tokens else None
         if cut:
             text, self.held, self.stopped, self.finish = self.held[:cut[0] + cut[1] * self.keep_stop], "", True, "stop"
         else:
@@ -514,7 +515,8 @@ class Handler(BaseHTTPRequestHandler):
                 if o.index in closed:
                     continue
                 c = chs.setdefault(o.index, Choice(s.tok, stops, dict(s.tok.turn, tools=body.get("tools")) if chat and s.tok.turn else None,
-                                                    body.get("parallel_tool_calls") is False, prompt, body.get("include_stop_str_in_output") is True))
+                                                    body.get("parallel_tool_calls") is False, prompt, body.get("include_stop_str_in_output") is True,
+                                                    params.min_tokens))
                 parts = c.feed(o.token_ids, final=o.finished, lps=o.logprobs)
                 if o.finished and not c.finish:
                     c.finish = "length" if o.finish_reason == "length" else "tool_calls" if c.calls else "stop"
@@ -921,9 +923,16 @@ def build(args):
         return mo.runner, tok, ctx
     seqs = min(args.max_running_requests or be.max_seqs, be.max_seqs)
     eng = registry.runner(be, Config(max_num_seqs=seqs, max_model_len=ctx, kv_dtype="f16" if args.kv == "auto" else args.kv, prefix_cache=getattr(be, "prefix_cache", True),
-                                     **({"max_num_batched_tokens": args.max_num_batched_tokens} if args.max_num_batched_tokens else {})),
+                                     **({"max_num_batched_tokens": args.max_num_batched_tokens} if args.max_num_batched_tokens is not None else {})),
                  eos_ids=tok.eos_ids)
     return eng, tok, ctx
+
+
+def positive(v):
+    """An integer flag that must be at least 1."""
+    if not v.isdigit() or int(v) < 1:
+        raise argparse.ArgumentTypeError(f"{v!r} is not an integer >= 1")
+    return int(v)
 
 
 def parser():
@@ -932,7 +941,7 @@ def parser():
     ap.add_argument("--port", type=int, default=30000)
     ap.add_argument("--context-length", type=int)
     ap.add_argument("--max-running-requests", type=int)
-    ap.add_argument("--max-num-batched-tokens", type=int, help="tokens one engine step runs at most (prefill chunks and decodes; default 2048)")
+    ap.add_argument("--max-num-batched-tokens", type=positive, help="tokens one engine step runs at most (prefill chunks and decodes; default 2048)")
     ap.add_argument("--served-model-name")
     ap.add_argument("--api-key", default=os.environ.get("GOETHE_ENGINE_API_KEY"))
     ap.add_argument("--pack", metavar="FILE", help="signed kernel pack (.gcpack, signature in FILE.sig)")

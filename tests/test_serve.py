@@ -229,7 +229,8 @@ def test_parameter_refusals_have_one_shape(srv):
 
 def test_min_tokens_holds_the_end_back_and_a_stop_string_can_stay(srv):
     """min_tokens: the end token (forced by logit_bias) waits for that many tokens; include_stop_str_in_output keeps the stop string;
-    priority reaches the scheduler; --max-num-batched-tokens sets the step's token budget."""
+    priority reaches the scheduler; --max-num-batched-tokens sets the step's token budget (below 1: refused); no stop string is looked for
+    before min_tokens tokens."""
     base, s = srv
     end, x = dict(logit_bias={"256": 100}), dict(logit_bias={"120": 100})
     for body, text, n, why in ((end, "", 1, "stop"), (dict(end, min_tokens=3), None, 4, "stop"), (dict(x, stop=["x"]), "", 1, "stop"),
@@ -242,6 +243,11 @@ def test_min_tokens_holds_the_end_back_and_a_stop_string_can_stay(srv):
     assert call(base, "/v1/completions", dict(prompt="x", include_stop_str_in_output="yes"))[1]["error"]["param"] == "include_stop_str_in_output"
     e, _, _ = serve.build(serve.parser().parse_args(["--ref", "--max-num-batched-tokens", "64"]))
     assert e.cfg.max_num_batched_tokens == 64
+    for v in ("0", "-3", "x"):   # never read as the default
+        with pytest.raises(SystemExit):
+            serve.parser().parse_args(["--ref", "--max-num-batched-tokens", v])
+    st, j = call(base, "/v1/completions", dict(prompt="hello", max_tokens=8, temperature=0, stop=["x"], min_tokens=3, **x))
+    assert st == 200 and (j["choices"][0]["text"], j["usage"]["completion_tokens"]) == ("xx", 3), j   # the stop is looked for from token 3
 
 
 def test_a_refused_request_leaves_a_kept_alive_connection_usable(srv):
