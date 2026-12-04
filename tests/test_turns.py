@@ -163,3 +163,7 @@ def test_xml_call_values_are_typed_by_the_request_s_tool_schema(tmp_path):
     read = lambda ts: [json.loads(v["arguments"]) for x, v in Turn(tok, dict(tok.turn, tools=ts), head).feed(whole[len(head):], True) if x == "tool"]
     assert read(tools) == [{"zip": "123", "count": 123}]
     assert read(None) == [{"zip": 123, "count": 123}]
+    bad = lambda **p: [dict(type="function", function=dict(name="ship", **p))]
+    for ts in (bad(parameters="x"), bad(parameters=dict(properties=["a"])), bad(parameters=dict(properties=dict(zip="string"))),
+               ["x"], [dict(function="x")], "x"):                         # malformed schemas read as none and never raise
+        assert read(ts) == [{"zip": 123, "count": 123}]

@@ -29,9 +29,10 @@ def xml_calls(text, whole=True, tools=None):
     None when the text is not one. A value is text where the request's tool schema (tools) types it string, else JSON when it parses
     (the template writes strings and numbers alike). O(len(text) + tools)."""
     def value(name, k, v):
-        fs = [t["function"] for t in tools or () if isinstance(t, dict) and isinstance(t.get("function"), dict)]
-        typ = next((((f.get("parameters") or {}).get("properties") or {}).get(k) or {} for f in fs if f.get("name") == name), {})
-        if isinstance(typ, dict) and typ.get("type") in ("string", ["string"]):
+        d = lambda x, key: x.get(key) if isinstance(x, dict) else None    # a malformed schema reads as none
+        fs = [d(t, "function") for t in (tools if isinstance(tools, list) else ())]
+        typ = next((d(d(d(f, "parameters"), "properties"), k) for f in fs if d(f, "name") == name), None)
+        if d(typ, "type") in ("string", ["string"]):
             return v
         try:
             return json.loads(v)
