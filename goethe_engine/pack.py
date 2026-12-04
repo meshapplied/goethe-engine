@@ -168,6 +168,8 @@ def validate(m, loader_abi=ABI):
             day_one(b)
         if "bounds" in (b.get("io") or {}):
             bounds(b, req)
+        if "image" in (b.get("io") or {}) or (b.get("io") or {}).get("media") == "image":
+            image(b, req, pv)
         if "kv_groups" in b:
             kv_groups(b["kv_groups"], f"bucket {b['id']}")
         for rel, h in b["files"].items():
@@ -177,6 +179,9 @@ def validate(m, loader_abi=ABI):
         need(0 <= b.get("weights", 0) < len(m["model"]["weights"]), f"bucket {b['id']}: weights index")
         need(b.get("variant") in m["variants"], f"bucket {b['id']}: variant {b.get('variant')!r} is not in the manifest")
     by = {b["id"]: b for b in m["buckets"]}
+    for b in m["buckets"]:
+        need("image" not in (b.get("io") or {}) or any((e.get("io") or {}).get("media") == "image" and e["sku"] == b["sku"] for e in m["buckets"]),
+             f"bucket {b['id']}: io.image needs an image encode bucket of its SKU")
     for s in m.get("spec", []):
         t, d, pol = by.get(s.get("target")), by.get(s.get("drafter")), s.get("policy") or {}
         if pol.get("kind") not in POLICIES:
@@ -224,6 +229,38 @@ def day_one(b):
          f"{w} invariant_over {inv!r} must be {want}: what its determinism covers as this engine runs it")
     need("bounds" in (b.get("io") or {}), f"{w} io.bounds is required ({{}}: only the parameter schema's ranges)")
     need("kv_groups" in b, f"{w} kv_groups is required ([] for a bucket without KV)")
+
+
+IMAGE_IN = ("patch", "temporal_patch", "merge", "min_pixels", "max_pixels")   # an image encode bucket's io.in integers (>= 1)
+POSITIONS = {"1d": 0, "mrope-thw": 3}   # a target's io.positions.kind -> its sections (rope dims beyond 1d)
+
+
+def image(b, req, pv):
+    """Image input (minor 6, 3.6 / 4.6): an encode bucket with io.media "image" declares the processor (io.in: patch, temporal_patch,
+    merge, min/max pixels, per-channel mean and std, resample), its rows (io.out: dim, deepstack) and max_patches per call; a target
+    declares io.image (the token ids) and io.positions (rope of image tokens). A pack with either requires image."""
+    io, w = b["io"], f"bucket {b['id']}"
+    pos_int = lambda x: isinstance(x, int) and not isinstance(x, bool) and x >= 1
+    need(pv[1] >= 6, f"{w}: image input is a field of minor 6 (3.6, 4.6); this pack is minor {pv[1]}")
+    need("image" in req, f"{w}: a pack with image input lists image in requires")
+    if io.get("media") == "image":
+        i, o, num = io.get("in"), io.get("out"), lambda x: isinstance(x, (int, float)) and not isinstance(x, bool)
+        need(axes(b)[1] == "encode", f"{w}: io.media image is an encode bucket's")
+        need(isinstance(i, dict) and all(pos_int(i.get(k)) for k in IMAGE_IN) and i["min_pixels"] <= i["max_pixels"]
+             and all(isinstance(i.get(k), list) and len(i[k]) == 3 and all(num(x) for x in i[k]) for k in ("mean", "std"))
+             and all(x > 0 for x in i["std"]) and i.get("resample") in ("bicubic", "bilinear"),
+             f"{w}: io.in is {{{', '.join(IMAGE_IN)}: integer >= 1 (min_pixels <= max_pixels), mean, std: 3 numbers (std > 0), "
+             "resample: bicubic | bilinear}")
+        need(isinstance(o, dict) and pos_int(o.get("dim")) and isinstance(o.get("deepstack"), int) and o["deepstack"] >= 0
+             and pos_int(b.get("max_patches")), f"{w}: io.out is {{dim >= 1, deepstack >= 0}} and max_patches >= 1")
+        return
+    im, pos = io.get("image"), io.get("positions")
+    need(b["role"] == "target" and axes(b)[1] != "encode", f"{w}: io.image is a decoding target bucket's")
+    need(isinstance(im, dict) and all(isinstance(im.get(k), int) and not isinstance(im[k], bool) and im[k] >= 0 for k in ("token", "start", "end")),
+         f"{w}: io.image is {{token, start, end}}: token ids")
+    need(isinstance(pos, dict) and pos.get("kind") in POSITIONS and isinstance(pos.get("interleaved"), bool)
+         and isinstance(pos.get("sections"), list) and len(pos["sections"]) == POSITIONS[pos["kind"]] and all(pos_int(x) for x in pos["sections"]),
+         f"{w}: io.positions is {{kind: {' | '.join(POSITIONS)}, sections: one integer >= 1 per rope dim of the kind, interleaved: bool}}")
 
 
 def bounds(b, req):

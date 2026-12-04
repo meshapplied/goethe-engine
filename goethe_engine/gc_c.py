@@ -16,12 +16,14 @@ from .backend import KVGeometry, Work as W
 from .pack_backend import caps_of_bucket, numerics_of
 from .spec import rounds_off
 
-ABI_MAJOR, ABI_MINOR = 1, 0   # 1.1 adds state_pages, 1.2 embed/seq2seq, 1.3 device sample/bitmask/async/flat, 1.4 per-item accept, 1.5 edits
+ABI_MAJOR, ABI_MINOR = 1, 0   # 1.1 adds state_pages, 1.2 embed/seq2seq, 1.3 device sample/bitmask/async/flat, 1.4 per-item accept, 1.5 edits,
+# 1.6 image rows and rope positions
 OK, E_DEVICE, E_CAPACITY = 0, -4, -7
 OPEN_SPEC, OPEN_NO_CHECK = 1, 2
 L_PAGED, L_DEVICE_ARGMAX, L_SPEC, L_BOUNDED = 1, 2, 4, 8
 L_DEVICE_SAMPLE, L_DEVICE_BITMASK, L_ASYNC, L_FLAT = 1 << 6, 1 << 7, 1 << 8, 1 << 9
 W_GREEDY, W_SPEC, W_FEATS, W_SAMPLE, W_BITMASK, W_PREV_TOKEN, W_REJECT, W_EDITS, W_LOGPROBS = 1, 2, 4, 8, 16, 32, 64, 128, 256
+W_ROWS, W_POSITIONS, L_MEDIA_IMAGE = 1 << 9, 1 << 10, 1 << 14
 DEVICE_PARAMS = ((1 << 10, ("min_p",)), (1 << 11, ("repetition_penalty", "presence_penalty", "frequency_penalty")), (1 << 12, ("logit_bias",)),
                  (1 << 13, ("logprobs",)))   # 1.5 layout bit -> the sampling parameters a token row applies on the device
 LOGPROBS_MAX = 20
@@ -64,7 +66,8 @@ class Layout(C.Structure):
         "kv_bytes", "state_bytes", "device_bytes")] + [
         ("state_pages", C.c_uint32), ("pad1", C.c_uint32),
         ("embd_dim", C.c_uint32), ("embd_pool", C.c_uint32), ("enc_frames", C.c_uint32), ("enc_feat", C.c_uint32),
-        ("n_graph_buckets", C.c_uint32), ("graph_buckets", C.c_uint32 * 16), ("pad2", C.c_uint32)]
+        ("n_graph_buckets", C.c_uint32), ("graph_buckets", C.c_uint32 * 16), ("pad2", C.c_uint32),
+        ("pos_dims", C.c_uint32), ("rows_dim", C.c_uint32), ("deepstack", C.c_uint32)]
 
 
 class Work(C.Structure):
@@ -75,7 +78,8 @@ class Work(C.Structure):
                 ("bitmask_words", C.c_uint32), ("seed", C.c_uint64), ("step_idx", C.c_uint64),
                 ("bitmask", _P_U32), ("min_p", C.c_float), ("repetition_penalty", C.c_float), ("presence_penalty", C.c_float),
                 ("frequency_penalty", C.c_float), ("n_counts", C.c_uint32), ("n_bias", C.c_uint32), ("count_tokens", _P_I32),
-                ("counts", _P_U32), ("bias_tokens", _P_I32), ("bias", _P_F32), ("logprobs", C.c_uint32), ("pad3", C.c_uint32)]
+                ("counts", _P_U32), ("bias_tokens", _P_I32), ("bias", _P_F32), ("logprobs", C.c_uint32), ("pad3", C.c_uint32),
+                ("n_rows", C.c_uint32), ("rope_delta", C.c_int32), ("row_at", _P_U32), ("rows", C.c_void_p), ("positions", _P_I32)]
 
 
 class BatchFlat(C.Structure):
@@ -98,6 +102,15 @@ class StepOut(C.Structure):
                 ("pad0", C.c_uint32), ("counts", _P_U32), ("logits", C.c_void_p), ("logits_cap", C.c_uint64),
                 ("logits_dev", C.c_uint64), ("feats", C.c_void_p), ("feats_cap", C.c_uint64), ("logprobs", C.c_void_p),
                 ("logprob_tokens", C.c_void_p), ("logprobs_cap", C.c_uint64)]
+
+
+class MediaIn(C.Structure):
+    _fields_ = [("size", C.c_uint32), ("n_items", C.c_uint32), ("patch_dim", C.c_uint32), ("pad", C.c_uint32), ("grid", _P_U32),
+                ("patches", _P_F32)]
+
+
+class MediaOut(C.Structure):
+    _fields_ = [("size", C.c_uint32), ("n_rows", C.c_uint32), ("rows", C.c_void_p), ("rows_cap", C.c_uint64)]
 
 
 _P_WORK = P_(Work)
@@ -199,10 +212,11 @@ def bind(path):
                gc_copy_blocks=(C.c_int, [C.c_void_p, _P_U32, _P_U32, C.c_uint32]),
                gc_state_save=(C.c_int, [C.c_void_p, C.c_uint64, C.c_uint32]),
                gc_state_restore=(C.c_int, [C.c_void_p, C.c_uint32, C.c_uint64]),
+               gc_encode_media=(C.c_int, [C.c_void_p, P_(MediaIn), P_(MediaOut)]),
                gc_release=(C.c_int, [C.c_void_p, C.c_uint64]), gc_last_error=(C.c_char_p, [C.c_void_p]),
                gc_close=(None, [C.c_void_p]))
     for n, (res, args) in sig.items():
-        if (n.startswith("gc_state_") or n.startswith("gc_step_")) and not hasattr(L, n):
+        if (n.startswith(("gc_state_", "gc_step_")) or n == "gc_encode_media") and not hasattr(L, n):
             continue
         f = getattr(L, n)
         f.restype, f.argtypes = res, args
@@ -411,6 +425,7 @@ class GcBackend:
         self.device_sample = bool(lo.flags & L_DEVICE_SAMPLE)
         self.device_bitmask = bool(lo.flags & L_DEVICE_BITMASK)
         self.device_params = frozenset(k for bit, ks in DEVICE_PARAMS if lo.flags & bit for k in ks)
+        self.media_image = bool(lo.flags & L_MEDIA_IMAGE) and hasattr(self.L, "gc_encode_media")
         self.logprobs_out = {}   # sid -> (log-probability, top [(token, log-probability)]) of its GC_W_LOGPROBS row in the last step unpacked
         self.async_step = bool(lo.flags & L_ASYNC) and hasattr(self.L, "gc_step_begin") and hasattr(self.L, "gc_step_wait")
         self.spec_prev_token = bool(self.async_step and self.spec and (b.get("spec_caps") or {}).get("prev_token"))
@@ -434,6 +449,16 @@ class GcBackend:
         if self.spec_off:
             self._say(f"speculative rounds off at {sorted(self.spec_off)} active sequences: faster without them, as pack check measured")
         self._init_bufs()
+
+    def encode_media(self, grid, patches):
+        """gc.h 1.6: float16 rows [sum of t * h * w / merge^2, rows_dim * (1 + deepstack)] of items with grid [n, 3] (t, h, w) and
+        float32 patches [sum of t * h * w, patch_dim], in item order."""
+        g, p = np.ascontiguousarray(grid, np.uint32), np.ascontiguousarray(patches, np.float32)
+        rows = np.empty((len(p), self.layout.rows_dim * (1 + self.layout.deepstack)), np.float16)   # merge >= 1: at most a row a patch
+        i = MediaIn(C.sizeof(MediaIn), len(g), p.shape[1], 0, g.ctypes.data_as(_P_U32), p.ctypes.data_as(_P_F32))
+        o = MediaOut(C.sizeof(MediaOut), 0, rows.ctypes.data, len(rows))
+        self._ck(self.L.gc_encode_media(self.h, C.byref(i), C.byref(o)))
+        return rows[:o.n_rows]
 
     def _init_bufs(self):
         self._slots = (_StepBuf(), _StepBuf())
@@ -531,6 +556,8 @@ class GcBackend:
 
     def _item_flags(self, w, dev_tok):
         fl = (W_SPEC if w.spec else 0) | (W_FEATS if w.feats else 0) | (W_PREV_TOKEN if w.prev_token else 0)
+        if w.media is not None:
+            fl |= (W_ROWS if w.media[1] is not None else 0) | (W_POSITIONS if w.media[2] is not None else 0)
         if not dev_tok:
             return fl
         if not w.want or (w.greedy and w.bitmask is None):
@@ -746,6 +773,13 @@ class GcBackend:
             if fl & W_LOGPROBS:
                 wi.logprobs = w.edits[6]
                 slot.lp_rows.append((w.sid, rows, w.edits[6]))
+            md = w.media
+            wi.rope_delta = md[3] if md else 0
+            if fl & (W_ROWS | W_POSITIONS):   # O(rows + positions) per item
+                at, rs, ps = (None if x is None else np.ascontiguousarray(x, t) for x, t in zip(md, (np.uint32, np.float16, np.int32)))
+                slot.bm_keep.append((at, rs, ps))
+                wi.n_rows, wi.row_at, wi.rows = (len(at), at.ctypes.data_as(_P_U32), rs.ctypes.data) if rs is not None else (0, None, None)
+                wi.positions = ps.ctypes.data_as(_P_I32) if ps is not None else None
             rows += (spec_w if dev_tok and w.spec and spec_w > want else want)
             if w.feats:
                 nf += nt
@@ -820,7 +854,7 @@ class GcBackend:
         else:
             wi.blocks = None
         wi.want = w.want
-        wi.bitmask_words, wi.bitmask = 0, None
+        wi.bitmask_words, wi.bitmask, wi.rope_delta = 0, None, 0   # this struct also packs work items: no delta left from one
         spec_w = self.layout.spec_width
         rows = spec_w if (self.spec and spec_w > w.want) else w.want
         sin = slot.sin
@@ -832,12 +866,13 @@ class GcBackend:
 
     def _pack(self, slot, work, pad_cols=0):
         dev_tok, slot.lp_rows = self._can_dev_tok(work), []   # (sid, row, n) of each GC_W_LOGPROBS item
-        if (dev_tok and len(work) == 1 and work[0].parents is None and not work[0].feats
+        if (dev_tok and len(work) == 1 and work[0].parents is None and not work[0].feats and work[0].media is None
                 and work[0].bitmask is None and not work[0].sample and len(work[0].tokens) == 1):
             rows, nf = self._pack_one(slot, work[0], pad_cols)
         else:
             use_flat = (getattr(self, "flat_batch", False) and (len(work) > 1 or not getattr(self, "spec", False))
-                        and not (dev_tok and any(w.edits is not None for w in work)))   # 1.5 fields have no flat form
+                        and not (dev_tok and any(w.edits is not None for w in work))
+                        and all(w.media is None for w in work))   # 1.5 and 1.6 fields have no flat form
             rows, nf = (self._pack_flat if use_flat else self._pack_work)(slot, work, dev_tok, pad_cols)
         self._pack_out(slot, len(work), dev_tok, rows, nf)
         return dev_tok

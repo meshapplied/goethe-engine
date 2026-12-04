@@ -1,5 +1,6 @@
 """Pack ABI minor 5: the day-one fields every bucket writes (platform, mesh; on targets every spec_caps key, invariant_over, io.bounds,
-kv_groups), refused when absent or inconsistent, honoured by params.check and checked against the runtime's layout at open."""
+kv_groups), refused when absent or inconsistent, honoured by params.check and checked against the runtime's layout at open; minor 6:
+image input, declared whole or refused."""
 import pytest
 
 from goethe_engine import gc_c, pack as P, params
@@ -146,3 +147,56 @@ def test_a_bucket_without_checkpoints_gets_no_snapshot_pages(tmp_path, key, mock
     be = GcBackend(pack, w, sku="mock", trusted=(key.kid,), B=2)
     assert be.L.gck_mock_last_state_pages() == pages
     be.close()
+
+
+IMAGE_IN = dict(patch=16, temporal_patch=2, merge=2, min_pixels=4096, max_pixels=1 << 24, mean=[0.5] * 3, std=[0.5] * 3, resample="bicubic")
+
+
+def image_fields(m):
+    """Minor 6 image input on the toy pack: the target's token ids and t, h, w positions, and an image encode bucket of its SKU."""
+    minor_fields(m)
+    m["requires"] = ["image"]
+    t = m["buckets"][0]
+    t["io"].update(image=dict(token=7, start=6, end=8), positions=dict(kind="mrope-thw", sections=[16, 24, 24], interleaved=True))
+    enc = dict(t, id="encode.mock.K1.1.256", kind="encode", io=dict(bounds={}, media="image", **{"in": dict(IMAGE_IN)}, out=dict(dim=2, deepstack=1)),
+               max_patches=1024)
+    m["buckets"].append(enc)
+
+
+def enc(**kw):
+    return lambda m: m["buckets"][-1]["io"]["in"].update(kw)
+
+
+@pytest.mark.parametrize("abi,edit,refused", [
+    ("3.6.0", lambda m: None, None),
+    ("3.5.0", lambda m: None, "image input is a field of minor 6"),
+    ("3.6.0", lambda m: m.update(requires=[]), "lists image in requires"),
+    ("3.6.0", lambda m: m["buckets"].pop(), "io.image needs an image encode bucket of its SKU"),
+    ("3.6.0", lambda m: m["buckets"][0]["io"]["positions"].update(sections=[16, 24]), "io.positions is"),
+    ("3.6.0", lambda m: m["buckets"][0]["io"].pop("positions"), "io.positions is"),
+    ("3.6.0", lambda m: m["buckets"][0]["io"]["image"].pop("end"), "io.image is"),
+    ("3.6.0", enc(merge=0), "io.in is"),
+    ("3.6.0", enc(min_pixels=1 << 25), "io.in is"),
+    ("3.6.0", enc(std=[0.5, 0, 0.5]), "io.in is"),
+    ("3.6.0", enc(resample="nearest"), "io.in is"),
+    ("3.6.0", lambda m: m["buckets"][-1]["io"]["out"].update(deepstack=-1), "io.out is"),
+    ("3.6.0", lambda m: m["buckets"][-1].pop("max_patches"), "max_patches >= 1"),
+    ("3.6.0", lambda m: m["buckets"][-1].pop("kind"), "io.media image is an encode bucket's"),
+])
+def test_minor_6_image_input_is_declared_whole_or_refused(tmp_path, key, mocklib, monkeypatch, abi, edit, refused):
+    """Minor 6: a pack's image input (the target's io.image and io.positions, its SKU's encode bucket with io.media image, io.in, io.out
+    and max_patches) is declared whole and requires image, else refused naming the field."""
+    monkeypatch.setitem(P.FEATURES, "image", "0.3.21")
+    pack, _, _ = toy_pack(str(tmp_path), key, mocklib, abi=abi, mutate=lambda m: (image_fields(m), edit(m)))
+    if refused is None:
+        P.verify(pack, trusted=(key.kid,))
+    else:
+        with pytest.raises(P.PackError, match=refused):
+            P.verify(pack, trusted=(key.kid,))
+
+
+def test_this_engine_refuses_a_pack_that_requires_image(tmp_path, key, mocklib):
+    """No image input is served yet: a pack that requires image is refused by name (fail closed), never loaded as text only."""
+    pack, _, _ = toy_pack(str(tmp_path), key, mocklib, abi="3.6.0", mutate=image_fields)
+    with pytest.raises(P.PackError, match=r"requires \['image'\], which goethe-engine"):
+        P.verify(pack, trusted=(key.kid,))
