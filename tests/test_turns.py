@@ -145,3 +145,21 @@ def test_control_tokens_in_user_text_and_tool_results_encode_as_plain_text(tmp_p
     got, plain, added = tok.chat(ms(bad), TOOLS), tok.chat(ms(""), TOOLS), set(tok.t.get_added_vocab().values())
     assert [i for i in got if i in added] == [i for i in plain if i in added]
     assert tok.t.decode(got) == tok.t.apply_chat_template(ms(bad), tools=TOOLS, add_generation_prompt=True, tokenize=False)
+
+
+def test_xml_call_values_are_typed_by_the_request_s_tool_schema(tmp_path):
+    """Qwen4 writes a string "123" and a number 123 alike: the tool's schema decides (a string-typed parameter stays text, an integer
+    one decodes); without a schema a value that parses as JSON decodes."""
+    from transformers.utils.chat_template_utils import _compile_jinja_template
+    from goethe_engine.tokenizer import Turn
+    tok, f = tokenizer(str(tmp_path / "tok"), "qwen4"), FIX["qwen4"]
+    tools = [dict(type="function", function=dict(name="ship", description="ship", parameters=dict(
+        type="object", properties=dict(zip=dict(type="string"), count=dict(type="integer")))))]
+    user = [dict(role="user", content="Ship 123 boxes to 123.")]
+    msg = dict(role="assistant", content="", tool_calls=[call(0, "ship", {"zip": "123", "count": 123}, False)])
+    head = tok.chat(user, tools)
+    whole = tok.encode(_compile_jinja_template(f["template"]).render(messages=user + [msg], tools=tools, add_generation_prompt=False,
+                                                                     bos_token=f["bos"], eos_token=f["eos"]))
+    read = lambda ts: [json.loads(v["arguments"]) for x, v in Turn(tok, dict(tok.turn, tools=ts), head).feed(whole[len(head):], True) if x == "tool"]
+    assert read(tools) == [{"zip": "123", "count": 123}]
+    assert read(None) == [{"zip": 123, "count": 123}]

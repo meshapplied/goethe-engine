@@ -24,10 +24,15 @@ _DS_CALL = r"(?P<name>[^\n]+)\n```json\n(?P<args>.*)\n```"
 _XML_ARG = r"\s*<parameter=([^>\n]+)>\r?\n(.*?)\r?\n</parameter>"
 
 
-def xml_calls(text, whole=True):
-    """[{name, arguments}] of <function=NAME> blocks of <parameter=K> values (JSON when they parse, else the text): the text's one
-    block (whole), else every block in it; None when the text is not one. O(len(text))."""
-    def value(v):
+def xml_calls(text, whole=True, tools=None):
+    """[{name, arguments}] of <function=NAME> blocks of <parameter=K> values: the text's one block (whole), else every block in it;
+    None when the text is not one. A value is text where the request's tool schema (tools) types it string, else JSON when it parses
+    (the template writes strings and numbers alike). O(len(text) + tools)."""
+    def value(name, k, v):
+        fs = [t["function"] for t in tools or () if isinstance(t, dict) and isinstance(t.get("function"), dict)]
+        typ = next((((f.get("parameters") or {}).get("properties") or {}).get(k) or {} for f in fs if f.get("name") == name), {})
+        if isinstance(typ, dict) and typ.get("type") in ("string", ["string"]):
+            return v
         try:
             return json.loads(v)
         except ValueError:
@@ -35,7 +40,7 @@ def xml_calls(text, whole=True):
     ms = [m for m in re.finditer(r"<function=([^>\n]+)>(.*?)</function>", text, re.S) if re.fullmatch(f"(?:{_XML_ARG})*\\s*", m[2], re.S)]
     if whole and not (len(ms) == 1 and ms[0].span() == (0, len(text))):
         return None
-    return [{"name": m[1], "arguments": {k: value(v) for k, v in re.findall(_XML_ARG, m[2], re.S)}} for m in ms]
+    return [{"name": m[1], "arguments": {k: value(m[1], k, v) for k, v in re.findall(_XML_ARG, m[2], re.S)}} for m in ms]
 
 
 TURNS = (dict(parts={"<|message_model|>": ("head", None), "<|content_thinking|>": ("reasoning", "<|end_message|>"),
@@ -56,12 +61,13 @@ def kinds(fmt):
     return {k for k, _ in (fmt or {}).get("parts", {}).values()}
 
 
-def calls(text, args, form=None):
-    """[{name, arguments (a JSON string)}] of a tool part's text: by form (a reader of the text, or a regex with groups name and args),
-    else a JSON object {name, args} or a list of them; None when it is not that (the text then stays content). O(len(text))."""
+def calls(text, args, form=None, tools=None):
+    """[{name, arguments (a JSON string)}] of a tool part's text: by form (a reader of the text and the request's tools, or a regex
+    with groups name and args), else a JSON object {name, args} or a list of them; None when it is not that (the text then stays
+    content). O(len(text))."""
     try:
         if callable(form):
-            js = form(text.strip())
+            js = form(text.strip(), tools=tools)
         elif form:
             m = re.fullmatch(form, text.strip(), re.S)
             js = m and [{"name": m["name"].strip(), args: json.loads(m["args"])}]
@@ -235,7 +241,7 @@ class Turn:
 
     def __init__(self, tok, fmt=None, prompt=()):
         f = fmt or {}
-        self.tok, self.parts, self.args, self.form = tok, f.get("parts", {}), f.get("args"), f.get("call")
+        self.tok, self.parts, self.args, self.form, self.tools = tok, f.get("parts", {}), f.get("args"), f.get("call"), f.get("tools")
         self._open(None, None)
         for t in reversed(prompt):   # a prompt the template ends inside a closed part (its reasoning opened) starts the turn there
             if t in self.parts:
@@ -269,6 +275,6 @@ class Turn:
     def _end(self, out):
         self._put(out, self.ts.flush())
         if self.kind == "tool":
-            cs = calls(self.call, self.args, self.form)
+            cs = calls(self.call, self.args, self.form, self.tools)
             out += [("tool", c) for c in cs] if cs else [("content", self.call)]
         self._open(None, None)
