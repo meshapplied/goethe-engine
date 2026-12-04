@@ -367,10 +367,36 @@ def test_tools_are_refused_where_the_engine_cannot_read_calls_back(srv):
     base, _ = srv
     tool = dict(type="function", function=dict(name="f", parameters={}))
     for path, body in (("/v1/chat/completions", dict(messages=[{"role": "user", "content": "x"}], tools=[tool])),
-                       ("/v1/chat/completions", dict(messages=[{"role": "user", "content": "x"}], tool_choice="required")),
                        ("/v1/completions", dict(prompt="x", tools=[tool]))):
         st, j = call(base, path, body)
         assert st == 400 and j["error"]["code"] == "unsupported_parameter", (body, j)
+
+
+def test_a_forced_tool_choice_answers_calls_of_the_named_or_listed_tools(srv, monkeypatch):
+    """tool_choice required or a named function answers tool calls (whole, streamed as one delta) through a grammar, on a model whose
+    own call syntax the engine cannot read; a choice naming no listed tool, or with response_format, refuses."""
+    pytest.importorskip("xgrammar")
+    from goethe_engine.tokenizer import ByteTokenizer
+    base, s = srv
+    monkeypatch.setattr(s.tok, "chat", lambda ms, tools=None, **kw: ByteTokenizer().chat(ms))   # a template that takes tools
+    fn = lambda n, p: dict(type="function", function=dict(name=n, parameters=dict(type="object", properties=p, required=list(p),
+                                                                                  additionalProperties=False)))
+    tools = [fn("f", {"x": {"type": "boolean"}}), fn("g", {})]
+    body = dict(messages=[{"role": "user", "content": "x"}], tools=tools, max_tokens=100, seed=0,
+                logit_bias={str(ord(c)): -100 for c in " \t\r\n"})   # a random model would wander in the JSON's optional whitespace
+    for choice, names in ((dict(type="function", function=dict(name="f")), {"f"}), ("required", {"f", "g"})):
+        st, j = call(base, "/v1/chat/completions", dict(body, tool_choice=choice, parallel_tool_calls=False))
+        c = j["choices"][0]
+        tc = c["message"].get("tool_calls") or []
+        assert st == 200 and c["finish_reason"] == "tool_calls" and c["message"]["content"] is None and len(tc) == 1, (choice, j)
+        assert tc[0]["function"]["name"] in names and set(json.loads(tc[0]["function"]["arguments"])) == set(tools[tc[0]["function"]["name"] == "g"]["function"]["parameters"]["properties"])
+    evs = sse(base, "/v1/chat/completions", dict(body, tool_choice=dict(type="function", function=dict(name="f"))))
+    deltas = [d["tool_calls"] for e in evs for ch in e["choices"] if (d := ch.get("delta", {})).get("tool_calls")]
+    assert [d[0]["function"]["name"] for d in deltas] == ["f"] and not any(ch.get("delta", {}).get("content") for e in evs for ch in e["choices"])
+    for extra in (dict(tool_choice=dict(type="function", function=dict(name="h"))), dict(tool_choice="required", tools=None),
+                  dict(tool_choice="required", response_format=dict(type="json_object")), dict(tool_choice="any")):
+        st, r = call(base, "/v1/chat/completions", dict(body, **extra))
+        assert st == 400 and (r["error"]["code"], r["error"]["param"]) == ("invalid_parameter", "tool_choice"), (extra, r)
 
 
 def test_earlier_tool_calls_are_refused_where_the_template_drops_them(srv):
@@ -460,9 +486,12 @@ def test_anthropic_and_responses_requests_become_the_same_chat_request():
     assert r["messages"][2] == dict(role="assistant", content="a", tool_calls=[call_])
     for c in (a, r):
         assert c["messages"][0] == dict(role="system", content="sys") and c["messages"][-1] == dict(role="tool", tool_call_id="c1", content="r")
-        assert c["max_tokens"] == 9 and c["tool_choice"] == "auto" and [t["function"]["name"] for t in c["tools"]] == ["f"]
+        assert c["max_tokens"] == 9 and c["tool_choice"] == "required" and [t["function"]["name"] for t in c["tools"]] == ["f"]
         assert [serve.message(m) for m in c["messages"]]
     assert serve.from_responses(dict(input="q"))["messages"] == [dict(role="user", content="q")]
+    named = dict(type="function", function=dict(name="f"))
+    assert serve.from_anthropic(dict(tool_choice=dict(type="tool", name="f")))["tool_choice"] == named
+    assert serve.from_responses(dict(tool_choice=dict(type="function", name="f")))["tool_choice"] == named
 
 
 class _Sink:

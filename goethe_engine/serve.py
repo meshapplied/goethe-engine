@@ -20,7 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import numerics_kw as NK, pack as P_
 from .errors import EngineError, InvalidParameter, Refused
-from .tokenizer import ByteTokenizer, HFTokenizer, Turn, kinds
+from .tokenizer import ByteTokenizer, HFTokenizer, Turn, calls, kinds
 
 MAX_BODY = 8 << 20
 UNSUPPORTED = ("functions", "function_call", "suffix", "best_of", "echo")
@@ -50,10 +50,11 @@ class ApiError(Exception):
 
 
 class Choice:
-    """One output sequence: its turn's parts, stop strings on its content, the first tool call only when one_call."""
+    """One output sequence: its turn's parts, stop strings on its content, the first tool call only when one_call, forced calls."""
 
-    def __init__(self, tok, stops, fmt=None, one_call=False, prompt=()):
+    def __init__(self, tok, stops, fmt=None, one_call=False, prompt=(), forced=False):
         self.turn, self.stops, self.one_call, self.held, self.text, self.reasoning = Turn(tok, fmt, prompt), stops, one_call, "", "", ""
+        self.forced = forced   # the content is forced calls (forced_calls): held whole, then read as calls
         self.calls, self.stopped, self.finish, self.ntok = [], False, None, 0
         self.lp, self.lp_sent, self.lp_off = [], 0, 0   # (token, (log-probability, top)) per token; how many a stream sent; text offset
 
@@ -63,8 +64,12 @@ class Choice:
             return []
         self.ntok += len(ids)
         self.lp += zip(ids, lps or ())
-        out = []
-        for k, v in self.turn.feed(ids, final):
+        out, parts = [], list(self.turn.feed(ids, final))
+        if self.forced:
+            self.held += "".join(v for k, v in parts if k == "content")
+            parts = [(k, v) for k, v in parts if k != "content"] + [("tool", c) for c in (final and calls(self.held, "parameters")) or ()]
+            self.held = "" if any(k == "tool" for k, _ in parts) else self.held
+        for k, v in parts:
             if k == "content":
                 self.held += v
             elif k == "reasoning":
@@ -77,7 +82,7 @@ class Choice:
         if cut >= 0:
             text, self.held, self.stopped, self.finish = self.held[:cut], "", True, "stop"
         else:
-            keep = 0 if final else max((len(s) - 1 for s in self.stops), default=0)
+            keep = 0 if final else len(self.held) if self.forced else max((len(s) - 1 for s in self.stops), default=0)
             text, self.held = self.held[:len(self.held) - keep], self.held[len(self.held) - keep:]
         if text:
             self.text += text
@@ -118,13 +123,18 @@ def message(m):
 
 
 def chat_options(body, tok):
-    """Template arguments of a chat request; tools are refused when the engine cannot read the model's calls back."""
+    """Template arguments of a chat request; tools the model may choose are refused when the engine cannot read its calls back (a
+    forced call is read from the grammar's JSON, forced_calls)."""
     tools, choice = body.get("tools"), body.get("tool_choice")
-    if choice not in (None, "auto", "none"):
-        raise ApiError(400, "tool_choice must be auto or none", code="unsupported_parameter", param="tool_choice")
     if tools is not None and not (isinstance(tools, list) and all(isinstance(t, dict) for t in tools)):
         raise ApiError(400, "tools must be a list of tool objects", code="invalid_parameter", param="tools")
-    if tools and "tool" not in kinds(tok.turn):
+    names = [(t.get("function") or {}).get("name") if isinstance(t.get("function"), dict) else None for t in tools or []]
+    named = isinstance(choice, dict) and choice.get("type") == "function" and isinstance(choice.get("function"), dict)
+    if choice not in (None, "auto", "none") and not ((choice == "required" or named and choice["function"].get("name") in names) and names
+                                                     and all(isinstance(n, str) for n in names)):
+        raise ApiError(400, "tool_choice is auto, none, required or {type: function, function: {name}} naming one of the tools, each "
+                       "tool a function with a name", code="invalid_parameter", param="tool_choice")
+    if tools and choice in (None, "auto") and "tool" not in kinds(tok.turn):
         raise ApiError(400, "tools are not supported: the engine cannot read this model's tool calls", code="unsupported_parameter", param="tools")
     kw = dict(tools=tools if tools and choice != "none" else None)
     if body.get("reasoning_effort") is not None:
@@ -171,7 +181,7 @@ class Server:
                     self.engine.grammar = XGrammarCompiler(getattr(self.tok, "t", None) or self.tok.pieces, self.tok.eos_ids,
                                                            self.engine.backend.vocab_size)
                 except ImportError:
-                    raise ApiError(400, "response_format needs the grammar extra: pip install 'goethe-engine[grammar]'",
+                    raise ApiError(400, "response_format and a forced tool_choice need the grammar extra: pip install 'goethe-engine[grammar]'",
                                    code="unsupported_parameter", param="response_format")
 
     def submit(self, prompt, params):
@@ -213,12 +223,30 @@ def response_format(rf):
     return dict(kind="json_schema", spec=json.dumps(schema))
 
 
+def forced_calls(body):
+    """The structured parameter of a forced tool call (tool_choice required or a named function, checked by chat_options): JSON
+    {name, parameters} per call, a list for required (one item without parallel calls), read back by tokenizer.calls; else None."""
+    choice, fs = body.get("tool_choice"), [t["function"] for t in body.get("tools") or []]
+    if choice in (None, "auto", "none"):
+        return None
+    one = lambda f: {"type": "object", "properties": {"name": {"const": f["name"]}, "parameters": f.get("parameters") or {"type": "object"}},
+                     "required": ["name", "parameters"], "additionalProperties": False}
+    if choice != "required":
+        return dict(kind="json_schema", spec=json.dumps(one(next(f for f in fs if f["name"] == choice["function"]["name"]))))
+    s = dict(type="array", minItems=1, items={"anyOf": [one(f) for f in fs]}, **({"maxItems": 1} if body.get("parallel_tool_calls") is False else {}))
+    return dict(kind="json_schema", spec=json.dumps(s))
+
+
 def sampling(body, srv, plen, chat=False):
     known_fields(body, "generate")
     for k in UNSUPPORTED:
         if body.get(k) not in (None, False):
             raise ApiError(400, f"{k} is not supported", code="unsupported_parameter", param=k)
-    structured = response_format(body.get("response_format"))
+    structured, forced = response_format(body.get("response_format")), chat and forced_calls(body)
+    if structured and forced:
+        raise ApiError(400, "response_format and a forced tool_choice both constrain the output: send one", code="invalid_parameter",
+                       param="tool_choice")
+    structured = structured or forced or None
     lp, top = body.get("logprobs"), body.get("top_logprobs")   # chat: a boolean and the top count; completions: the top count
     if chat:
         if lp not in (None, True, False):
@@ -536,7 +564,7 @@ class Handler(BaseHTTPRequestHandler):
                 if o.index in closed:
                     continue
                 c = chs.setdefault(o.index, Choice(s.tok, stops, dict(s.tok.turn, tools=body.get("tools")) if chat and s.tok.turn else None,
-                                                    body.get("parallel_tool_calls") is False, prompt))
+                                                    body.get("parallel_tool_calls") is False, prompt, chat and forced_calls(body) is not None))
                 parts = c.feed(o.token_ids, final=o.finished, lps=o.logprobs)
                 if o.finished and not c.finish:
                     c.finish = "length" if o.finish_reason == "length" else "tool_calls" if c.calls else "stop"
@@ -618,7 +646,7 @@ def _common(b, max_key):
 
 def from_anthropic(b):
     """An Anthropic Messages request as a chat request: system, text, thinking, tool_use and tool_result blocks, custom tools; tool_choice
-    any or tool asks for a call, which the engine cannot force, so it is auto."""
+    any or tool forces a call (required, or the named function)."""
     ms = [dict(role="system", content=_text(b["system"]))] if b.get("system") else []
     for m in b.get("messages") or []:
         if not isinstance(m, dict):
@@ -646,7 +674,10 @@ def from_anthropic(b):
     if tools:
         out["tools"] = tools
     if b.get("tool_choice"):
-        out["tool_choice"] = "none" if (b["tool_choice"] or {}).get("type") == "none" else "auto"
+        c = b["tool_choice"]
+        t = c.get("type")   # not an object: a malformed request (converted)
+        out["tool_choice"] = dict(type="function", function=dict(name=c.get("name"))) if t == "tool" else \
+            dict(auto="auto", any="required", none="none").get(t, c)   # another shape: refused as a chat tool_choice
     if b.get("stop_sequences"):
         out["stop"] = b["stop_sequences"]
     return out
@@ -677,7 +708,8 @@ def from_responses(b):
     if tools:
         out["tools"] = tools
     if b.get("tool_choice") is not None:
-        out["tool_choice"] = "none" if b["tool_choice"] == "none" else "auto"
+        c = b["tool_choice"]
+        out["tool_choice"] = dict(type="function", function=dict(name=c.get("name"))) if isinstance(c, dict) else c
     return out
 
 
