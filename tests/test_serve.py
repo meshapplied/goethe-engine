@@ -227,6 +227,23 @@ def test_parameter_refusals_have_one_shape(srv):
         assert e["code"] in codes
 
 
+def test_min_tokens_holds_the_end_back_and_a_stop_string_can_stay(srv):
+    """min_tokens: the end token (forced by logit_bias) waits for that many tokens; include_stop_str_in_output keeps the stop string;
+    priority reaches the scheduler; --max-num-batched-tokens sets the step's token budget."""
+    base, s = srv
+    end, x = dict(logit_bias={"256": 100}), dict(logit_bias={"120": 100})
+    for body, text, n, why in ((end, "", 1, "stop"), (dict(end, min_tokens=3), None, 4, "stop"), (dict(x, stop=["x"]), "", 1, "stop"),
+                               (dict(x, stop=["x"], include_stop_str_in_output=True), "x", 1, "stop")):
+        st, j = call(base, "/v1/completions", dict(prompt="hello", max_tokens=8, temperature=0, **body))
+        c = j["choices"][0]
+        assert st == 200 and (c["finish_reason"], j["usage"]["completion_tokens"]) == (why, n) and text in (None, c["text"]), (body, j)
+        assert body.get("min_tokens") is None or len(c["text"]) == 3
+    assert serve.sampling(dict(prompt="x", priority=-2), s, 1).priority == -2
+    assert call(base, "/v1/completions", dict(prompt="x", include_stop_str_in_output="yes"))[1]["error"]["param"] == "include_stop_str_in_output"
+    e, _, _ = serve.build(serve.parser().parse_args(["--ref", "--max-num-batched-tokens", "64"]))
+    assert e.cfg.max_num_batched_tokens == 64
+
+
 def test_a_refused_request_leaves_a_kept_alive_connection_usable(srv):
     """A refusal before the body is used (bad key, no route, wrong task) still reads it: the next request on the connection (goethed
     pools them) is parsed from its own start."""

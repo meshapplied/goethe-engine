@@ -99,6 +99,8 @@ class Engine:
                                        "rejection needs target logits, backend returns device tokens only"), "accept")
         if params.accept is None:
             params = replace(params, accept=acc)
+        if params.min_tokens:
+            params = replace(params, min_stop=tuple({*(() if params.ignore_eos else self.eos), *params.stop_token_ids}))
         # The host sampler applies these to the request's logits, so a speculative walk samples each node from the processed target row
         # with that node's history (exact and rejection acceptance stay exact); a backend without logits (device rounds) refuses them.
         h = params.host_only
