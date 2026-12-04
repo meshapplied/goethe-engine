@@ -8,9 +8,12 @@ import secrets
 
 # Turn formats, one row per model family, each read from the family's own chat template (tests/turns.json names repo and revision):
 # opening marker -> (part, closing marker; None: until the next marker), the call's arguments key, and where a call is not a JSON object
-# {name, arguments key} (or a list of them) its form, a regex with groups name and args (a JSON object); marks: more markers of the family;
-# text_args: the template writes a call's arguments as given, so earlier calls reach it as JSON text, not as the object serve parsed.
-# A vocabulary holding every marker of a row as one token reads its output by the first such row; text outside every part is content.
+# {name, arguments key} (or a list of them) its form, a regex with groups name and args (a JSON object) or a reader of the part's text;
+# marks: more markers of the family;
+# text_args: the template writes a call's arguments as given, so earlier calls reach it as JSON text, not as the object serve parsed;
+# writes: text the family's chat template holds (a call syntax that shares its markers with another family's).
+# A vocabulary holding every marker of a row as one token, under a template holding its writes, reads its output by the first such row;
+# text outside every part is content.
 # A row without a tool part reads no calls: serve refuses tools for it.
 _THINK = {"<think>": ("reasoning", "</think>")}
 _QWEN = {"<tool_call>": ("tool", "</tool_call>")}
@@ -18,8 +21,32 @@ _DS = {"<\uff5ctool\u2581calls\u2581begin\uff5c>": ("head", None), "<\uff5ctool\
        "<\uff5ctool\u2581sep\uff5c>": ("tool", None), "<\uff5ctool\u2581call\u2581end\uff5c>": ("head", None),
        "<\uff5ctool\u2581calls\u2581end\uff5c>": ("content", None)}   # type <sep> name, fenced JSON arguments: one call per sep
 _DS_CALL = r"(?P<name>[^\n]+)\n```json\n(?P<args>.*)\n```"
+_XML_ARG = r"\s*<parameter=([^>\n]+)>\r?\n(.*?)\r?\n</parameter>"
+
+
+def xml_calls(text, whole=True, tools=None):
+    """[{name, arguments}] of <function=NAME> blocks of <parameter=K> values: the text's one block (whole), else every block in it;
+    None when the text is not one. A value is text where the request's tool schema (tools) types it string, else JSON when it parses
+    (the template writes strings and numbers alike). O(len(text) + tools)."""
+    def value(name, k, v):
+        d = lambda x, key: x.get(key) if isinstance(x, dict) else None    # a malformed schema reads as none
+        fs = [d(t, "function") for t in (tools if isinstance(tools, list) else ())]
+        typ = next((d(d(d(f, "parameters"), "properties"), k) for f in fs if d(f, "name") == name), None)
+        if d(typ, "type") in ("string", ["string"]):
+            return v
+        try:
+            return json.loads(v)
+        except ValueError:
+            return v
+    ms = [m for m in re.finditer(r"<function=([^>\n]+)>(.*?)</function>", text, re.S) if re.fullmatch(f"(?:{_XML_ARG})*\\s*", m[2], re.S)]
+    if whole and not (len(ms) == 1 and ms[0].span() == (0, len(text))):
+        return None
+    return [{"name": m[1], "arguments": {k: value(m[1], k, v) for k, v in re.findall(_XML_ARG, m[2], re.S)}} for m in ms]
+
+
 TURNS = (dict(parts={"<|message_model|>": ("head", None), "<|content_thinking|>": ("reasoning", "<|end_message|>"),
                      "<|content_text|>": ("content", "<|end_message|>"), "<|content_invoke_tool_json|>": ("tool", "<|end_message|>")}, args="args"),
+         dict(parts={**_THINK, **_QWEN}, args="arguments", call=xml_calls, writes="<function="),   # Qwen4: XML calls
          dict(parts={**_THINK, **_QWEN}, args="arguments"),                                       # Qwen3
          dict(parts=_QWEN, args="arguments"),                                                    # Qwen2.5
          dict(parts={**_THINK, **_DS}, args="args", call=_DS_CALL, text_args=True),              # DeepSeek-R1
@@ -35,11 +62,14 @@ def kinds(fmt):
     return {k for k, _ in (fmt or {}).get("parts", {}).values()}
 
 
-def calls(text, args, form=None):
-    """[{name, arguments (a JSON string)}] of a tool part's text: by form (a regex with groups name and args), else a JSON object
-    {name, args} or a list of them; None when it is not that (the text then stays content). O(len(text))."""
+def calls(text, args, form=None, tools=None):
+    """[{name, arguments (a JSON string)}] of a tool part's text: by form (a reader of the text and the request's tools, or a regex
+    with groups name and args), else a JSON object {name, args} or a list of them; None when it is not that (the text then stays
+    content). O(len(text))."""
     try:
-        if form:
+        if callable(form):
+            js = form(text.strip(), tools=tools)
+        elif form:
             m = re.fullmatch(form, text.strip(), re.S)
             js = m and [{"name": m["name"].strip(), args: json.loads(m["args"])}]
         else:
@@ -67,10 +97,10 @@ HISTORY = [dict(role="user", content="Hi."),
            dict(role="tool", tool_call_id="call00000", content="sunny")]
 
 
-def keeps_history(render):
-    """True when render(HISTORY) (the prompt text) carries the earlier call: its name and, as a JSON object, its arguments. A template
-    that drops the call (one that writes it only when the turn's content is None, a key transformers 5 deletes) or refuses the
-    conversation does not. O(len(text)^2) over one short fixed prompt, once per tokenizer."""
+def keeps_history(render, form=None):
+    """True when render(HISTORY) (the prompt text) carries the earlier call: its name and its arguments, as a JSON object or as the
+    row's call reader (form) reads them. A template that drops the call (one that writes it only when the turn's content is None, a
+    key transformers 5 deletes) or refuses the conversation does not. O(len(text)^2) over one short fixed prompt, once per tokenizer."""
     f = HISTORY[1]["tool_calls"][0]["function"]
     try:
         text = render(HISTORY)
@@ -83,7 +113,8 @@ def keeps_history(render):
                 yield json.JSONDecoder().raw_decode(text, i)[0]
             except ValueError:
                 pass
-    return f["name"] in text and f["arguments"] in objects()
+    read = form(text, False) if callable(form) else []
+    return f["name"] in text and (f["arguments"] in objects() or f["arguments"] in [c["arguments"] for c in read])
 
 
 DATA = ("user", "system", "tool")   # roles whose content is data: never read as control tokens
@@ -134,13 +165,13 @@ class HFTokenizer:
         ids = ([] if e is None else [e]) + model_stop_ids(path)
         self.vocab_size, self.eos_ids = len(self.t), tuple(dict.fromkeys(ids))
         tid = lambda s: self.t.convert_tokens_to_ids(s)
-        ok = lambda r: all(isinstance(tid(s), int) and tid(s) != self.t.unk_token_id
+        ok = lambda r: r.get("writes", "") in str(self.t.chat_template) and all(isinstance(tid(s), int) and tid(s) != self.t.unk_token_id
                            for s in [*r.get("marks", ()), *(x for o, (_, c) in r["parts"].items() for x in (o, c) if x)])
         self.turn = next((dict(parts={tid(o): (k, c and tid(c)) for o, (k, c) in r["parts"].items()}, args=r.get("args"), call=r.get("call"),
                                text_args=r.get("text_args", False), edges=frozenset(self.t.get_added_vocab().values())) for r in TURNS if ok(r)), None)
         self.marks = re.compile("|".join(map(re.escape, sorted(self.t.get_added_vocab(), key=len, reverse=True))) or "(?!)")
         # a request with earlier tool calls is refused (serve) where the template would drop them; this also compiles the template now
-        self.tool_history = keeps_history(lambda ms: self.decode(self.chat(ms)))
+        self.tool_history = keeps_history(lambda ms: self.decode(self.chat(ms)), (self.turn or {}).get("call"))
 
     def encode(self, text):
         return self.t.encode(text, add_special_tokens=False)
@@ -211,7 +242,7 @@ class Turn:
 
     def __init__(self, tok, fmt=None, prompt=()):
         f = fmt or {}
-        self.tok, self.parts, self.args, self.form = tok, f.get("parts", {}), f.get("args"), f.get("call")
+        self.tok, self.parts, self.args, self.form, self.tools = tok, f.get("parts", {}), f.get("args"), f.get("call"), f.get("tools")
         self._open(None, None)
         for t in reversed(prompt):   # a prompt the template ends inside a closed part (its reasoning opened) starts the turn there
             if t in self.parts:
@@ -245,6 +276,6 @@ class Turn:
     def _end(self, out):
         self._put(out, self.ts.flush())
         if self.kind == "tool":
-            cs = calls(self.call, self.args, self.form)
+            cs = calls(self.call, self.args, self.form, self.tools)
             out += [("tool", c) for c in cs] if cs else [("content", self.call)]
         self._open(None, None)

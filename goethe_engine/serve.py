@@ -508,7 +508,8 @@ class Handler(BaseHTTPRequestHandler):
                     engine_done.add(o.index)
                 if o.index in closed:
                     continue
-                c = chs.setdefault(o.index, Choice(s.tok, stops, s.tok.turn if chat else None, body.get("parallel_tool_calls") is False, prompt))
+                c = chs.setdefault(o.index, Choice(s.tok, stops, dict(s.tok.turn, tools=body.get("tools")) if chat and s.tok.turn else None,
+                                                    body.get("parallel_tool_calls") is False, prompt))
                 parts = c.feed(o.token_ids, final=o.finished, lps=o.logprobs)
                 if o.finished and not c.finish:
                     c.finish = "length" if o.finish_reason == "length" else "tool_calls" if c.calls else "stop"

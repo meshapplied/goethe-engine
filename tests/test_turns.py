@@ -35,7 +35,8 @@ def call(i, n, a, as_text):
 
 # family, (reasoning, content, calls) of the assistant turn, the arguments as a JSON string (a template that concatenates them), and
 # lead: the reasoning the model writes after a generation prompt that opens it, where the template drops it from the rendered turn
-CASES = [("qwen3", (R, C, CALLS), False, False), ("qwen3", (R, C, []), False, False),
+CASES = [("qwen4", (R, C, CALLS), False, False), ("qwen4", (R, C, []), False, False),
+         ("qwen3", (R, C, CALLS), False, False), ("qwen3", (R, C, []), False, False),
          ("qwen2.5", (None, C, CALLS), False, False), ("qwen2.5", (None, C, []), False, False),
          ("deepseek-r1", (R, C, CALLS), True, True), ("deepseek-r1", (R, C, []), True, True),
          ("deepseek-v3", (None, None, CALLS), True, False), ("deepseek-v3", (None, C, []), True, False),
@@ -82,10 +83,12 @@ def test_each_family_matches_its_own_row(tmp_path, fam, repo):
     finally:
         del FIX["none"]
     tok = tokenizer(str(tmp_path / "tok"), fam)
-    want = {"qwen3": 1, "qwen2.5": 2, "deepseek-r1": 3, "deepseek-v3": 4, "mistral": 5, "llama3": 6, "gemma3": 7, "internlm2": 8}[fam]
+    want = {"qwen4": 1, "qwen3": 2, "qwen2.5": 3, "deepseek-r1": 4, "deepseek-v3": 5, "mistral": 6, "llama3": 7, "gemma3": 8, "internlm2": 9}[fam]
     one = lambda s: tok.t.convert_tokens_to_ids(s) not in (None, tok.t.unk_token_id)
-    held = [all(map(one, [*r.get("marks", ()), *(x for o, (_, c) in r["parts"].items() for x in (o, c) if x)])) for r in TURNS]
+    held = [r.get("writes", "") in FIX[fam]["template"] and all(map(one, [*r.get("marks", ()), *(x for o, (_, c) in r["parts"].items() for x in (o, c) if x)]))
+            for r in TURNS]
     assert held.index(True) == want and set(tok.turn["parts"]) == {tok.t.convert_tokens_to_ids(o) for o in TURNS[want]["parts"]}, repo
+    assert tok.turn["call"] == TURNS[want].get("call"), repo
 
 
 @pytest.mark.parametrize("fam", ["deepseek-r1", "deepseek-v3", "qwen3"])
@@ -142,3 +145,25 @@ def test_control_tokens_in_user_text_and_tool_results_encode_as_plain_text(tmp_p
     got, plain, added = tok.chat(ms(bad), TOOLS), tok.chat(ms(""), TOOLS), set(tok.t.get_added_vocab().values())
     assert [i for i in got if i in added] == [i for i in plain if i in added]
     assert tok.t.decode(got) == tok.t.apply_chat_template(ms(bad), tools=TOOLS, add_generation_prompt=True, tokenize=False)
+
+
+def test_xml_call_values_are_typed_by_the_request_s_tool_schema(tmp_path):
+    """Qwen4 writes a string "123" and a number 123 alike: the tool's schema decides (a string-typed parameter stays text, an integer
+    one decodes); without a schema a value that parses as JSON decodes."""
+    from transformers.utils.chat_template_utils import _compile_jinja_template
+    from goethe_engine.tokenizer import Turn
+    tok, f = tokenizer(str(tmp_path / "tok"), "qwen4"), FIX["qwen4"]
+    tools = [dict(type="function", function=dict(name="ship", description="ship", parameters=dict(
+        type="object", properties=dict(zip=dict(type="string"), count=dict(type="integer")))))]
+    user = [dict(role="user", content="Ship 123 boxes to 123.")]
+    msg = dict(role="assistant", content="", tool_calls=[call(0, "ship", {"zip": "123", "count": 123}, False)])
+    head = tok.chat(user, tools)
+    whole = tok.encode(_compile_jinja_template(f["template"]).render(messages=user + [msg], tools=tools, add_generation_prompt=False,
+                                                                     bos_token=f["bos"], eos_token=f["eos"]))
+    read = lambda ts: [json.loads(v["arguments"]) for x, v in Turn(tok, dict(tok.turn, tools=ts), head).feed(whole[len(head):], True) if x == "tool"]
+    assert read(tools) == [{"zip": "123", "count": 123}]
+    assert read(None) == [{"zip": 123, "count": 123}]
+    bad = lambda **p: [dict(type="function", function=dict(name="ship", **p))]
+    for ts in (bad(parameters="x"), bad(parameters=dict(properties=["a"])), bad(parameters=dict(properties=dict(zip="string"))),
+               ["x"], [dict(function="x")], "x"):                         # malformed schemas read as none and never raise
+        assert read(ts) == [{"zip": 123, "count": 123}]
