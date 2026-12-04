@@ -1,8 +1,10 @@
 """Text <-> token ids for the server. ByteTokenizer needs nothing (dev, tests, the CPU reference model); HFTokenizer
 wraps a Hugging Face tokenizer directory through transformers (optional dependency: pip install goethe-engine[serve])."""
+import functools
 import json
 import os
 import re
+import secrets
 
 # Turn formats, one row per model family, each read from the family's own chat template (tests/turns.json names repo and revision):
 # opening marker -> (part, closing marker; None: until the next marker), the call's arguments key, and where a call is not a JSON object
@@ -108,6 +110,9 @@ def keeps_history(render, form=None):
     return f["name"] in text and (f["arguments"] in objects() or f["arguments"] in [c["arguments"] for c in read])
 
 
+DATA = ("user", "system", "tool")   # roles whose content is data: never read as control tokens
+
+
 class ByteTokenizer:
     """Ids 0..255 are bytes; 256 is the end token."""
 
@@ -157,11 +162,20 @@ class HFTokenizer:
                            for s in [*r.get("marks", ()), *(x for o, (_, c) in r["parts"].items() for x in (o, c) if x)])
         self.turn = next((dict(parts={tid(o): (k, c and tid(c)) for o, (k, c) in r["parts"].items()}, args=r.get("args"), call=r.get("call"),
                                text_args=r.get("text_args", False), edges=frozenset(self.t.get_added_vocab().values())) for r in TURNS if ok(r)), None)
+        self.marks = re.compile("|".join(map(re.escape, sorted(self.t.get_added_vocab(), key=len, reverse=True))) or "(?!)")
         # a request with earlier tool calls is refused (serve) where the template would drop them; this also compiles the template now
         self.tool_history = keeps_history(lambda ms: self.decode(self.chat(ms)), (self.turn or {}).get("call"))
 
     def encode(self, text):
         return self.t.encode(text, add_special_tokens=False)
+
+    @functools.cached_property
+    def plain(self):
+        """The tokenizer without its added tokens: text encodes by the model alone, never into a control token. O(vocab), on first use."""
+        from tokenizers import Tokenizer
+        j = json.loads(self.t.backend_tokenizer.to_str())
+        j["added_tokens"] = []
+        return Tokenizer.from_str(json.dumps(j))
 
     def embed_input(self, text):
         """An embedding model's input: the text with the tokenizer's special tokens (cls / sep, bos / eos) as the model was trained."""
@@ -171,11 +185,23 @@ class HFTokenizer:
         if not getattr(self.t, "chat_template", None):
             raise ValueError("the tokenizer has no chat template: use /v1/completions")
         from jinja2 import TemplateError
+        ms, data, nonce = list(template_messages(messages, self.turn)), {}, secrets.token_hex(8)
+        if any(m["role"] in DATA and self.marks.search(m.get("content") or "") for m in ms):
+            # a control token's text in user, system or tool content: the content renders as a placeholder, then encodes as plain text
+            if not hasattr(self.t, "backend_tokenizer"):
+                raise ValueError("message content holds a control token's text, which this tokenizer cannot encode as plain text")
+            for i, m in enumerate(ms):
+                if m["role"] in DATA and m.get("content"):
+                    k = f"\ue000{nonce}{i}\ue000"
+                    data[k], ms[i] = m["content"], dict(m, content=k)
         try:
-            r = self.t.apply_chat_template(template_messages(messages, self.turn), tools=tools, add_generation_prompt=True, tokenize=True, **kw)
+            r = self.t.apply_chat_template(ms, tools=tools, add_generation_prompt=True, tokenize=not data, **kw)
         except TemplateError as e:
             raise ValueError(f"the chat template refused the request: {e}")
-        return list(r["input_ids"] if hasattr(r, "keys") else r)   # transformers 5 returns a mapping
+        if not data:
+            return list(r["input_ids"] if hasattr(r, "keys") else r)   # transformers 5 returns a mapping
+        return [i for s in re.split(f"(\ue000{nonce}[0-9]+\ue000)", r)   # O(len(prompt))
+                for i in (self.plain.encode(data[s], add_special_tokens=False).ids if s in data else self.encode(s))]
 
     def decode(self, ids):
         return self.t.decode(ids, skip_special_tokens=True)

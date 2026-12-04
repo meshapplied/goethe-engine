@@ -1,5 +1,6 @@
 """goethe-engine serve on the CPU reference model: routes, SSE, auth, errors, concurrent batching."""
 import json
+import re
 import threading
 import urllib.error
 import urllib.request
@@ -191,7 +192,7 @@ def test_hf_chat_accepts_a_mapping_result():
     """transformers 5 returns {"input_ids": [...], ...} from apply_chat_template, older versions a list."""
     from goethe_engine.tokenizer import HFTokenizer
     t = HFTokenizer.__new__(HFTokenizer)
-    t.turn = None
+    t.turn, t.marks = None, re.compile("(?!)")
     for r in ({"input_ids": [1, 2, 3], "attention_mask": [1, 1, 1]}, [1, 2, 3]):
         t.t = type("T", (), dict(chat_template="x", apply_chat_template=lambda self, *a, r=r, **k: r))()
         assert t.chat([{"role": "user", "content": "hi"}]) == [1, 2, 3]
