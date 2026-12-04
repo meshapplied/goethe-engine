@@ -492,6 +492,21 @@ def test_a_malformed_messages_or_responses_request_is_a_400(conv, body):
     assert e.value.status == 400
 
 
+@pytest.mark.parametrize("kind", serve.MEDIA_PARTS)
+def test_a_media_content_part_is_refused_never_dropped(kind):
+    """Chat, Anthropic and Responses requests whose content holds an image, audio or video part are a 400 naming it, never answered as text
+    alone."""
+    part = {"type": kind, kind: {"url": "data:,"}}
+    for go, param in ((lambda: serve.message(dict(role="user", content=[{"type": "text", "text": "hi"}, part])), "messages"),
+                      (lambda: serve.converted(serve.from_anthropic, dict(messages=[dict(role="user", content=[part])])), "messages"),
+                      (lambda: serve.converted(serve.from_anthropic, dict(messages=[dict(role="user", content=[
+                          {"type": "tool_result", "tool_use_id": "t", "content": [part]}])])), "messages"),
+                      (lambda: serve.converted(serve.from_responses, dict(input=[dict(role="user", content=[part])])), "input")):
+        with pytest.raises(serve.ApiError) as e:
+            go()
+        assert (e.value.status, e.value.code, e.value.param) == (400, "unsupported_parameter", param) and kind in str(e.value)
+
+
 def test_host_sampler_parameters_and_logprobs(srv):
     """min_p, the penalties and logit_bias are served on a backend that returns logits; logprobs come back in OpenAI's shapes, one entry
     per generated token, streamed with the chunks; the greedy pick is the top entry."""
