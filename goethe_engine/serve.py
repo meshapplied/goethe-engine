@@ -3,11 +3,13 @@
 Routes: POST /v1/chat/completions, POST /v1/completions, POST /v1/messages (Anthropic) and /v1/messages/count_tokens, POST /v1/responses
 (OpenAI Responses, stateless) (JSON or SSE) for a text model; the last two are chat requests in another shape, translated at this door; POST /v1/embeddings for an embedding model;
 POST /v1/audio/transcriptions for an encoder-decoder (JSON {frames: [[f32] * F] * T, prompt: decoder ids, max_tokens}: the features the
-model's encoder takes; greedy unless its pack check proved sampled transcription: then temperature and seed too); GET /v1/models, GET /health.
+model's encoder takes; greedy unless its pack check proved sampled transcription: then temperature and seed too); GET /v1/models, GET /health;
+POST /tokenize and /detokenize (a text model's ids); GET /metrics (Prometheus text).
 Requests from many handler threads join one Engine; the engine thread steps it (continuous batching) and fans the
 token deltas out to per-request queues. Localhost by default."""
 import argparse
 import base64
+import bisect
 import hmac
 import json
 import os
@@ -132,6 +134,9 @@ def chat_options(body, tok):
     return kw
 
 
+GAUGES = ("running", "waiting", "kv_blocks_total", "kv_blocks_free", "kv_tree_blocks")   # Engine.metrics' levels; the rest are counts
+HIST = {"time_to_first_token_seconds": (0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10),   # serve's latencies: histogram bucket bounds
+        "inter_token_latency_seconds": (0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1)}
 KIND_WORD = {"decoder": "text", "embedding": "embedding", "encoder-decoder": "speech", "media": "speech"}   # the words customers see
 
 
@@ -144,6 +149,7 @@ class Server:
         self.lock, self.instruction = threading.Lock(), None
         self.pending, self.wake, self.stop, self.dead = {}, threading.Event(), False, None
         self.created = int(time.time())
+        self.hist = {k: [[0] * (len(b) + 1), 0.0] for k, b in HIST.items()}   # per bucket (the last: above every bound), sum
         self.thread = threading.Thread(target=self._loop, daemon=True, name="engine")
 
     def _loop(self):
@@ -161,6 +167,36 @@ class Server:
             self.dead = f"{type(e).__name__}: {e}"
             for q in list(self.pending.values()):
                 q.put(None)
+
+    def observe(self, k, v):
+        """One latency (seconds) into its histogram. O(log buckets)."""
+        h = self.hist[k]
+        with self.lock:
+            h[0][bisect.bisect_left(HIST[k], v)] += 1
+            h[1] += v
+
+    def metrics_text(self):
+        """Prometheus text exposition: the engine's counts and levels (Engine.metrics), then serve's latency histograms."""
+        for _ in range(3):   # the engine thread may change the prefix tree while it is counted
+            try:
+                m = getattr(self.engine, "metrics", dict)()
+                break
+            except RuntimeError:
+                continue
+        else:
+            raise ApiError(503, "the engine changed while its metrics were read: retry", "server_error")
+        out = []
+        for k, v in m.items():
+            n = f"goethe_engine_{k}" + ("" if k in GAUGES else "_total")
+            out += [f"# TYPE {n} {'gauge' if k in GAUGES else 'counter'}", f"{n} {v}"]
+        for k, b in HIST.items():
+            n, (cs, total), acc = f"goethe_engine_{k}", self.hist[k], 0
+            out.append(f"# TYPE {n} histogram")
+            for le, c in zip([*b, "+Inf"], cs):
+                acc += c
+                out.append(f'{n}_bucket{{le="{le}"}} {acc}')
+            out += [f"{n}_sum {total}", f"{n}_count {acc}"]
+        return "\n".join(out) + "\n"
 
     def submit(self, prompt, params):
         rid = uuid.uuid4().hex
@@ -279,6 +315,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(503, {"status": "dead", "error": s.dead}) if s.dead else self._json(200, {"status": "ok"})
         if not self._authed():
             return self._error(ApiError(401, "invalid api key", "authentication_error"))
+        if path == "/metrics":
+            raw = s.metrics_text().encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; version=0.0.4")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            return self.wfile.write(raw)
         if path == "/v1/models":
             return self._json(200, {"object": "list", "data": [dict(id=s.name, object="model", created=s.created,
                                                                     owned_by="goethe-engine", max_model_len=s.ctx,
@@ -296,7 +339,7 @@ class Handler(BaseHTTPRequestHandler):
             if not self._authed():
                 raise ApiError(401, "invalid api key", "authentication_error")
             if path not in ("/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/audio/transcriptions", "/v1/messages",
-                            "/v1/messages/count_tokens", "/v1/responses"):
+                            "/v1/messages/count_tokens", "/v1/responses", "/tokenize", "/detokenize"):
                 raise ApiError(404, f"no route {path}", "not_found_error")
             kind = "embedding" if self.srv.embedding else "encoder-decoder" if self.srv.seq2seq else "media" if self.srv.media else "decoder"
             want = {"/v1/embeddings": ("embedding",), "/v1/audio/transcriptions": ("encoder-decoder", "media")}.get(path, ("decoder",))
@@ -319,6 +362,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._embeddings(body)
             if self.srv.seq2seq:
                 return self._transcribe(body)
+            if path.endswith("tokenize"):
+                return self._tokenize(body, path == "/tokenize")
             if path.startswith("/v1/messages"):
                 return self._messages(body)
             if path == "/v1/responses":
@@ -484,6 +529,7 @@ class Handler(BaseHTTPRequestHandler):
         params, stops = sampling(body, s, len(prompt), chat), parse_stop(body.get("stop"))
         stream = bool(body.get("stream"))
         rid, q = s.submit(prompt, params)
+        last = time.perf_counter()
         w = (fmt or ChatOut)(self, body, chat, len(prompt))
         chs, closed, engine_done = {}, set(), set()
         try:
@@ -506,6 +552,11 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError(500, o.error or "engine error", "server_error")
                 if o.finished:
                     engine_done.add(o.index)
+                if o.token_ids:   # serve's latencies: the request's first token, then each later one (a delta's gap shared by its tokens)
+                    now, k = time.perf_counter(), len(o.token_ids)
+                    for v in [(now - last) / k] * k if chs else [now - last]:
+                        s.observe("inter_token_latency_seconds" if chs else "time_to_first_token_seconds", v)
+                    last = now
                 if o.index in closed:
                     continue
                 c = chs.setdefault(o.index, Choice(s.tok, stops, dict(s.tok.turn, tools=body.get("tools")) if chat and s.tok.turn else None,
@@ -543,6 +594,17 @@ class Handler(BaseHTTPRequestHandler):
                 raise
         finally:
             s.pending.pop(rid, None)
+
+    def _tokenize(self, body, enc):
+        """POST /tokenize (a prompt, or chat messages through the template: the ids the model reads) and /detokenize (ids: their text)."""
+        s = self.srv
+        if enc:
+            ids = self._prompt(body, "messages" in body)
+            return self._json(200, dict(tokens=ids, count=len(ids), max_model_len=s.ctx))
+        ids = body.get("tokens")
+        if not (isinstance(ids, list) and all(isinstance(t, int) and not isinstance(t, bool) and 0 <= t < s.tok.vocab_size for t in ids)):
+            raise ApiError(400, "tokens must be a list of token ids", code="invalid_parameter", param="tokens")
+        self._json(200, dict(prompt=s.tok.decode(ids)))
 
     def _messages(self, body):
         """POST /v1/messages (Anthropic Messages) and /v1/messages/count_tokens: the request as a chat request, the answer in Anthropic's shape."""

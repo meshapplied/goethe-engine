@@ -227,6 +227,34 @@ def test_parameter_refusals_have_one_shape(srv):
         assert e["code"] in codes
 
 
+def test_tokenize_detokenize_and_metrics(srv):
+    """/tokenize gives the ids a prompt or a chat reads, /detokenize their text; /metrics exposes the engine's counts and serve's latency
+    histograms in Prometheus text, and counts a served request."""
+    base, _ = srv
+    st, j = call(base, "/tokenize", dict(prompt="hello"))
+    assert st == 200 and j == dict(tokens=list(b"hello"), count=5, max_model_len=128)
+    msgs = [{"role": "user", "content": "hi"}]
+    assert call(base, "/tokenize", dict(messages=msgs))[1]["tokens"] == list(b"<|user|>hi\n<|assistant|>")
+    assert call(base, "/detokenize", dict(tokens=list(b"hello"))) == (200, dict(prompt="hello"))
+    for path, body, param in (("/detokenize", dict(tokens=[999]), "tokens"), ("/detokenize", dict(tokens="x"), "tokens"),
+                              ("/tokenize", dict(prompt=5), "prompt")):
+        st, r = call(base, path, body)
+        assert st == 400 and r["error"]["param"] == param, (path, body, r)
+
+    def metrics():
+        st, raw = call(base, "/metrics", raw=True)
+        assert st == 200
+        return {ln.split(" ")[0]: float(ln.split(" ")[1]) for ln in raw.decode().splitlines() if not ln.startswith("#")}
+    m0 = metrics()
+    call(base, "/v1/completions", dict(prompt="hello", max_tokens=4, temperature=0))
+    m1 = metrics()
+    assert m1["goethe_engine_prompt_tokens_total"] - m0["goethe_engine_prompt_tokens_total"] == 5 and "goethe_engine_kv_blocks_free" in m1
+    ttft, itl = "goethe_engine_time_to_first_token_seconds", "goethe_engine_inter_token_latency_seconds"
+    assert m1[ttft + "_count"] - m0[ttft + "_count"] == 1 and m1[itl + "_count"] - m0[itl + "_count"] == 3
+    assert m1[ttft + '_bucket{le="+Inf"}'] == m1[ttft + "_count"] and m1[ttft + "_sum"] > m0[ttft + "_sum"]
+    assert call(base, "/metrics", key="bad")[0] == 401
+
+
 def test_a_refused_request_leaves_a_kept_alive_connection_usable(srv):
     """A refusal before the body is used (bad key, no route, wrong task) still reads it: the next request on the connection (goethed
     pools them) is parsed from its own start."""
