@@ -120,8 +120,68 @@
    "rows": [16, 8]
   }
  },
+ "constants": {
+  "GCM_ABI_MAJOR": 1,
+  "GCM_CHUNK_AUDIO": 1,
+  "GCM_CHUNK_TEXT": 0,
+  "GCM_E_ARG": -1,
+  "GCM_E_CAPACITY": -7,
+  "GCM_E_DEVICE": -4,
+  "GCM_E_UNSUPPORTED": -5,
+  "GCM_E_WEIGHTS": -3,
+  "GCM_OK": 0,
+  "GC_ABI_MAJOR": 1,
+  "GC_E_ARG": -1,
+  "GC_E_CAPACITY": -7,
+  "GC_E_DEVICE": -4,
+  "GC_E_MANIFEST": -2,
+  "GC_E_STATE": -6,
+  "GC_E_UNSUPPORTED": -5,
+  "GC_E_WEIGHTS": -3,
+  "GC_KV_F16": 0,
+  "GC_KV_FP8": 1,
+  "GC_L_ASYNC": 256,
+  "GC_L_BOUNDED": 8,
+  "GC_L_DEVICE_ARGMAX": 2,
+  "GC_L_DEVICE_BITMASK": 128,
+  "GC_L_DEVICE_SAMPLE": 64,
+  "GC_L_EMBED": 16,
+  "GC_L_FLAT": 512,
+  "GC_L_PAGED": 1,
+  "GC_L_SEQ2SEQ": 32,
+  "GC_L_SPEC": 4,
+  "GC_OK": 0,
+  "GC_OPEN_NO_CHECK": 2,
+  "GC_OPEN_SPEC": 1,
+  "GC_POOL_CLS": 2,
+  "GC_POOL_LAST": 3,
+  "GC_POOL_MEAN": 1,
+  "GC_POOL_NONE": 0,
+  "GC_S_FLAT": 4,
+  "GC_S_HOST_LOGITS": 1,
+  "GC_S_NORMALIZE": 2,
+  "GC_W_BITMASK": 16,
+  "GC_W_FEATS": 4,
+  "GC_W_GREEDY": 1,
+  "GC_W_PREV_TOKEN": 32,
+  "GC_W_REJECT": 64,
+  "GC_W_SAMPLE": 8,
+  "GC_W_SPEC": 2
+ },
  "manifest": {
   ".": {
+   "required": [
+    "schema",
+    "abi",
+    "compiler",
+    "model",
+    "arch",
+    "cuda",
+    "runtime",
+    "contracts",
+    "buckets",
+    "variants"
+   ],
    "type": "object"
   },
   ".abi": {
@@ -134,6 +194,7 @@
    "type": "object"
   },
   ".arches.*": {
+   "required": [],
    "type": "object"
   },
   ".arches.*.cc": {
@@ -152,6 +213,19 @@
    "type": "array"
   },
   ".buckets[]": {
+   "required": [
+    "id",
+    "role",
+    "variant",
+    "sku",
+    "contract",
+    "ncol",
+    "batch",
+    "maxctx",
+    "files",
+    "lib",
+    "requires"
+   ],
    "type": "object"
   },
   ".buckets[].act": {},
@@ -189,6 +263,7 @@
    "type": "string"
   },
   ".buckets[].io": {
+   "required": [],
    "type": [
     "object",
     "null"
@@ -198,6 +273,7 @@
    "type": "object"
   },
   ".buckets[].io.bounds.*": {
+   "required": [],
    "type": "object"
   },
   ".buckets[].io.bounds.*.exclusiveMinimum": {
@@ -228,6 +304,16 @@
    "type": "array"
   },
   ".buckets[].kv_groups[]": {
+   "required": [
+    "layers",
+    "kv_heads",
+    "head_dim",
+    "dtype",
+    "scale",
+    "window",
+    "ring_rows",
+    "bytes_per_token"
+   ],
    "type": "object"
   },
   ".buckets[].kv_groups[].bytes_per_token": {
@@ -290,12 +376,17 @@
    "type": "integer"
   },
   ".buckets[].provenance": {
+   "required": [],
    "type": "object"
   },
   ".buckets[].provenance.body": {
    "type": "string"
   },
   ".buckets[].requires": {
+   "required": [
+    "arch",
+    "sms"
+   ],
    "type": "object"
   },
   ".buckets[].requires.arch": {
@@ -314,6 +405,7 @@
    "type": "integer"
   },
   ".buckets[].resident": {
+   "required": [],
    "type": "object"
   },
   ".buckets[].resident.scratch": {
@@ -335,6 +427,7 @@
    "type": "string"
   },
   ".buckets[].spec_caps": {
+   "required": [],
    "type": "object"
   },
   ".buckets[].spec_caps.accept": {
@@ -401,6 +494,7 @@
    "type": "integer"
   },
   ".compiler": {
+   "required": [],
    "type": "object"
   },
   ".compiler.commit": {
@@ -425,6 +519,9 @@
    "type": "string"
   },
   ".model": {
+   "required": [
+    "weights"
+   ],
    "type": "object"
   },
   ".model.graph_sha256": {
@@ -434,6 +531,10 @@
    "type": "array"
   },
   ".model.limits[]": {
+   "required": [
+    "maxctx",
+    "why"
+   ],
    "type": "object"
   },
   ".model.limits[].maxctx": {
@@ -457,6 +558,9 @@
    "type": "array"
   },
   ".model.weights[]": {
+   "required": [
+    "file"
+   ],
    "type": "object"
   },
   ".model.weights[].bytes": {
@@ -475,6 +579,10 @@
    "type": "string"
   },
   ".runtime": {
+   "required": [
+    "kind",
+    "version"
+   ],
    "type": "object"
   },
   ".runtime.kind": {
@@ -498,9 +606,17 @@
    "type": "array"
   },
   ".spec[]": {
+   "required": [
+    "target",
+    "drafter",
+    "policy"
+   ],
    "type": "object"
   },
   ".spec[].policy": {
+   "required": [
+    "kind"
+   ],
    "type": "object"
   },
   ".spec[].policy.kind": {
@@ -510,9 +626,14 @@
    "type": "object"
   },
   ".variants.*": {
+   "required": [
+    "structure",
+    "weights"
+   ],
    "type": "object"
   },
   ".variants.*.desc": {
+   "required": [],
    "type": "object"
   },
   ".variants.*.desc.broken": {
@@ -531,11 +652,15 @@
    "type": "string"
   },
   ".variants.*.pins": {
+   "required": [],
    "type": "object"
   },
   ".variants.*.pins.capture": {},
   ".variants.*.pins.reference": {},
   ".variants.*.source": {
+   "required": [
+    "hf_repo"
+   ],
    "type": "object"
   },
   ".variants.*.source.hf_repo": {
@@ -545,6 +670,12 @@
    "type": "string"
   },
   ".variants.*.structure": {
+   "required": [
+    "sha256",
+    "keys",
+    "kv",
+    "tensors"
+   ],
    "type": "object"
   },
   ".variants.*.structure.keys": {
