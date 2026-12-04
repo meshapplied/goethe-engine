@@ -35,7 +35,8 @@ def call(i, n, a, as_text):
 
 # family, (reasoning, content, calls) of the assistant turn, the arguments as a JSON string (a template that concatenates them), and
 # lead: the reasoning the model writes after a generation prompt that opens it, where the template drops it from the rendered turn
-CASES = [("qwen3", (R, C, CALLS), False, False), ("qwen3", (R, C, []), False, False),
+CASES = [("qwen4", (R, C, CALLS), False, False), ("qwen4", (R, C, []), False, False),
+         ("qwen3", (R, C, CALLS), False, False), ("qwen3", (R, C, []), False, False),
          ("qwen2.5", (None, C, CALLS), False, False), ("qwen2.5", (None, C, []), False, False),
          ("deepseek-r1", (R, C, CALLS), True, True), ("deepseek-r1", (R, C, []), True, True),
          ("deepseek-v3", (None, None, CALLS), True, False), ("deepseek-v3", (None, C, []), True, False),
@@ -82,10 +83,12 @@ def test_each_family_matches_its_own_row(tmp_path, fam, repo):
     finally:
         del FIX["none"]
     tok = tokenizer(str(tmp_path / "tok"), fam)
-    want = {"qwen3": 1, "qwen2.5": 2, "deepseek-r1": 3, "deepseek-v3": 4, "mistral": 5, "llama3": 6, "gemma3": 7, "internlm2": 8}[fam]
+    want = {"qwen4": 1, "qwen3": 2, "qwen2.5": 3, "deepseek-r1": 4, "deepseek-v3": 5, "mistral": 6, "llama3": 7, "gemma3": 8, "internlm2": 9}[fam]
     one = lambda s: tok.t.convert_tokens_to_ids(s) not in (None, tok.t.unk_token_id)
-    held = [all(map(one, [*r.get("marks", ()), *(x for o, (_, c) in r["parts"].items() for x in (o, c) if x)])) for r in TURNS]
+    held = [r.get("writes", "") in FIX[fam]["template"] and all(map(one, [*r.get("marks", ()), *(x for o, (_, c) in r["parts"].items() for x in (o, c) if x)]))
+            for r in TURNS]
     assert held.index(True) == want and set(tok.turn["parts"]) == {tok.t.convert_tokens_to_ids(o) for o in TURNS[want]["parts"]}, repo
+    assert tok.turn["call"] == TURNS[want].get("call"), repo
 
 
 @pytest.mark.parametrize("fam", ["deepseek-r1", "deepseek-v3", "qwen3"])
