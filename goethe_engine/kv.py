@@ -135,6 +135,7 @@ class StateCache:
 
     def __init__(self, first, n):
         self.first, self.n, self.free, self.keys, self.tick = first, n, list(range(first + n - 1, first - 1, -1)), {}, 0
+        self.ver = 0   # bumped when the set of snapshots changes
 
     def match(self, tokens, touch=True):
         """(page, pos) of the longest snapshot that is a prefix of tokens[:-1] (its step gives the next token), else (None, 0)."""
@@ -158,6 +159,7 @@ class StateCache:
             self.free.append(self.keys.pop(min(self.keys, key=lambda k: self.keys[k][1]))[0])
         if not self.free:
             return None
+        self.ver += 1
         self.keys[key] = [self.free.pop(), self.tick]
         return self.keys[key][0]
 
@@ -173,6 +175,7 @@ class BoundedCache:
 
     def __init__(self, pool, n):
         self.pool, self.n, self.free, self.keys, self.tick = pool, n, list(range(n - 1, -1, -1)), {}, 0
+        self.ver = 0   # bumped when the set of entries changes
 
     def match(self, tokens, touch=True):
         """(entry, pos) of the longest entry that is a prefix of tokens[:-1], else (None, 0)."""
@@ -188,6 +191,7 @@ class BoundedCache:
     def evict_one(self):
         k = min(self.keys, key=lambda k: self.keys[k][2])
         snap, blocks, _ = self.keys.pop(k)
+        self.ver += 1
         for b in blocks:
             self.pool.decref(b)
         self.free.append(snap)
@@ -206,6 +210,7 @@ class BoundedCache:
         for b in blocks:
             self.pool.incref(b)
         snap = self.free.pop()
+        self.ver += 1
         self.keys[key] = [snap, list(blocks), self.tick]
         return snap
 
@@ -229,6 +234,17 @@ class KVManager:
         if self.bsnaps:
             return self.bsnaps.match(tokens, False)[1]
         return self.snaps.match(tokens, False)[1] if self.snaps else len(self.match(tokens)) * self.bs
+
+    def probe(self, seq):
+        """hit(seq.tokens), kept on the sequence until a snapshot cache's set or the sequence's tokens change: a waiting request is ordered
+        every step, and a snapshot match is O(snapshots x tokens) (a radix's match is O(tokens / bs) and is not kept)."""
+        c = self.bsnaps or self.snaps
+        if c is None:
+            return self.hit(seq.tokens)
+        key = (c.ver, len(seq.tokens))
+        if seq.probe is None or seq.probe[0] != key:
+            seq.probe = (key, self.hit(seq.tokens))
+        return seq.probe[1]
 
     def attach(self, seq):
         if self.bsnaps:
