@@ -226,9 +226,10 @@ def response_format(rf):
 def forced_calls(body):
     """The structured parameter of a forced tool call (tool_choice required or a named function, checked by chat_options): JSON
     {name, parameters} per call, a list for required (one item without parallel calls), read back by tokenizer.calls; else None."""
-    choice, fs = body.get("tool_choice"), [t["function"] for t in body.get("tools") or []]
+    choice = body.get("tool_choice")
     if choice in (None, "auto", "none"):
         return None
+    fs = [t["function"] for t in body.get("tools") or [] if isinstance(t, dict) and isinstance(t.get("function"), dict)]
     one = lambda f: {"type": "object", "properties": {"name": {"const": f["name"]}, "parameters": f.get("parameters") or {"type": "object"}},
                      "required": ["name", "parameters"], "additionalProperties": False}
     if choice != "required":
@@ -538,9 +539,10 @@ class Handler(BaseHTTPRequestHandler):
         prompt = self._prompt(body, chat)
         params, stops = sampling(body, s, len(prompt), chat), parse_stop(body.get("stop"))
         if params.grammar and chat and s.tok.turn and Turn(s.tok, s.tok.turn, prompt).kind is not None:
-            raise ApiError(400, "response_format: this model's template opens a reasoning block in the prompt, so the constrained output "
-                           "would land in it; send the request with reasoning off (reasoning_effort, if the template reads it) or without "
-                           "response_format", code="unsupported_parameter", param="response_format")
+            k = "tool_choice" if forced_calls(body) else "response_format"
+            raise ApiError(400, f"{k}: this model's template opens a reasoning block in the prompt, so the constrained output would land "
+                           f"in it; send the request with reasoning off (reasoning_effort, if the template reads it) or without {k}",
+                           code="unsupported_parameter", param=k)
         stream = bool(body.get("stream"))
         rid, q = s.submit(prompt, params)
         w = (fmt or ChatOut)(self, body, chat, len(prompt))
@@ -682,6 +684,8 @@ def from_anthropic(b):
         t = c.get("type")   # not an object: a malformed request (converted)
         out["tool_choice"] = dict(type="function", function=dict(name=c.get("name"))) if t == "tool" else \
             dict(auto="auto", any="required", none="none").get(t, c)   # another shape: refused as a chat tool_choice
+        if c.get("disable_parallel_tool_use") is True:
+            out["parallel_tool_calls"] = False
     if b.get("stop_sequences"):
         out["stop"] = b["stop_sequences"]
     return out
