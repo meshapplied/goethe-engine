@@ -227,6 +227,26 @@ def test_parameter_refusals_have_one_shape(srv):
         assert e["code"] in codes
 
 
+def test_response_format_constrains_the_output(srv, monkeypatch):
+    """json_object and json_schema answer JSON (the schema's), text is plain; a malformed format and a server without xgrammar refuse."""
+    pytest.importorskip("xgrammar")
+    base, s = srv
+    schema = {"type": "object", "properties": {"a": {"type": "boolean"}}, "required": ["a"], "additionalProperties": False}
+    for rf, ok in ((dict(type="json_schema", json_schema=dict(name="x", schema=schema)), lambda v: set(v) == {"a"} and isinstance(v["a"], bool)),
+                   (dict(type="json_object"), lambda v: isinstance(v, dict))):
+        st, j = call(base, "/v1/chat/completions", dict(messages=[{"role": "user", "content": "hi"}], max_tokens=100, seed=0, response_format=rf))
+        c = j["choices"][0]
+        assert st == 200 and c["finish_reason"] == "stop" and ok(json.loads(c["message"]["content"])), (rf, j)
+    assert call(base, "/v1/completions", dict(prompt="hi", max_tokens=2, response_format=dict(type="text")))[0] == 200
+    for rf in ("json", dict(type="yaml"), dict(type="json_schema", json_schema=dict(name="x")), dict(type="json_schema", json_schema="x")):
+        st, r = call(base, "/v1/completions", dict(prompt="hi", max_tokens=2, response_format=rf))
+        assert st == 400 and (r["error"]["code"], r["error"]["param"]) == ("invalid_parameter", "response_format"), rf
+    monkeypatch.setattr(s.engine, "grammar", None)
+    monkeypatch.setitem(__import__("sys").modules, "xgrammar", None)
+    st, r = call(base, "/v1/completions", dict(prompt="hi", max_tokens=2, response_format=dict(type="json_object")))
+    assert st == 400 and r["error"]["code"] == "unsupported_parameter" and "grammar extra" in r["error"]["message"], r
+
+
 def test_a_refused_request_leaves_a_kept_alive_connection_usable(srv):
     """A refusal before the body is used (bad key, no route, wrong task) still reads it: the next request on the connection (goethed
     pools them) is parsed from its own start."""

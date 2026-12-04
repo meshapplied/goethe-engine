@@ -124,6 +124,7 @@ class ByteTokenizer:
     """Ids 0..255 are bytes; 256 is the end token."""
 
     vocab_size, eos_ids, turn = 257, (256,), None
+    pieces = [bytes([i]) for i in range(256)] + [b""]   # each id's text, as a grammar compiler reads the vocabulary
     tool_history = False   # its template writes no tool calls
 
     def encode(self, text):
