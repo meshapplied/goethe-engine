@@ -141,7 +141,7 @@ class Server:
         self.embedding = hasattr(engine, "submit") and hasattr(engine, "embed")
         self.seq2seq = hasattr(engine, "frames")
         self.media = hasattr(engine, "text") and hasattr(engine, "transcribe")      # MediaRunner: a media model (audio into a decoder)
-        self.lock, self.instruction = threading.Lock(), None
+        self.lock, self.glock, self.instruction = threading.Lock(), threading.Lock(), None   # glock: the grammar compiler's build only
         self.pending, self.wake, self.stop, self.dead = {}, threading.Event(), False, None
         self.created = int(time.time())
         self.thread = threading.Thread(target=self._loop, daemon=True, name="engine")
@@ -164,7 +164,7 @@ class Server:
 
     def grammar(self):
         """The engine's grammar compiler, built once from the tokenizer (O(vocab)) on the first request that needs one."""
-        with self.lock:
+        with self.glock:
             if self.engine.grammar is None:
                 try:
                     from .grammar import XGrammarCompiler
@@ -509,6 +509,10 @@ class Handler(BaseHTTPRequestHandler):
         s = self.srv
         prompt = self._prompt(body, chat)
         params, stops = sampling(body, s, len(prompt), chat), parse_stop(body.get("stop"))
+        if params.grammar and chat and s.tok.turn and Turn(s.tok, s.tok.turn, prompt).kind is not None:
+            raise ApiError(400, "response_format: this model's template opens a reasoning block in the prompt, so the constrained output "
+                           "would land in it; send the request with reasoning off (reasoning_effort, if the template reads it) or without "
+                           "response_format", code="unsupported_parameter", param="response_format")
         stream = bool(body.get("stream"))
         rid, q = s.submit(prompt, params)
         w = (fmt or ChatOut)(self, body, chat, len(prompt))

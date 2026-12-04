@@ -227,6 +227,34 @@ def test_parameter_refusals_have_one_shape(srv):
         assert e["code"] in codes
 
 
+def test_response_format_is_refused_where_the_prompt_opens_reasoning(srv, monkeypatch):
+    """A template that ends the prompt inside a reasoning block would put the constrained JSON there (content empty, finish stop):
+    response_format is refused there, served where the prompt opens none."""
+    pytest.importorskip("xgrammar")
+    from goethe_engine.tokenizer import ByteTokenizer
+    base, s = srv
+    body = dict(messages=[{"role": "user", "content": "hi"}], max_tokens=4, response_format=dict(type="json_object"))
+    monkeypatch.setattr(s.tok, "turn", dict(parts={1: ("reasoning", 2)}))
+    for opened, want in ((True, 400), (False, 200)):
+        monkeypatch.setattr(s.tok, "chat", lambda ms, tools=None, opened=opened, **kw: ByteTokenizer().chat(ms) + [1] * opened)
+        st, r = call(base, "/v1/chat/completions", body)
+        assert st == want, (opened, r)
+        assert opened is False or (r["error"]["code"], r["error"]["param"]) == ("unsupported_parameter", "response_format")
+
+
+def test_the_grammar_compiler_builds_while_the_server_lock_is_held(srv, monkeypatch):
+    """The grammar build (O(vocab)) takes its own lock: a transcription holding the server lock does not hold it up."""
+    pytest.importorskip("xgrammar")
+    import threading
+    _, s = srv
+    monkeypatch.setattr(s.engine, "grammar", None)
+    with s.lock:
+        t = threading.Thread(target=s.grammar)
+        t.start()
+        t.join(30)
+        assert not t.is_alive() and s.engine.grammar is not None
+
+
 def test_response_format_constrains_the_output(srv, monkeypatch):
     """json_object and json_schema answer JSON (the schema's), text is plain; a malformed format and a server without xgrammar refuse."""
     pytest.importorskip("xgrammar")
