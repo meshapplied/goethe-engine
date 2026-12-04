@@ -316,7 +316,10 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authed():
             return self._error(ApiError(401, "invalid api key", "authentication_error"))
         if path == "/metrics":
-            raw = s.metrics_text().encode()
+            try:
+                raw = s.metrics_text().encode()
+            except ApiError as e:
+                return self._error(e)
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; version=0.0.4")
             self.send_header("Content-Length", str(len(raw)))
@@ -515,7 +518,9 @@ class Handler(BaseHTTPRequestHandler):
                 p = p[0]
             if isinstance(p, str):
                 return tok.encode(p)
-            if isinstance(p, list) and p and all(isinstance(t, int) for t in p):
+            if isinstance(p, list) and p and all(isinstance(t, int) and not isinstance(t, bool) for t in p):
+                if not all(0 <= t < tok.vocab_size for t in p):
+                    raise ApiError(400, f"prompt token ids are 0 .. {tok.vocab_size - 1}", code="invalid_parameter", param="prompt")
                 return p
         except (KeyError, AttributeError, TypeError) as e:
             raise ApiError(400, f"bad request: {e}", code="invalid_request")
