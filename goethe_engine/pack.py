@@ -65,6 +65,8 @@ KINDS = ("decode", "stream", "prefill", "verify", "encode")   # encode: a prefil
 MESH_AXES = ("dp", "tp", "pp", "ep", "sp")  # data, tensor, pipeline, expert, sequence / context parallel
 MODEL_TYPE = "decoder"                  # model.type of a manifest without the field
 CHECKPOINTS = ("none", "turn", "block")  # spec_caps.checkpoints: where a sequence's state is saved for a restore
+KV_AXIS = {"f16": ("f16", "bf16"), "fp8": ("fp8",), "fp4_e4m3_b16": ("fp4_e4m3_b16",)}   # buckets[].kv -> the attn row formats it labels
+# (fp4_e4m3_b16 from minor 7); a value this loader does not know is skipped by select
 KV_BYTES = {"f16": 2, "bf16": 2, "fp8": 1, "int8": 1}   # kv_groups[].dtype -> bytes per element unscaled; an open enum: appended, never reinterpreted
 ADDRESSING = ("paged", "ring", "request", "global")   # state_groups[].addressing: per token in the KV pool, the last `rows` positions, per sequence, per handle
 RESIDENCY = ("device", "host")                        # state_groups[].residency
@@ -178,6 +180,10 @@ def validate(m, loader_abi=ABI):
             kv_groups(b["kv_groups"], f"bucket {b['id']}")
         if "state_groups" in b:
             state_table(b["state_groups"], f"bucket {b['id']}")
+        need(b.get("kv") != "fp4_e4m3_b16" or pv[1] >= 7, f"bucket {b['id']}: kv fp4_e4m3_b16 is a value of minor 7 (3.7, 4.7); this pack is minor {pv[1]}")
+        fmts = sorted({g["format"] for g in state_groups(b) if g.get("attn")})
+        need(pv[1] < 7 or b.get("kv") not in KV_AXIS or set(fmts) <= set(KV_AXIS[b["kv"]]),
+             f"bucket {b['id']}: kv {b.get('kv')} labels K/V whose attn rows are {fmts}: from minor 7 (3.7, 4.7) the label is the rows' format")
         for rel, h in b["files"].items():
             need(HEX.match(h) and safe_rel(rel), f"bucket {b['id']}: bad file entry {rel!r}")
     for b in m["buckets"]:
@@ -900,7 +906,7 @@ def select(m, *, sku=None, dev=None, contract=None, B=1, ctx=None, role="target"
     need(sku is not None, "no SKU: pass a device or a SKU")
     ok = want or (lambda b: contract is not None or b.get("determinism") != "tolerance")   # tolerance buckets only when asked for
     # opaque labels: the pack lists its preference order; the first one with a bucket that satisfies the request (a tolerance
-    # request: a contract with tolerance buckets first; kv=auto: f16 over fp8 when both exist)
+    # request: a contract with tolerance buckets first; kv=auto: f16 over fp8 or fp4 when both exist)
     pre, pre_kv = getattr(ok, "prefer", None), getattr(ok, "prefer_kv", None)
     order = sorted(m["contracts"], key=lambda x: (
         not any(b["contract"] == x and ok(b) and pre and b.get("determinism") == pre for b in m["buckets"]),
@@ -970,18 +976,18 @@ def wanted(numerics="invariant", act="auto", kv="auto", single=False):
     """The bucket predicate of a request: numerics exact | deterministic (batch_invariant; exact also serves a handle of one
     sequence, which has no batch to depend on) | fast (tolerance buckets preferred by select, else deterministic), act auto
     (a16 where a bucket has it: the pack's contract order) | a8 | a16 (exact buckets carry no act), kv auto (f16 when present,
-    else fp8 for fp8-only packs) | f16 | fp8."""
+    else the pack's fp8 or fp4_e4m3_b16) | f16 | fp8 | fp4_e4m3_b16."""
     numerics, act = NK.resolve(numerics, act)
     det = {"exact": {"exact"}, "deterministic": {"batch_invariant"} | ({"exact"} if single else set()),
            "fast": {"tolerance", "batch_invariant"} | ({"exact"} if single else set())}
-    if numerics not in det or act not in ("auto", "a8", "a16") or kv not in ("auto", "f16", "fp8"):
+    if numerics not in det or act not in ("auto", "a8", "a16") or kv not in ("auto", *KV_AXIS):
         raise PackError(f"numerics {numerics!r} act {act!r} kv {kv!r}: numerics reference | invariant | invariant-hp | tolerance, act auto | a8 | "
-                        "a16, kv auto | f16 | fp8")
+                        f"a16, kv auto | {' | '.join(KV_AXIS)}")
     # an exact bucket that declares batch_invariant (one sequence per graph) also serves a deterministic request
     f = lambda b: ((feature(b, "determinism") in det[numerics] or (numerics == "deterministic" and feature(b, "determinism") == "exact"
                                                                    and b.get("batch_invariant") is True))
                    and (act == "auto" or feature(b, "act") in (None, act))
-                   and (feature(b, "kv") in ("f16", "fp8") if kv == "auto" else feature(b, "kv") == kv))
+                   and (feature(b, "kv") in KV_AXIS if kv == "auto" else feature(b, "kv") == kv))
     f.prefer = "tolerance" if numerics == "fast" else None
     f.prefer_kv = "f16" if kv == "auto" else None
     return f
