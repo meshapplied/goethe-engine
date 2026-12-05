@@ -87,8 +87,14 @@ def strict(s):
     return s.params.accept == "rejection" and s.params.temperature > 0
 
 
-def chunk(s, need, snaps=False):
-    """Tokens of the next chunk: a page pack's prompt stops before its last token, where the state is snapshotted."""
+PLP_BYTES = 64 << 20   # host bytes of prompt_logprobs rows (float32 x vocab) one sequence brings back per step
+
+
+def chunk(s, need, snaps=False, vocab=1 << 30):
+    """Tokens of the next chunk: a page pack's prompt stops before its last token, where the state is snapshotted; a prompt still scored for
+    prompt_logprobs takes at most PLP_BYTES of rows."""
+    if s.plp is not None and len(s.plp) < s.nprompt - 1:
+        need = min(need, max(1, PLP_BYTES // (4 * vocab)))
     if snaps and s.computed < s.nprompt - 1 < s.computed + need:
         return s.nprompt - 1 - s.computed
     return need - 1 if need > 1 and s.nout and strict(s) else need
@@ -158,7 +164,7 @@ class Scheduler:
             s = running[i]
             need = len(s.tokens) - s.computed
             if need > 1:
-                need = chunk(s, need, snaps)
+                need = chunk(s, need, snaps, self.vocab)
             t = trees.get(s.sid, empty) if trees else empty
             nt = len(t.tokens)
             if need + nt > budget:
@@ -208,7 +214,7 @@ class Scheduler:
                     continue
             kv.attach(s)
             need = len(s.tokens) - s.computed
-            n = min(chunk(s, need, snaps) if need > 1 else need, budget)
+            n = min(chunk(s, need, snaps, self.vocab) if need > 1 else need, budget)
             if need == 1 and strict(s) and s.nout:
                 n = 0  # the anchor alone: next step's decode carries its drafts
             pairs = kv.reserve(s, s.computed + n)
