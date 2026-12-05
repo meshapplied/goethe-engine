@@ -2,6 +2,7 @@
 import json
 import re
 import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -270,6 +271,9 @@ def test_tokenize_detokenize_and_metrics(srv, monkeypatch):
         st, raw = call(base, "/metrics", raw=True)
         assert st == 200
         return {ln.split(" ")[0]: float(ln.split(" ")[1]) for ln in raw.decode().splitlines() if not ln.startswith("#")}
+    t = time.monotonic() + 5
+    while srv[1].engine.live and time.monotonic() < t:   # a request an earlier test stopped by a stop string is counted when its abort lands
+        time.sleep(0.01)
     m0 = metrics()
     call(base, "/v1/completions", dict(prompt="hello", max_tokens=4, temperature=0))
     m1 = metrics()
