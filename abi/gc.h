@@ -30,7 +30,7 @@ extern "C" {
 #endif
 
 #define GC_ABI_MAJOR 1
-#define GC_ABI_MINOR 6
+#define GC_ABI_MINOR 7
 #define GC_ABI_VERSION ((GC_ABI_MAJOR << 16) | GC_ABI_MINOR)
 
 #if defined(__GNUC__)

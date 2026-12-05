@@ -1,4 +1,4 @@
-/* Mock libgck: the whole gc.h ABI 1.6 (or 1.2 with -DGC_MOCK_ABI_12) on the CPU, deterministic, no model. Logits are a
+/* Mock libgck: the whole gc.h ABI 1.7 (or 1.2 with -DGC_MOCK_ABI_12) on the CPU, deterministic, no model. Logits are a
  * hash of the KV rows a sequence sees (same function as tests/conftest.py), so a wrong block table, stale row, wrong
  * tree path, or broken GC_W_PREV_TOKEN changes tokens. A step with prefill items costs PREFILL_US once (a runtime that batches
  * prefill), or once per prefill item with GCK_MOCK_SERIAL_PREFILL (one that serializes it), so pack check's TTFT cell can time it;

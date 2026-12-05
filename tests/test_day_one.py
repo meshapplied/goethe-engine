@@ -134,6 +134,7 @@ def test_the_runtime_layout_must_match_what_the_buckets_declare(tmp_path, key, m
 @pytest.mark.parametrize("dtype,refused", [
     ("fp4_e4m3_b16", None),                                                     # gc.h 1.7's GC_KV_FP4_E4M3_B16 is fp4_e4m3_b16
     ("f16", r"\(1, 1, 2\) is not its runtime's \(1, 1, 'fp4_e4m3_b16'\)"),   # never read as another dtype
+    ("a_later_format", r"\(1, 1, 'a_later_format'\) is not its runtime's \(1, 1, 'fp4_e4m3_b16'\)"),   # unsized formats compare by name
 ])
 def test_a_minor_5_runtime_reports_fp4_kv_by_its_enum_value(tmp_path, key, mocklib, monkeypatch, dtype, refused):
     monkeypatch.setenv("GCK_MOCK_KV_DTYPE", "2")
@@ -366,11 +367,13 @@ def test_minor_7_labels_a_buckets_kv_by_its_rows_format(tmp_path, key, mocklib, 
 @pytest.mark.parametrize("kv,refused", [
     ("auto", None),                  # auto selects an fp4 pack's buckets
     ("fp4_e4m3_b16", None),
+    ("auto/f16", "declares kv fp4_e4m3_b16; its runtime reports KV dtype f16"),   # a runtime that is not what the label says
     ("f16", r"kv=f16 .*\('batch_invariant', 'a8', 'fp4_e4m3_b16'\)"),   # a pinned kv the pack lacks: refused naming both
 ])
 def test_an_fp4_kv_pack_opens_under_auto_and_refuses_another_pinned_kv(tmp_path, key, mocklib, monkeypatch, kv, refused):
     from goethe_engine.api import Model
-    monkeypatch.setenv("GCK_MOCK_KV_DTYPE", "2")   # gc.h 1.7 GC_KV_FP4_E4M3_B16
+    kv, rt = (kv.split("/") + ["2"])[:2]   # the runtime's dtype: gc.h 1.7 GC_KV_FP4_E4M3_B16 unless the row names it
+    monkeypatch.setenv("GCK_MOCK_KV_DTYPE", {"f16": "0"}.get(rt, rt))
     pack, w, _ = toy_pack(str(tmp_path), key, mocklib, abi="3.7.0", mutate=minor6(fp4()))
     if refused:
         with pytest.raises(P.PackError, match=refused):
@@ -378,6 +381,11 @@ def test_an_fp4_kv_pack_opens_under_auto_and_refuses_another_pinned_kv(tmp_path,
         return
     with Model(pack, w, kv=kv, trusted=(key.kid,), sku="mock") as mo:
         assert mo.backend.geometry.dtype == mo.runner.cfg.kv_dtype == "fp4_e4m3_b16"
+
+
+def test_auto_prefers_f16_over_fp4_kv():
+    m = dict(buckets=[dict(kv="fp4_e4m3_b16"), dict(kv="f16")])
+    assert P.auto_kv(m["buckets"], "auto") == [dict(kv="f16")] and P.auto_kv(m["buckets"][:1], "auto") == m["buckets"][:1]
 
 
 @pytest.mark.parametrize("draft,refused", [
