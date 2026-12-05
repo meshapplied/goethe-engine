@@ -28,7 +28,7 @@ class Config:
 class Sequence:
     __slots__ = ("sid", "rid", "index", "params", "seed", "grammar", "tokens", "nprompt", "arrival", "limit",
                  "stop_len", "key", "blocks", "blocks_ver", "computed", "tpages", "restore", "hit", "prefilled",
-                 "preemptions", "preempted", "forks", "finished", "compiled")
+                 "preemptions", "preempted", "forks", "finished", "compiled", "probe")
 
     def __init__(self, sid, rid, index, prompt, params, arrival, seed, grammar, limit):
         self.sid, self.rid, self.index, self.params, self.seed, self.grammar = sid, rid, index, params, seed, grammar
@@ -43,6 +43,7 @@ class Sequence:
         self.forks = params.n - 1 if index == 0 else 0
         self.finished = None
         self.compiled = None
+        self.probe = None  # ((cache version, tokens), prompt tokens a snapshot cache would serve): KVManager.probe
 
     @property
     def nout(self):
@@ -115,7 +116,7 @@ class Scheduler:
     def _order(self):
         if self.cfg.policy == "fcfs" or len(self.waiting) > 128:
             return sorted(self.waiting, key=_KEY)
-        hit = {s.sid: self.kv.hit(s.tokens) for s in self.waiting}
+        hit = {s.sid: self.kv.probe(s) for s in self.waiting}
         return sorted(self.waiting, key=lambda s: (s.params.priority, -hit[s.sid], s.arrival))
 
     def _chain(self, tokens, npages):
