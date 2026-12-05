@@ -22,7 +22,7 @@ Add `[serve]` for tokenizers and chat templates, `[ref]` for the CPU reference m
     goethe-engine serve --pack model.gcpack --weights model.gguf
 
 The server listens on 127.0.0.1:30000 and speaks `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`,
-`/v1/audio/transcriptions` and `/v1/models`, plus Anthropic's `/v1/messages` (and `/v1/messages/count_tokens`) and OpenAI's
+`/v1/audio/transcriptions`, `/v1/models`, `/tokenize`, `/detokenize` and `/metrics` (Prometheus text), plus Anthropic's `/v1/messages` (and `/v1/messages/count_tokens`) and OpenAI's
 `/v1/responses` (stateless), which are chat requests in another shape, so Claude Code and Codex can use a model directly. To try the API without a GPU, run `goethe-engine serve --ref`.
 The other commands (checking a pack or a pack index, the worker) are in the CLI reference below.
 

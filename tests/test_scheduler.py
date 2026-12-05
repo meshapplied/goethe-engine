@@ -196,3 +196,14 @@ def test_a_gated_grammar_starts_after_its_closing_token():
         eng.grammar = grammar
         eng.add_request("a", prompt(6), P(max_tokens=6, grammar=("x", ""), grammar_after=after))
         assert toks(run(eng))[("a", 0)] == want, after
+
+
+def test_max_num_seqs_defaults_to_the_backends_lanes():
+    """Unset, max_num_seqs is what the backend serves (no engine cap): 100 lanes run 100 requests in one step."""
+    be = FakeBackend(num_blocks=256)
+    be.max_seqs = 100
+    e = Engine(be, Config())
+    for i in range(100):
+        e.add_request(i, [1 + i % 7, 2], P(max_tokens=2))
+    e.step()
+    assert e.cfg.max_num_seqs == 100 and len(be.steps[0]) == 100
