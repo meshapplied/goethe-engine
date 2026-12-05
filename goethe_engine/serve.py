@@ -99,7 +99,7 @@ def message(m):
         raise bad("each message needs a role")
     c = m.get("content")
     if isinstance(c, list):
-        c = "".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") == "text")
+        c = _text(c, ("text",))
     if not isinstance(c, str) and c is not None:
         raise bad("message content must be text")
     out = dict(role=m["role"], content=c or "", **{k: m[k] for k in ("name", "tool_call_id", "reasoning_content") if isinstance(m.get(k), str)})
@@ -634,10 +634,17 @@ def converted(conv, body):
         raise ApiError(400, f"bad request: {e}", code="invalid_request")
 
 
-def _text(c, kinds=("text", "input_text", "output_text")):
-    """The text of a content value: a string, or the text parts of a list of parts."""
+MEDIA_PARTS = ("image_url", "input_image", "image", "input_audio", "audio_url", "video_url", "file", "input_file", "document")   # parts no
+# chat model here reads yet: refused, never dropped
+
+
+def _text(c, kinds=("text", "input_text", "output_text"), param="messages"):
+    """The text of a content value: a string, or the text parts of a list of parts; a media part is refused, never dropped."""
     if isinstance(c, str) or c is None:
         return c or ""
+    for p in c:
+        if isinstance(p, dict) and p.get("type") in MEDIA_PARTS:
+            raise ApiError(400, f"a {p['type']} content part: this model reads text only", code="unsupported_parameter", param=param)
     return "".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") in kinds)
 
 
@@ -667,7 +674,7 @@ def from_anthropic(b):
         if not isinstance(c, list):
             ms.append(dict(role=m.get("role"), content=c))
             continue
-        text, think, calls = "", "", []
+        text, think, calls = _text(c, ()), "", []   # refuses media parts
         for p in (p for p in c if isinstance(p, dict)):
             t = p.get("type")
             if t == "text":
@@ -702,7 +709,7 @@ def from_responses(b):
             raise ApiError(400, "each input item must be an object", code="invalid_parameter", param="input")
         t = it.get("type", "message")
         if t == "message":
-            ms.append(dict(role="system" if it.get("role") == "developer" else it.get("role"), content=_text(it.get("content"))))
+            ms.append(dict(role="system" if it.get("role") == "developer" else it.get("role"), content=_text(it.get("content"), param="input")))
         elif t == "function_call":
             call = _call(it.get("call_id"), it.get("name"), it.get("arguments"))
             if ms and ms[-1]["role"] == "assistant":
@@ -710,7 +717,7 @@ def from_responses(b):
             else:
                 ms.append(dict(role="assistant", content="", tool_calls=[call]))
         elif t == "function_call_output":
-            ms.append(dict(role="tool", tool_call_id=it.get("call_id"), content=_text(it.get("output"))))
+            ms.append(dict(role="tool", tool_call_id=it.get("call_id"), content=_text(it.get("output"), param="input")))
     out = dict(_common(b, "max_output_tokens"), messages=ms)
     tools = [dict(type="function", function=dict(name=t["name"], description=t.get("description", ""), parameters=t.get("parameters") or {}))
              for t in b.get("tools") or [] if isinstance(t, dict) and t.get("type") == "function" and t.get("name")]
