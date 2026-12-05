@@ -298,7 +298,7 @@ class Engine:
         need_free = 0
         for it, w in zip(items, work):
             s = it.seq
-            if it.want != 1 or it.spec != bool(self.width) or it.tree.tokens or s.finished or s.grammar is not None or s.forks or s.restore is not None:
+            if it.want != 1 or it.spec != bool(self.width) or it.tree.tokens or s.finished or s.grammar is not None or s.gate is not None or s.forks or s.restore is not None:
                 return False
             if w.edits is not None or w.bitmask is not None:   # penalties need the token in flight (task: bias, min_p, logprobs and allowed
                 return False                                    # ids could chain by copying their fields)
@@ -490,6 +490,8 @@ class Engine:
         p = s.params
         if s.grammar is not None and not s.grammar.accept(t):
             return "error"
+        if s.gate is not None and t == p.grammar_after:   # the reasoning block closed: the grammar constrains the next token on
+            s.grammar, s.gate = s.gate, None
         if (self.eos and not p.ignore_eos and t in self.eos) or (p.stop_token_ids and t in p.stop_token_ids):
             return "stop"
         if p.stop_sequences:
@@ -552,9 +554,10 @@ class Engine:
                         if t < 0:
                             r = "error"
                             break
+                        g = s.gate
                         r = self._append(s, t)
                         emitted.append(t)
-                        if r:
+                        if r or g is not s.gate:   # the gate opened: the round's later tokens were sampled without the grammar
                             break
                     if emitted:
                         o = out.get(s.sid)
@@ -646,12 +649,13 @@ class Engine:
                     continue
                 lp = None if s.params.logprobs is None else (self.backend.logprobs_out[s.sid] if isinstance(res, list) else
                                                              logprobs(res[o + u], t, s.params.logprobs))
+                g = s.gate
                 r = self._append(s, t)
                 self._emit(s, [t], lp=lp)
                 self.m["generation_tokens"] += 1
                 if r:
                     reason[s.sid] = r
-                elif hit is not None:
+                elif hit is not None and (g is s.gate or not isinstance(res, list)):   # device tokens past an opened gate: unmasked
                     e[3] = hit
                     pth.append(hit)
                     nxt.append(e)

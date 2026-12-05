@@ -87,6 +87,12 @@ class TorchBackend:
         self.caps = dict(tree=True, taps={t: model.d for t in taps}, recurrent="tree" if model.rec else None)
         self.state, self.nodes, self.blk = {}, {}, {}  # committed state; state after each token of the step; table
 
+    @property
+    def bucket(self):
+        """Its request parameters as a pack declares them (io.params): the default names, and a grammar over the logits it returns."""
+        from .params import schema
+        return {"io": {"params": schema("generate")["default_declared"] + ["structured"]}}
+
     def _slots(self, blocks):
         bs = self.geometry.block_size
         return (torch.tensor(blocks, device=self.m.device)[:, None] * bs + torch.arange(bs, device=self.m.device)).flatten()
