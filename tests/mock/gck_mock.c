@@ -1,4 +1,4 @@
-/* Mock libgck: the whole gc.h ABI 1.3 (or 1.2 with -DGC_MOCK_ABI_12) on the CPU, deterministic, no model. Logits are a
+/* Mock libgck: the whole gc.h ABI 1.6 (or 1.2 with -DGC_MOCK_ABI_12) on the CPU, deterministic, no model. Logits are a
  * hash of the KV rows a sequence sees (same function as tests/conftest.py), so a wrong block table, stale row, wrong
  * tree path, or broken GC_W_PREV_TOKEN changes tokens. A step with prefill items costs PREFILL_US once (a runtime that batches
  * prefill), or once per prefill item with GCK_MOCK_SERIAL_PREFILL (one that serializes it), so pack check's TTFT cell can time it;
@@ -7,7 +7,10 @@
  * returns, gc_step_wait sleeps until it is done, and gck_mock_idle_s counts the seconds the device had nothing queued. A pair serves
  * GCK_MOCK_SPEC_LANES streams (default 1), each in its own slot, and reads GC_W_PREV_TOKEN at the slot's own position. With
  * GCK_MOCK_SEQ2SEQ a handle is an encoder-decoder (gc.h 1.2): gc_encode hashes a sequence's frames into every row it reads;
- * GCK_MOCK_SAMPLE_SKEW draws a device sample one step late (a device sampler off the host's contract). */
+ * GCK_MOCK_SAMPLE_SKEW draws a device sample one step late (a device sampler off the host's contract); GCK_MOCK_EDIT_SKEW drops a row's logit bias
+ * (1.5 device edits off the host's). 1.6 images: gc_encode_media hashes each item's patches into its rows; a KV row also folds a
+ * supplied row's hash and its rope positions when they differ from its row position. */
+#include <stddef.h>
 #define _POSIX_C_SOURCE 199309L
 #include "../../abi/gc.h"
 #include <math.h>
@@ -19,12 +22,18 @@
 #define VOCAB 53
 #define FEAT 4
 #define BSZ 4
-#define NBLK 64
+#define NBLK (getenv("GCK_MOCK_NBLK") ? atoi(getenv("GCK_MOCK_NBLK")) : 64)   /* the pool in blocks; a larger one holds a long prompt */
 #define MAXSEQ 64
 #define SPECW 4
 #define SPECCTX 200
 #define MAX_Q 2
 #define PREFILL_US 5000
+#define POS_DIMS 3
+#define ROWS_DIM 2
+#define DEEPSTACK 1
+#define MEDIA_PATCH 6
+#define MEDIA_MERGE 2
+#define MEDIA_MAX_PATCHES 1024
 
 typedef unsigned __int128 u128;
 
@@ -53,6 +62,9 @@ typedef struct {
   uint64_t logits_cap;
   float *feats;
   uint64_t feats_cap;
+  float *lp;     /* 1.5 logprobs rows, as gc_step_out's */
+  int32_t *lpt;
+  uint64_t lp_cap;
   double done;   /* when the device finishes it */
 } async_slot;
 
@@ -61,6 +73,8 @@ struct gc_handle {
   uint32_t nblk;
   int32_t *tok;
   int64_t *rpos;
+  uint64_t *emb;   /* 1.6: a supplied row's hash (0: the token's embedding) */
+  int64_t *rope;   /* 1.6: a hash of the row's rope positions (-1: its row position in every dim) */
   seqent seqs[MAXSEQ];
   int policy_reject;                        /* the open policy said accept=rejection */
   int bad;                                  /* it opened bucket GCK_MOCK_BAD_BUCKET: its pair's rows are wrong */
@@ -76,6 +90,21 @@ static char open_err[256];
 
 static uint64_t fold(uint64_t h, int64_t t, int64_t p) {
   return (uint64_t)(((u128)h * 1000003u + (u128)t * 31 + (u128)p) % ((u128)1 << 61));
+}
+
+/* One KV row into a hash: its token at its position, then a supplied row and rope positions that differ from the position. */
+static uint64_t fold_row(const gc_handle *h, uint64_t hh, uint32_t s, int64_t p) {
+  hh = fold(hh, h->tok[s], p);
+  if (h->emb[s]) hh = fold(hh, (int64_t)h->emb[s], -1);
+  return h->rope[s] >= 0 ? fold(hh, h->rope[s], -2) : hh;
+}
+
+/* The rope key of a token at positions q[0..POS_DIMS) whose row position is p: -1 when every dim is p. */
+static int64_t rope_key(const int64_t *q, int64_t p) {
+  uint64_t x = 5;
+  int same = 1;
+  for (int d = 0; d < POS_DIMS; d++) { x = fold(x, q[d], d); same &= q[d] == p; }
+  return same ? -1 : (int64_t)x;
 }
 
 static float rowv(uint64_t h, int v) {
@@ -104,7 +133,7 @@ static int argmax_masked(const float *lg, const uint32_t *mask, uint32_t mwords)
 }
 
 static int sample_row(const float *lg, const uint32_t *mask, uint32_t mwords,
-                      float temp, float top_p, uint32_t top_k, uint64_t seed, uint64_t step_idx) {
+                      float temp, float top_p, uint32_t top_k, float min_p, uint64_t seed, uint64_t step_idx) {
   for (int v = 0; v < VOCAB; v++) if (isnan(lg[v])) return -1;
   float x[VOCAB];
   float xmax = -INFINITY;
@@ -145,6 +174,7 @@ static int sample_row(const float *lg, const uint32_t *mask, uint32_t mwords,
     c[i] = acc;
   }
   if (top_k > 0 && (int)top_k < k) k = (int)top_k;
+  while (k > 1 && e[k - 1] < (double)min_p) k--;   /* e descends from 1: min_p keeps a prefix */
   if (k < 1) k = 1;
   double u = gc_uniform(seed, step_idx);
   double target = u * c[k - 1];
@@ -211,7 +241,9 @@ GC_API int gc_open(const gc_open_params *p, gc_handle **out) {
   h->nblk = p->pool_blocks ? p->pool_blocks : NBLK;
   h->tok = calloc(NBLK * BSZ, sizeof(int32_t));
   h->rpos = malloc(NBLK * BSZ * sizeof(int64_t));
-  for (int i = 0; i < NBLK * BSZ; i++) h->rpos[i] = -1;
+  h->emb = calloc(NBLK * BSZ, sizeof(uint64_t));
+  h->rope = malloc(NBLK * BSZ * sizeof(int64_t));
+  for (int i = 0; i < NBLK * BSZ; i++) h->rpos[i] = h->rope[i] = -1;
   *out = h;
   return GC_OK;
 }
@@ -233,7 +265,11 @@ GC_API int gc_layout_get(gc_handle *h, gc_layout *o) {
   if (h->spec && getenv("GCK_MOCK_SPEC")) l.flags |= GC_L_DEVICE_SAMPLE;
   l.flags |= GC_L_ASYNC;
   if (!h->spec) {
-    l.flags |= GC_L_DEVICE_SAMPLE | GC_L_DEVICE_BITMASK | GC_L_FLAT;
+    l.flags |= GC_L_DEVICE_SAMPLE | GC_L_DEVICE_BITMASK | GC_L_FLAT | GC_L_DEVICE_MIN_P | GC_L_DEVICE_PENALTY | GC_L_DEVICE_BIAS |
+               GC_L_DEVICE_LOGPROBS | GC_L_MEDIA_IMAGE;
+    l.pos_dims = POS_DIMS;
+    l.rows_dim = ROWS_DIM;
+    l.deepstack = DEEPSTACK;
     l.n_graph_buckets = 4;
     l.graph_buckets[0] = 1;
     l.graph_buckets[1] = 2;
@@ -266,7 +302,10 @@ GC_API int gc_layout_get(gc_handle *h, gc_layout *o) {
     l.enc_frames = 8;
     l.enc_feat = 3;
   }
-  l.kv_bytes = (uint64_t)l.num_blocks * l.block_size * 8;
+  /* the toy kv group's K + V (4 B a token), plus an index cache's 1 B a token when GCK_MOCK_INDEX is set */
+  l.kv_bytes = (uint64_t)l.num_blocks * l.block_size * (getenv("GCK_MOCK_INDEX") ? 5 : 4);
+  l.host_bytes = getenv("GCK_MOCK_HOST_BYTES") ? strtoull(getenv("GCK_MOCK_HOST_BYTES"), NULL, 10) : 0;
+  if (getenv("GCK_MOCK_STATE_BYTES")) l.state_bytes = strtoull(getenv("GCK_MOCK_STATE_BYTES"), NULL, 10);
   uint32_t n = o->size < sizeof l ? o->size : sizeof l;
   memcpy(o, &l, n);
   o->size = n;
@@ -333,7 +372,7 @@ static int spec_step(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
       float lg[VOCAB];
       for (int v = 0; v < VOCAB; v++) lg[v] = rowv(hh, v);
       int t = rej ? reject_row(lg, w->temperature, w->seed, step + j, !strcmp(mode, "reject_p"))
-            : samp ? sample_row(lg, NULL, 0, w->temperature, w->top_p, w->top_k, w->seed, step + j) : argmax_masked(lg, NULL, 0);
+            : samp ? sample_row(lg, NULL, 0, w->temperature, w->top_p, w->top_k, 0.0f, w->seed, step + j) : argmax_masked(lg, NULL, 0);
       o->tokens[r + j] = t;
       hh = fold(hh, t, n + j);
     }
@@ -366,7 +405,48 @@ typedef struct {
   uint64_t seed;
   uint64_t step_idx;
   const uint32_t *bitmask;
+  const gc_work *ext;   /* 1.5 fields: the caller's work when its size covers them */
+  const gc_work *media; /* 1.6 fields: likewise */
 } item_view;
+
+#ifndef GC_MOCK_ABI_12
+/* GC_W_EDITS on a row, in gc.h's order (sampling.py processed() bit for bit on float32). */
+static int edit_row(float *x, const gc_work *w) {
+  for (uint32_t i = 0; i < w->n_bias; i++) {
+    if (w->bias_tokens[i] < 0 || w->bias_tokens[i] >= VOCAB) return 0;
+    if (!getenv("GCK_MOCK_EDIT_SKEW")) x[w->bias_tokens[i]] += w->bias[i];
+  }
+  float r = w->repetition_penalty;
+  for (uint32_t i = 0; i < w->n_counts; i++) {
+    int t = w->count_tokens[i];
+    if (t < 0 || t >= VOCAB) return 0;
+    if (r != 0.0f && r != 1.0f) x[t] = x[t] > 0 ? x[t] / r : x[t] * r;
+  }
+  for (uint32_t i = 0; i < w->n_counts; i++) {
+    int t = w->count_tokens[i];
+    x[t] -= w->frequency_penalty * (float)w->counts[i];
+    if (w->counts[i]) x[t] -= w->presence_penalty;
+  }
+  return 1;
+}
+
+/* GC_W_LOGPROBS: the token's log-probability and the top n of the raw row (log-softmax in double), ties by ascending id. O(n V). */
+static void logprob_row(const float *lg, int tok, uint32_t n, float *lp, int32_t *ids) {
+  double m = -INFINITY, s = 0.0;
+  for (int v = 0; v < VOCAB; v++) if (lg[v] > m) m = lg[v];
+  for (int v = 0; v < VOCAB; v++) s += exp((double)lg[v] - m);
+  double lse = m + log(s);
+  lp[0] = tok >= 0 ? (float)((double)lg[tok] - lse) : NAN;
+  int used[VOCAB] = {0};
+  for (uint32_t i = 0; i < n && i < VOCAB; i++) {
+    int b = -1;
+    for (int v = 0; v < VOCAB; v++) if (!used[v] && (b < 0 || lg[v] > lg[b])) b = v;
+    used[b] = 1;
+    ids[i] = b;
+    lp[1 + i] = (float)((double)lg[b] - lse);
+  }
+}
+#endif
 
 static int unpack_items(gc_handle *h, const gc_step_in *in, item_view *iv, uint32_t *out_n) {
 #ifndef GC_MOCK_ABI_12
@@ -387,6 +467,7 @@ static int unpack_items(gc_handle *h, const gc_step_in *in, item_view *iv, uint3
       iv[i].blocks = f->blocks ? f->blocks + bs : NULL;
       iv[i].n_blocks = be - bs;
       iv[i].want = f->want[i];
+      iv[i].ext = iv[i].media = NULL;   /* no 1.5 or 1.6 fields in the flat form */
       iv[i].temperature = f->temperature ? f->temperature[i] : 0.0f;
       iv[i].top_p = f->top_p ? f->top_p[i] : 1.0f;
       iv[i].top_k = f->top_k ? f->top_k[i] : 0;
@@ -412,7 +493,11 @@ static int unpack_items(gc_handle *h, const gc_step_in *in, item_view *iv, uint3
     iv[i].blocks = w->blocks;
     iv[i].n_blocks = w->n_blocks;
     iv[i].want = w->want;
-    if (w->size >= sizeof(gc_work)) {
+#ifndef GC_MOCK_ABI_12
+    iv[i].ext = w->size >= offsetof(gc_work, n_rows) ? w : NULL;
+    iv[i].media = w->size >= sizeof(gc_work) ? w : NULL;
+#endif
+    if (w->size >= offsetof(gc_work, min_p)) {   /* the 1.3 fields */
       iv[i].temperature = w->temperature;
       iv[i].top_p = w->top_p;
       iv[i].top_k = w->top_k;
@@ -469,6 +554,26 @@ static int exec_step(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
   if (dev_tok ? o->tokens_cap < rows : (!(in->flags & GC_S_HOST_LOGITS) || o->logits_cap < (uint64_t)rows * VOCAB))
     return fail(h, GC_E_CAPACITY, "output buffer too small");
   if (frows && o->feats_cap < (uint64_t)frows * FEAT) return fail(h, GC_E_CAPACITY, "feats buffer too small");
+#ifndef GC_MOCK_ABI_12
+  for (uint32_t i = 0; i < n; i++) {
+    const item_view *w = &iv[i];
+    if (!(w->flags & (GC_W_EDITS | GC_W_LOGPROBS))) continue;
+    if (!w->ext || !dev_tok || w->want > 1 || (w->flags & GC_W_SPEC)) return fail(h, GC_E_ARG, "edits or logprobs: a token row of work 1.5");
+    if ((w->flags & GC_W_LOGPROBS) && (o->size < sizeof(gc_step_out) || o->logprobs_cap < rows || w->ext->logprobs > GC_LOGPROBS_MAX))
+      return fail(h, GC_E_CAPACITY, "logprobs buffer too small");
+  }
+  for (uint32_t i = 0; i < n; i++) {
+    const item_view *w = &iv[i];
+    const gc_work *m = w->media;
+    if (!(w->flags & (GC_W_ROWS | GC_W_POSITIONS))) continue;
+    if (!m || (w->flags & GC_W_SPEC) || w->parents) return fail(h, GC_E_ARG, "rows or positions: an item of work 1.6, no spec, no parents");
+    if ((w->flags & GC_W_POSITIONS) && !m->positions) return fail(h, GC_E_ARG, "GC_W_POSITIONS without positions");
+    if (!(w->flags & GC_W_ROWS)) continue;
+    if (!m->rows || !m->row_at || !m->n_rows || m->n_rows > w->n_tokens) return fail(h, GC_E_ARG, "GC_W_ROWS: rows and row_at");
+    for (uint32_t k = 0; k < m->n_rows; k++)
+      if (m->row_at[k] >= w->n_tokens || (k && m->row_at[k] <= m->row_at[k - 1])) return fail(h, GC_E_ARG, "row_at: ascending token indices");
+  }
+#endif
   int force_nan = getenv("GCK_MOCK_FORCE_NAN") != NULL;
   int break_prev = getenv("GCK_MOCK_BREAK_PREV_TOKEN") != NULL;
   uint32_t r = 0, fr = 0;
@@ -496,6 +601,25 @@ static int exec_step(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
       }
       h->tok[s] = tok_val;
       h->rpos[s] = w->pos + dep[j];
+      h->emb[s] = 0;
+      int64_t q[POS_DIMS];
+#ifndef GC_MOCK_ABI_12
+      const gc_work *m = w->media;
+      for (int d = 0; d < POS_DIMS; d++)
+        q[d] = m && (w->flags & GC_W_POSITIONS) ? m->positions[(uint64_t)d * w->n_tokens + j] : h->rpos[s] + (m ? m->rope_delta : 0);
+      if (w->flags & GC_W_ROWS) {
+        uint32_t k = 0;
+        while (k < m->n_rows && m->row_at[k] < j) k++;
+        if (k < m->n_rows && m->row_at[k] == j) {   /* a supplied row: a hash of its input row and deepstack levels */
+          uint64_t x = 13;
+          for (uint32_t d = 0; d < ROWS_DIM * (1 + DEEPSTACK); d++) x = fold(x, m->rows[(uint64_t)k * ROWS_DIM * (1 + DEEPSTACK) + d], d);
+          h->emb[s] = x | 1;
+        }
+      }
+#else
+      for (int d = 0; d < POS_DIMS; d++) q[d] = h->rpos[s];
+#endif
+      h->rope[s] = rope_key(q, h->rpos[s]);
     }
     uint32_t local_r = 0;
     for (uint32_t j = 0; j < w->n_tokens; j++) {
@@ -503,14 +627,14 @@ static int exec_step(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
       for (uint32_t p = 0; p < w->pos; p++) {
         uint32_t s = SLOT(e, p);
         if (h->rpos[s] != (int64_t)p) return fail(h, GC_E_STATE, "stale or foreign KV row");
-        hh = fold(hh, h->tok[s], p);
+        hh = fold_row(h, hh, s, p);
       }
       int anc[4096], na = 0;
       for (int a = (int)j; a >= 0; a = w->parents ? w->parents[a] : a - 1) anc[na++] = a;
       for (int k = na - 1; k >= 0; k--) {
         uint32_t s = SLOT(e, w->pos + (uint32_t)anc[k]);
         if (h->rpos[s] != (int64_t)w->pos + dep[anc[k]]) return fail(h, GC_E_STATE, "tree row at the wrong position");
-        hh = fold(hh, h->tok[s], h->rpos[s]);
+        hh = fold_row(h, hh, s, h->rpos[s]);
       }
       if (w->flags & GC_W_FEATS) {
         for (int v = 0; v < FEAT; v++) o->feats[(uint64_t)fr * FEAT + v] = rowv(hh, v);
@@ -530,12 +654,25 @@ static int exec_step(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
         if (dev_tok) {
           const uint32_t *bm = ((w->flags & GC_W_BITMASK) && w->bitmask) ? w->bitmask + (uint64_t)local_r * w->bitmask_words : NULL;
           int picked;
+          float x[VOCAB], min_p = 0.0f;
+          memcpy(x, lg, sizeof x);
+#ifndef GC_MOCK_ABI_12
+          if (w->flags & GC_W_EDITS) {
+            if (!edit_row(x, w->ext)) return fail(h, GC_E_ARG, "an edit names a token outside the vocabulary");
+            min_p = w->ext->min_p;
+          }
+#endif
           if (w->flags & GC_W_SAMPLE) {
-            picked = sample_row(lg, bm, w->bitmask_words, w->temperature, w->top_p, w->top_k, w->seed,
+            picked = sample_row(x, bm, w->bitmask_words, w->temperature, w->top_p, w->top_k, min_p, w->seed,
                                 w->step_idx + local_r + (getenv("GCK_MOCK_SAMPLE_SKEW") != NULL));
           } else {
-            picked = argmax_masked(lg, bm, w->bitmask_words);
+            picked = argmax_masked(x, bm, w->bitmask_words);
           }
+#ifndef GC_MOCK_ABI_12
+          if (w->flags & GC_W_LOGPROBS)
+            logprob_row(lg, picked, w->ext->logprobs, o->logprobs + (uint64_t)r * (1 + GC_LOGPROBS_MAX),
+                        o->logprob_tokens + (uint64_t)r * GC_LOGPROBS_MAX);
+#endif
           o->tokens[r] = picked;
           e->last_tok = picked;
           e->has_last = picked >= 0;
@@ -604,8 +741,19 @@ GC_API int gc_step_begin(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
     sl->feats_cap = o->feats_cap;
     sl->feats = malloc(sl->feats_cap * sizeof(float));
   }
+  uint64_t lp_cap = o->size >= sizeof(gc_step_out) && o->logprobs ? o->logprobs_cap : 0;
+  if (lp_cap > sl->lp_cap) {
+    free(sl->lp);
+    free(sl->lpt);
+    sl->lp_cap = lp_cap;
+    sl->lp = malloc(lp_cap * (1 + GC_LOGPROBS_MAX) * sizeof(float));
+    sl->lpt = malloc(lp_cap * GC_LOGPROBS_MAX * sizeof(int32_t));
+  }
   gc_step_out tmp;
   memset(&tmp, 0, sizeof tmp);
+  tmp.logprobs = sl->lp;
+  tmp.logprob_tokens = sl->lpt;
+  tmp.logprobs_cap = lp_cap;
   tmp.size = sizeof tmp;
   tmp.tokens = sl->tokens;
   tmp.tokens_cap = o->tokens_cap;
@@ -644,6 +792,10 @@ GC_API int gc_step_wait(gc_handle *h, gc_step_out *o) {
   if (o->feats && o->feats_cap && sl->feats) {
     memcpy(o->feats, sl->feats, o->feats_cap * sizeof(float));
   }
+  if (sl->dev_tok && o->size >= sizeof(gc_step_out) && o->logprobs && o->logprobs_cap >= sl->n_rows && sl->lp) {
+    memcpy(o->logprobs, sl->lp, (uint64_t)sl->n_rows * (1 + GC_LOGPROBS_MAX) * sizeof(float));
+    memcpy(o->logprob_tokens, sl->lpt, (uint64_t)sl->n_rows * GC_LOGPROBS_MAX * sizeof(int32_t));
+  }
   sl->used = 0;
   h->q_head = (h->q_head + 1) % MAX_Q;
   h->q_len--;
@@ -657,6 +809,8 @@ GC_API int gc_commit(gc_handle *h, uint64_t sid, uint32_t base, const uint32_t *
   for (uint32_t j = 0; j < n; j++) if (path[j] != j) {
     uint32_t a = SLOT(e, base + path[j]), b = SLOT(e, base + j);
     h->tok[b] = h->tok[a];
+    h->emb[b] = h->emb[a];
+    h->rope[b] = h->rope[a];
     h->rpos[b] = base + j;
   }
   return GC_OK;
@@ -669,6 +823,8 @@ GC_API int gc_copy_blocks(gc_handle *h, const uint32_t *src, const uint32_t *dst
     if (src[i] >= h->nblk || dst[i] >= h->nblk) return fail(h, GC_E_ARG, "block out of pool");
     memcpy(h->tok + dst[i] * BSZ, h->tok + src[i] * BSZ, BSZ * 4);
     memcpy(h->rpos + dst[i] * BSZ, h->rpos + src[i] * BSZ, BSZ * 8);
+    memcpy(h->emb + dst[i] * BSZ, h->emb + src[i] * BSZ, BSZ * 8);
+    memcpy(h->rope + dst[i] * BSZ, h->rope + src[i] * BSZ, BSZ * 8);
   }
   return GC_OK;
 }
@@ -711,6 +867,39 @@ GC_API int gc_encode(gc_handle *h, uint64_t sid, const float *frames, uint32_t n
   return GC_OK;
 }
 
+#ifndef GC_MOCK_ABI_12
+/* Each item's rows are float16 [1, 2) values hashed from its own grid and patches only (batch invariant). O(patches * patch dim). */
+GC_API int gc_encode_media(gc_handle *h, const gc_media_in *in, gc_media_out *out) {
+  if (!h || h->spec) return GC_E_UNSUPPORTED;
+  if (!in || !out || in->size < sizeof *in || out->size < sizeof *out || !in->n_items || !in->grid || !in->patches || in->patch_dim != MEDIA_PATCH)
+    return fail(h, GC_E_ARG, "gc_media_in: items, grid, patches of the runtime's patch_dim");
+  uint64_t np = 0, nr = 0;
+  for (uint32_t i = 0; i < in->n_items; i++) {
+    const uint32_t *g = in->grid + 3 * i;
+    if (!g[0] || !g[1] || !g[2] || g[1] % MEDIA_MERGE || g[2] % MEDIA_MERGE) return fail(h, GC_E_ARG, "grid: t, h, w >= 1, h and w multiples of merge");
+    np += (uint64_t)g[0] * g[1] * g[2];
+    nr += (uint64_t)g[0] * g[1] * g[2] / (MEDIA_MERGE * MEDIA_MERGE);
+  }
+  if (np > MEDIA_MAX_PATCHES) return fail(h, GC_E_ARG, "more patches than max_patches");
+  out->n_rows = (uint32_t)nr;
+  if (!out->rows || out->rows_cap < nr) return fail(h, GC_E_CAPACITY, "rows buffer too small");
+  const float *p = in->patches;
+  uint16_t *r = out->rows;
+  for (uint32_t i = 0; i < in->n_items; i++) {
+    const uint32_t *g = in->grid + 3 * i;
+    uint64_t n = (uint64_t)g[0] * g[1] * g[2], x = fold(fold(fold(17, g[0], 0), g[1], 1), g[2], 2);
+    for (uint64_t k = 0; k < n * MEDIA_PATCH; k++) {
+      uint32_t b;
+      memcpy(&b, p + k, 4);
+      x = fold(x, (int32_t)b, (int64_t)k);
+    }
+    p += n * MEDIA_PATCH;
+    for (uint64_t k = 0; k < n / (MEDIA_MERGE * MEDIA_MERGE) * ROWS_DIM * (1 + DEEPSTACK); k++) *r++ = (uint16_t)(0x3C00 | fold(x, (int64_t)k, 0) % 1024);
+  }
+  return GC_OK;
+}
+#endif
+
 GC_API int gc_release(gc_handle *h, uint64_t sid) {
   if (!h) return GC_E_ARG;
   seqent *e = seq_of(h, sid, 0);
@@ -728,9 +917,13 @@ GC_API void gc_close(gc_handle *h) {
     free(h->q[i].tokens);
     free(h->q[i].logits);
     free(h->q[i].feats);
+    free(h->q[i].lp);
+    free(h->q[i].lpt);
   }
   free(h->tok);
   free(h->rpos);
+  free(h->emb);
+  free(h->rope);
   free(h);
 }
 

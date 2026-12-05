@@ -22,7 +22,7 @@ Add `[serve]` for tokenizers and chat templates, `[ref]` for the CPU reference m
     goethe-engine serve --pack model.gcpack --weights model.gguf
 
 The server listens on 127.0.0.1:30000 and speaks `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`,
-`/v1/audio/transcriptions` and `/v1/models`, plus Anthropic's `/v1/messages` (and `/v1/messages/count_tokens`) and OpenAI's
+`/v1/audio/transcriptions`, `/v1/models`, `/tokenize`, `/detokenize` and `/metrics` (Prometheus text), plus Anthropic's `/v1/messages` (and `/v1/messages/count_tokens`) and OpenAI's
 `/v1/responses` (stateless), which are chat requests in another shape, so Claude Code and Codex can use a model directly. To try the API without a GPU, run `goethe-engine serve --ref`.
 The other commands (checking a pack or a pack index, the worker) are in the CLI reference below.
 
@@ -62,7 +62,8 @@ Exit 1: pack or flag refused, or `--pack`/`--weights` missing without `--ref`.
 - `--pack FILE`, `--weights PATH...` (target, then a drafter; a media model: projector, then text model), `--overlay FILE` (repeatable), `--store DIR`
   (pack 4 blob store, default `$GOETHE_BLOB_STORE`), `--index DIR` (the signed pack index, `index.json` and `index.sig`: its entry's
   spec cell stands in where the pack has no pack check record), `--tokenizer DIR`, `--instruction TEXT` (media models), `--device N`
-- `--host H`, `--port P`, `--api-key K`, `--served-model-name S`, `--context-length N`, `--max-running-requests N`
+- `--host H`, `--port P`, `--api-key K`, `--served-model-name S`, `--context-length N`, `--max-running-requests N`,
+  `--max-num-batched-tokens N` (tokens one engine step runs at most, prefill chunks and decodes; default 2048)
 - `--numerics TIER` (below), `--act auto|a8|a16`, `--kv auto|f16|fp8`
 - `--kv-pool-tokens N`: the KV pool holds N tokens instead of filling the device's free memory; needs a `--context-length` of at most
   N (one request at the served context), refused when it does not fit the free memory or the pack keeps no paged pool
@@ -168,8 +169,9 @@ Exit 0 runs, 3 no SKU runs, 1 pack refused.
 ### `pack plan`
 
 Reads a PREFIX file (the first bytes of a pack: 16 bytes, header, manifest) and prints `{"manifest_sha256", "variants": [{"id", "role",
-"quant", "source", "files": [{"name", "bytes"}], "max_ctx", "runs", "why"}]}`: per variant the model files a download fetches and from where
-(`source` {hf_repo, revision}), its longest context, and whether the visible device runs one of its SKUs (`runs` null without a visible
+"quant", "source", "files": [{"name", "bytes"}], "max_ctx", "lanes", "state", "runs", "why"}]}`: per variant the model files a download
+fetches and from where (`source` {hf_repo, revision}), its longest context, the streams its fastest path serves, its state's bytes
+(`{device, host}`: `{per_token, per_request, fixed}`), and whether the visible device runs one of its SKUs (`runs` null without a visible
 device). No weights are needed; compare `manifest_sha256` with the index entry's. From pack ABI minor 2 every variant carries `desc.quant` and
 `source`. Exit 1: prefix malformed, `--arch` differs.
 
@@ -188,7 +190,14 @@ device), and a target template every `spec_caps` key (`verify`, `tree_mask`, `ve
 has none), `invariant_over` (what its determinism covers: `[]` at tolerance, else `chunk`, `batch` when `lanes` > 1, `restore` when it
 checkpoints, `chained_rounds` with `round_step`), `io.bounds` (`{param: {minimum, exclusiveMinimum, maximum}}` narrowing `io.params`;
 a pack with a bound lists `io_bounds` in `requires`) and `kv_groups` (`[{layers, kv_heads, head_dim, dtype, scale, window, ring_rows,
-bytes_per_token}]`, each attention layer in one group; `[]` without KV), each checked against the runtime's layout when it opens. The builder reads what a build can read: structure from the model files, weight
+bytes_per_token}]`, each attention layer in one group; `[]` without KV), each checked against the runtime's layout when it opens. From
+minor 6 every template writes `state_groups` instead (`[]` for none): one row per state its handle keeps, `{name, addressing, residency,
+format, layers, bytes}` with addressing `paged` (per token in the KV pool, `ratio` tokens a row: 1 for K and V, more for a compressed
+cache), `ring` (the last `rows` positions), `request` (per sequence) or `global` (once), residency `device` or `host`, and `attn`
+(`{kv_heads, head_dim, window, scale}`) on the K + V rows, which name each attention layer once; an unknown addressing or residency is
+refused. A minor 5 template's `kv_groups` read as such rows. An open refuses when the host has less memory available than the host rows
+need or the runtime holds more; pack check proves the KV pool and per-sequence state within what the rows price and splits a chunked
+prefill inside each compressed row and across each ring. The builder reads what a build can read: structure from the model files, weight
 sizes and sha256, `cuda` from `nvcc`; `step_us` and the hw record hash only from `measured`. It writes through `pack.write` and prints `{"manifest_sha256", "out", "variants", "buckets"}`.
 Exit 1: a library not built, a manifest `pack.write` refuses, no `nvcc`.
 

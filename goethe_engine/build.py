@@ -100,6 +100,8 @@ SEEDS = (1, 2, 3)
 DRAWS = 4096     # seeded continuations per side of a rejection pair's distribution test
 TTFT_REPS = 8    # timed single prefills and timed steps of B; each side keeps its fastest
 DECODE = (16, 3)   # decode cell: tokens per request after its first, runs per side; each side keeps its fastest
+DECODE_BY = ((0.7, 8), (1.0, 8), (0.0, 2048))   # the decode cell's other classes, timed as it is: (temperature, prompt tokens), a long
+                                                # one cut to the pool
 HIT = 8          # tokens per request of the prefix-hit proof: B = 8 of them fit beside their shared prefix in a small pool at once
 
 
@@ -142,7 +144,9 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
     a restored turn, after another conversation ran on the handle, as a cold one (greedy and each seed), and fails when that turn hit no
     snapshot. At invariant numerics, on every such handle (a target alone, each batch width, each pair) that keeps a prefix cache, a
     request that hits a cached prefix of whole blocks continues as the same request cold, greedy and each seed, at B=1 and at B =
-    min(8, lanes) sharing that prefix. Each acceptance rule the handle serves per request (backend.accepts, its default first; one where its runtime predates gc ABI
+    min(8, lanes) sharing that prefix. A target alone whose runtime applies sampling parameters on the device (gc.h 1.5: min_p, the
+    penalties, logit bias, logprobs; allowed ids by its bitmask) samples with them, greedy and seeded in one batch, the tokens the host
+    sampler samples from its logits, with logprobs within EDIT_TOL. Each acceptance rule the handle serves per request (backend.accepts, its default first; one where its runtime predates gc ABI
     1.4) is checked on that one handle. Rejection samples from the target's distribution rather than its transcript, so its sampled
     rounds are checked for staying in vocabulary and for live, non-degenerate sampling instead of an exact seeded match, and its sampled tokens 2 and 3 (the first the pair verifies: token 1 is the target's own) over `draws` seeds are
     tested against the target alone's over as many other seeds by a two-sample chi-square (refused below p 0.01; chi2 records N and p per
@@ -152,7 +156,8 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
     serial_ms / batch_ms: about 1 where the runtime serializes prefill, up to B where it batches). Each of those, and each pair bucket with
     lanes B > 1, also has a decode cell, a measurement and never a failure: the aggregate greedy decode tokens/s of B requests against one
     request's on the same handle (decode records per bucket lanes B, one_tok_s, batch_tok_s and gain batch_tok_s / one_tok_s: about 1
-    where the runtime decodes its lanes in a serial loop, up to B where it batches). Each of those whose handle keeps a prefix cache
+    where the runtime decodes its lanes in a serial loop, up to B where it batches; by: the same at each DECODE_BY class, sampled at
+    temperature 0.7 and 1.0 and greedy behind a long prompt cut to what B requests fit in the pool). Each of those whose handle keeps a prefix cache
     also has a shared-prefix cell, a measurement and never a failure: B prompts behind one cached prefix (up to 256 tokens) admitted
     together against the same prompts on a runner without the cache (prefix records per bucket lanes B, cold_ms, hit_ms, gain cold_ms /
     hit_ms, and shared: the fewest cached tokens any of the B hit, 0 where nothing was reused). Each pair handle that serves exact acceptance
@@ -249,6 +254,13 @@ def _check_transcribe(model, n):
     return dict(arch=arch, pairs=[], targets=targets, failures=failures, proved={}, **({} if failures else {"sampled": targets}))
 
 
+EDITS = (dict(logit_bias=((5, 3.0),), repetition_penalty=1.3, logprobs=3),   # the device-edits proof's requests (temperature, seed and
+          dict(temperature=1.0, seed=7, min_p=0.2, presence_penalty=0.5, frequency_penalty=0.3, logprobs=2),   # top-k/p with them)
+          dict(temperature=0.8, seed=3, top_k=10, allowed_token_ids=(3, 5, 7, 9, 11), logit_bias=((7, -2.0),)),
+          dict(temperature=1.2, seed=11, top_p=0.9, min_p=0.05, repetition_penalty=0.8, logit_bias=((2, 1.5), (9, -1.0))))
+EDIT_TOL = 1e-3   # logprobs on a device (float32 log-softmax) against the host's float64 ones
+
+
 def _check(model, drafter, n, draws, cells):
     pairs, targets, failures, arch, chi2, ttft, decode, prefix, spec = [], [], [], None, {}, {}, {}, {}, {}
     proof, chunked, by = {}, {}, {}   # bucket id -> {invariant_over value: passed}; -> (prompt, {split: its continuation}); -> bucket
@@ -288,6 +300,47 @@ def _check(model, drafter, n, draws, cells):
         new = lambda: (lambda i: [1 + i % v, 1 + i // v % v] + [1 + (i * 7 + j * 13) % v for j in range(k - 2)])(next(c))
         one = lanes * min(first_tokens(mo, [new()])[0] for _ in range(TTFT_REPS))
         return one, min(first_tokens(mo, [new() for _ in range(lanes)])[0] for _ in range(TTFT_REPS))
+    def memory(mo, bid):   # minor 6: the runtime's KV pool and per-sequence state within what state_groups price (host: refused at open)
+        be, lo = mo.backend, getattr(mo.backend, "layout", None)
+        if lo is None or P.semver(be.m["abi"])[1] < 6:
+            return
+        dev = [P.state_bytes(x, "device") for x in {x["variant"]: x for x in be.loaded}.values()]
+        tok, per = lo.num_blocks * lo.block_size, sum(d["per_token"] for d in dev)
+        if lo.kv_bytes > per * tok:
+            failures.append(f"{bid}: the runtime's KV pool is {lo.kv_bytes} bytes, state_groups price its {tok} tokens at {per * tok} "
+                            "(a paged state the groups leave out)")
+        if lo.state_bytes > sum(d["per_request"] for d in dev):
+            failures.append(f"{bid}: the runtime keeps {lo.state_bytes} bytes of state per sequence, state_groups price "
+                            f"{sum(d['per_request'] for d in dev)} (a request or ring state the groups leave out)")
+    def edits(mo, bid):   # gc.h 1.5: requests with the parameters the handle applies on the device sample as the host sampler does
+        be = mo.backend
+        if not getattr(be, "device_params", None):
+            return
+        saved = be.device_params, be.device_bitmask
+        be.device_params, be.device_bitmask = frozenset(), False   # a runner made now samples them on the host
+        try:
+            host = mo.with_config(None)
+        finally:
+            be.device_params, be.device_bitmask = saved
+        def go(m):
+            r, out = m.runner, {}
+            for i, e in enumerate(EDITS):
+                r.add_request(i, list(range(1, 9)), replace(m.sampling(max_tokens=n), **e))
+            while r.has_work():
+                for o in r.step():
+                    if o.finish_reason == "error":
+                        raise RuntimeError(f"request {o.rid}: {o.error or 'error'}")
+                    t, lp = out.setdefault(o.rid, ([], []))
+                    t += o.token_ids
+                    lp += [(x, [i for i, _ in top], [v for _, v in top]) for x, top in o.logprobs or []]
+            return [out.get(i, ([], [])) for i in range(len(EDITS))]
+        try:
+            for e, (dt, dl), (ht, hl) in zip(EDITS, go(mo.with_config(None)), go(host)):
+                close = all(d[1] == h[1] and all(abs(a - b) <= EDIT_TOL for a, b in zip([d[0]] + d[2], [h[0]] + h[2])) for d, h in zip(dl, hl))
+                if dt != ht or len(dl) != len(hl) or not close:
+                    failures.append(f"{bid}: sampling parameters applied on the device differ from the host sampler's ({e})")
+        except RuntimeError as e:
+            failures.append(f"{bid}: a request with sampling parameters applied on the device fails: {e}")
     def share(mo, bid, lanes):   # the shared-prefix cell of a handle with a prefix cache: lanes prompts behind one cached prefix in one
         if not cells or not mo.runner.cfg.prefix_cache:   # step, against the same prompts on a fresh runner without the cache, TTFT_REPS each
             return
@@ -323,11 +376,12 @@ def _check(model, drafter, n, draws, cells):
             if got != want:
                 s = seeds[[x == y for x, y in zip(got, want)].index(False)]
                 failures.append(f"{bid}: a request that hits a cached prefix continues unlike it cold (B={b}, {f'seed {s}' if s else 'greedy'})")
-    def rate(mo, k):   # greedy tokens/s of k requests decoding together once each has its first token, the fastest of DECODE[1] runs
-        v, r, best = mo.backend.vocab_size - 2, mo.runner, 0.0
-        for rep in range(DECODE[1]):
+    def rate(mo, k, temperature=0.0, plen=8, reps=DECODE[1]):   # tokens/s of k requests decoding together once each has its first token,
+        v, r, best = mo.backend.vocab_size - 2, mo.runner, 0.0          # the fastest of reps runs; sampled ones seeded per request
+        for rep in range(reps):
             for i in range(k):
-                r.add_request(i, [1 + (rep * 97 + i * 13 + j * 7) % v for j in range(8)], mo.sampling(max_tokens=DECODE[0] + 1, temperature=0.0))
+                r.add_request(i, [1 + (rep * 97 + i * 13 + j * 7) % v for j in range(plen)],
+                              mo.sampling(max_tokens=DECODE[0] + 1, temperature=temperature, seed=rep * k + i + 1 if temperature else None))
             first, t, toks = set(), None, 0
             while r.has_work():
                 for o in r.step():
@@ -346,7 +400,21 @@ def _check(model, drafter, n, draws, cells):
         except RuntimeError as e:
             failures.append(f"{bid}: a decode request fails: {e}")
         else:
-            decode[bid] = dict(lanes=lanes, gain=round(both / one, 3), one_tok_s=round(one, 1), batch_tok_s=round(both, 1))
+            decode[bid] = dict(lanes=lanes, gain=round(both / one, 3), one_tok_s=round(one, 1), batch_tok_s=round(both, 1), by=classes(mo, bid, lanes))
+    def classes(mo, bid, lanes):   # the decode cell's DECODE_BY classes beside its greedy short one: [{temperature, ctx, one/batch tok/s, gain}]
+        g, out = mo.backend.geometry, []   # room: a prompt that B requests with their tokens and a pair's chained rounds fit in the pool
+        room = min(mo.runner.cfg.max_model_len, g.num_blocks // lanes * g.block_size) - DECODE[0] - 2 - 2 * getattr(mo.backend, "spec_width", 0)
+        for t, want in DECODE_BY:
+            plen = min(want, room)
+            if plen < want and plen <= DECODE_BY[0][1]:   # no long prompt fits beside B of them: no long class
+                continue
+            try:
+                one, both = rate(mo, 1, t, plen), rate(mo, lanes, t, plen)   # the fastest of DECODE[1] runs each, as the cell's own
+            except (RuntimeError, ValueError) as e:   # a refused request (ValueError) costs its class, never the check
+                failures.append(f"{bid}: a decode request fails (temperature {t}, {plen} prompt tokens): {e}")
+                continue
+            out.append(dict(temperature=t, ctx=plen, gain=round(both / one, 3), one_tok_s=round(one, 1), batch_tok_s=round(both, 1)))
+        return out
     def rounds(mo, bid, lanes):   # a pair handle that serves exact acceptance: its decode without rounds, greedy and each seed, compared
         off = mo.with_config(dict(spec_off=frozenset(range(1, lanes + 1))))   # with the target alone's below; with cells its spec cell
         try:   # too: greedy decode tok/s at each batch size b (powers of two up to lanes, and lanes) with its rounds and without them
@@ -360,9 +428,12 @@ def _check(model, drafter, n, draws, cells):
             return
         spec[bid] = dict(b=bs, on_tok_s=[round(x, 1) for x, _ in r], off_tok_s=[round(y, 1) for _, y in r])
         if lanes > 1:   # the decode cell of the pair: its rounds at B = lanes against one
-            decode[bid] = dict(lanes=lanes, gain=round(r[-1][0] / r[0][0], 3), one_tok_s=round(r[0][0], 1), batch_tok_s=round(r[-1][0], 1))
+            decode[bid] = dict(lanes=lanes, gain=round(r[-1][0] / r[0][0], 3), one_tok_s=round(r[0][0], 1), batch_tok_s=round(r[-1][0], 1),
+                               by=classes(on, bid, lanes))
     def prompt(mo, k):   # k varied ids inside the vocabulary and the handle's room for n more tokens
         return [1 + (i * 131 + 7) % (mo.backend.vocab_size - 2) for i in range(min(k, (mo.backend.max_len - 2 * n) // 2))]
+    def chunk_prompt(mo):   # 600 tokens, or past the longest ring so its split at rows + 1 wraps. O(buckets x groups)
+        return prompt(mo, max([600] + [g["rows"] + 2 for b in mo.backend.m["buckets"] for g in P.state_groups(b) if g["addressing"] == "ring"]))
     def turn(mo):   # turn 1 runs on past its snapshot, another conversation runs on the slot, then turn 2 (turn 1 + 16 tokens) restores turn 1
         t1, r = prompt(mo, 512), mo.runner
         t2, other = t1 + t1[:16], [1 + (x * 5 + 3) % (mo.backend.vocab_size - 2) for x in t1]
@@ -377,11 +448,14 @@ def _check(model, drafter, n, draws, cells):
         except RuntimeError as e:
             return t2, e
     def chunk(mo, bid, long):   # long prefilled in 16-token chunks, split before its last token and at its last block boundary on this
-        if bid in chunked:      # handle, each compared with the target alone's whole one below
+        if bid in chunked:      # handle, and per state row: inside a compressed row, across a ring; each compared with the target alone's whole one below
             return
         n, bs, outs, ks = len(long), mo.backend.geometry.block_size, {}, set()
-        for split, k in (("in 16-token chunks", 16), ("split before its last token", n - 1), ("split at its last block boundary", (n - 1) // bs * bs)):
-            if not 0 < k < n or k in ks:   # a token budget of k prefills chunks of k, k, ...: the last two make one split each
+        rows = [(f"in chunks of {g['ratio'] + 1}, inside a row of state group {g['name']}", g["ratio"] + 1) for g in P.state_groups(by[bid])
+                if g.get("ratio", 1) > 1] + [(f"in chunks of {min(g['rows'] + 1, n - 1)}, across the ring of state group {g['name']}", min(g["rows"] + 1, n - 1))
+                                             for g in P.state_groups(by[bid]) if g["addressing"] == "ring"]   # task: a ring past the handle's room is split, not wrapped
+        for split, k in (("in 16-token chunks", 16), ("split before its last token", n - 1), ("split at its last block boundary", (n - 1) // bs * bs), *rows):
+            if not 0 < k < n or k in ks and "state group" not in split:   # a budget of k prefills chunks of k, k, ...; a row's split runs by name
                 continue
             ks.add(k)
             try:
@@ -421,6 +495,7 @@ def _check(model, drafter, n, draws, cells):
                                                  if t["id"] != b["id"] and t["id"] not in pairs))
                     if b["id"] in pairs or any(r[0] == b["id"] for r in spec_runs):
                         continue
+                    memory(mo, b["id"])
                     # every acceptance rule a request may pick on this handle (its default first) is proved on this one handle
                     accepts = getattr(mo.backend, "accepts", None) or ((b.get("spec_caps") or {}).get("default_accept") or "exact",)
                     nb, bitems = min(P.lanes(b), 4), None
@@ -460,7 +535,7 @@ def _check(model, drafter, n, draws, cells):
                                 dist = e
                         spec_runs.append((b["id"], got, bitems, bgot, accept, got0, bgot0, mo.backend.vocab_size, dist))
                     if numerics == "invariant" and "chunk" in b.get("invariant_over", ()):
-                        chunk(mo, b["id"], prompt(mo, 600))
+                        chunk(mo, b["id"], chunk_prompt(mo))
                     if mo.backend.max_seqs == P.lanes(b):
                         if "exact" in accepts:
                             rounds(mo, b["id"], P.lanes(b))
@@ -484,6 +559,8 @@ def _check(model, drafter, n, draws, cells):
                 arch, ref_id = arch or b["requires"]["arch"], b["id"]
                 by.update((x["id"], x) for x in m["buckets"])
                 ref = runs(mo, list(range(1, 9)))
+                edits(mo, ref_id)
+                memory(mo, ref_id)
                 want, paired = P.wanted(numerics, single=False), {s["target"] for s in m.get("spec", [])}
                 wide = [x for x in m["buckets"] if x["role"] == "target" and x.get("batch") and x["sku"] == b["sku"] and x["id"] not in paired and want(x)]
                 # each sequence of every batch below alone (item i of batch_items is the same for every width)
@@ -500,7 +577,7 @@ def _check(model, drafter, n, draws, cells):
                             ref_batch0[tuple(p_i)] = mo.generate([p_i], n, temperature=0.0, seed=None)[0]
                 warm = None
                 if numerics == "invariant":   # the target alone's whole prefill of every prompt a handle prefills in chunks
-                    long = prompt(mo, 600)
+                    long = chunk_prompt(mo)
                     chunk(mo, ref_id, long)
                     whole = mo.with_config(dict(prefix_cache=False, max_num_batched_tokens=4096))
                     wref = {x: runs(whole, list(x), (None, 1)) for x in {x for x, _ in chunked.values()}}
@@ -519,6 +596,7 @@ def _check(model, drafter, n, draws, cells):
                     if t["id"] in targets:
                         continue
                     targets.append(t["id"])
+                    memory(mo, t["id"])
                     if mo.backend.max_seqs < P.lanes(t):
                         failures.append(f"{t['id']}: the manifest's lanes is {P.lanes(t)}, the runtime serves max_seqs={mo.backend.max_seqs}")
                     elif numerics == "invariant" and P.lanes(t) > 1:
@@ -534,7 +612,7 @@ def _check(model, drafter, n, draws, cells):
                         elif got != alone:
                             i = [g == r for g, r in zip(got, alone)].index(False)
                             failures.append(f"{t['id']}: a sequence sampled in a batch of {len(items)} differs from it alone (item {i}, seed {items[i][1]}): not batch invariant")
-                    if cells and mo.backend.max_seqs >= P.lanes(t) > 1:   # ponytail: batched pairs get no TTFT cell yet (no mock runtime serves one)
+                    if cells and mo.backend.max_seqs >= P.lanes(t) > 1:   # task: batched pairs get no TTFT cell yet (no mock runtime serves one)
                         try:
                             one, both = gain(mo, P.lanes(t))
                         except RuntimeError as e:
@@ -635,6 +713,10 @@ def _check(model, drafter, n, draws, cells):
             miss.append(f"spec_caps.max_beam {sc['max_beam']}")
         if ck == "block" or ck == "turn" and "restore" not in got:   # the engine saves state at a turn's end only
             miss.append(f"spec_caps.checkpoints {ck}")
+        if "chunk" in b.get("invariant_over", ()) and "state_groups" in b:   # minor 6: each row's chunk split ran (restore: checkpoints above)
+            ran = chunked.get(bid, ((), {}))[1]
+            miss += [f"state group {g['name']}" for g in b["state_groups"] if g["addressing"] != "global"
+                     and not any(x.endswith(f"state group {g['name']}") for x in ran) and (g.get("ratio", 1) > 1 or g["addressing"] == "ring")]
         if miss:
             failures.append(f"{bid}: declares {', '.join(miss)}, which no pack check proof ran for on this device")
     P.need(targets, "this device serves none of the pack's target buckets: nothing to check")

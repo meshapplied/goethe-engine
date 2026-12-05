@@ -8,9 +8,11 @@ import torch
 
 class XGrammarCompiler:
     def __init__(self, vocab, eos_ids=(), vocab_size=None):
+        """vocab: the token pieces (str or bytes, raw), or a Hugging Face tokenizer (xgrammar reads how its pieces encode text)."""
         import xgrammar as xgr
         self.xgr, self.vocab_size = xgr, vocab_size or len(vocab)
-        info = xgr.TokenizerInfo(vocab, vocab_size=self.vocab_size, stop_token_ids=list(eos_ids))
+        info = (xgr.TokenizerInfo(vocab, vocab_size=self.vocab_size, stop_token_ids=list(eos_ids) or None) if isinstance(vocab, list) else
+                xgr.TokenizerInfo.from_huggingface(vocab, vocab_size=self.vocab_size, stop_token_ids=list(eos_ids) or None))
         self.c = xgr.GrammarCompiler(info)
         self.cache = {}
 

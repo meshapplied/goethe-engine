@@ -2,6 +2,7 @@
 import json
 import re
 import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -227,6 +228,140 @@ def test_parameter_refusals_have_one_shape(srv):
         assert e["code"] in codes
 
 
+def test_min_tokens_holds_the_end_back_and_a_stop_string_can_stay(srv):
+    """min_tokens: the end token (forced by logit_bias) waits for that many tokens; include_stop_str_in_output keeps the stop string;
+    priority reaches the scheduler; --max-num-batched-tokens sets the step's token budget (below 1: refused); no stop string is looked for
+    before min_tokens tokens."""
+    base, s = srv
+    end, x = dict(logit_bias={"256": 100}), dict(logit_bias={"120": 100})
+    for body, text, n, why in ((end, "", 1, "stop"), (dict(end, min_tokens=3), None, 4, "stop"), (dict(x, stop=["x"]), "", 1, "stop"),
+                               (dict(x, stop=["x"], include_stop_str_in_output=True), "x", 1, "stop")):
+        st, j = call(base, "/v1/completions", dict(prompt="hello", max_tokens=8, temperature=0, **body))
+        c = j["choices"][0]
+        assert st == 200 and (c["finish_reason"], j["usage"]["completion_tokens"]) == (why, n) and text in (None, c["text"]), (body, j)
+        assert body.get("min_tokens") is None or len(c["text"]) == 3
+    assert serve.sampling(dict(prompt="x", priority=-2), s, 1).priority == -2
+    assert call(base, "/v1/completions", dict(prompt="x", include_stop_str_in_output="yes"))[1]["error"]["param"] == "include_stop_str_in_output"
+    e, _, _ = serve.build(serve.parser().parse_args(["--ref", "--max-num-batched-tokens", "64"]))
+    assert e.cfg.max_num_batched_tokens == 64
+    for v in ("0", "-3", "x"):   # never read as the default
+        with pytest.raises(SystemExit):
+            serve.parser().parse_args(["--ref", "--max-num-batched-tokens", v])
+    st, j = call(base, "/v1/completions", dict(prompt="hello", max_tokens=8, temperature=0, stop=["x"], min_tokens=3, **x))
+    assert st == 200 and (j["choices"][0]["text"], j["usage"]["completion_tokens"]) == ("xx", 3), j   # the stop is looked for from token 3
+
+
+def test_prompt_logprobs_and_allowed_token_ids(srv):
+    """prompt_logprobs: None for the first prompt token, then each one's entry holding it; allowed_token_ids bounds the text; a streamed
+    prompt_logprobs and an id outside the vocabulary refuse."""
+    base, _ = srv
+    st, j = call(base, "/v1/completions", dict(prompt="hello", max_tokens=2, temperature=0, prompt_logprobs=1))
+    pl = j["prompt_logprobs"]
+    assert st == 200 and len(pl) == 5 and pl[0] is None and all(str(t) in e and e[str(t)]["logprob"] <= 0 for t, e in zip(b"ello", pl[1:])), j
+    st, j = call(base, "/v1/completions", dict(prompt="hello", max_tokens=8, temperature=1.0, seed=3, allowed_token_ids=list(b"ab")))
+    assert st == 200 and set(j["choices"][0]["text"]) <= set("ab") and "prompt_logprobs" not in j, j
+    assert call(base, "/v1/completions", dict(prompt="h", max_tokens=1, prompt_logprobs=0))[1]["prompt_logprobs"] == [None]   # one token: none scored
+    for body, param in ((dict(prompt_logprobs=1, stream=True), "prompt_logprobs"), (dict(allowed_token_ids=[999]), "allowed_token_ids"),
+                        (dict(allowed_token_ids=[]), "allowed_token_ids")):   # empty: refused, never read as every id
+        st, r = call(base, "/v1/completions", dict(dict(prompt="hi", max_tokens=2), **body))
+        assert st == 400 and r["error"]["param"] == param, (body, r)
+
+
+def test_response_format_starts_after_a_reasoning_block_the_prompt_opened(srv, monkeypatch):
+    """A template that ends the prompt inside a reasoning block (Qwen4 by default) gets its JSON after the block closes; a template that
+    opens none gets it from the first token. Either way response_format's content is the schema's JSON and a forced tool_choice's
+    answer is its call."""
+    pytest.importorskip("xgrammar")
+    from goethe_engine.tokenizer import ByteTokenizer
+    base, s = srv
+    msg = dict(messages=[{"role": "user", "content": "hi"}], max_tokens=80, seed=0,
+               logit_bias={"2": 100, **{str(ord(c)): -100 for c in " \t\r\n"}})   # the close marker at once (then masked out)
+    tool = dict(type="function", function=dict(name="f", parameters=dict(type="object", properties={}, additionalProperties=False)))
+    monkeypatch.setattr(s.tok, "turn", dict(parts={1: ("reasoning", 2)}))
+    for body, ok in ((dict(msg, response_format=dict(type="json_object")),
+                      lambda c: c["finish_reason"] == "stop" and isinstance(json.loads(c["message"]["content"]), dict)),
+                     (dict(msg, tools=[tool], tool_choice="required", parallel_tool_calls=False),
+                      lambda c: c["finish_reason"] == "tool_calls" and [t["function"]["name"] for t in c["message"]["tool_calls"]] == ["f"])):
+        for opened in (True, False):
+            monkeypatch.setattr(s.tok, "chat", lambda ms, tools=None, opened=opened, **kw: ByteTokenizer().chat(ms) + [1] * opened)
+            st, j = call(base, "/v1/chat/completions", body)
+            assert st == 200 and ok(j["choices"][0]), (opened, j)
+    # a block that never closes: the grammar never starts, the output stays reasoning and ends at max_tokens
+    monkeypatch.setattr(s.tok, "chat", lambda ms, tools=None, **kw: ByteTokenizer().chat(ms) + [1])
+    st, j = call(base, "/v1/chat/completions", dict(msg, response_format=dict(type="json_object"), logit_bias={"2": -100}))
+    c = j["choices"][0]
+    assert st == 200 and c["finish_reason"] == "length" and not c["message"]["content"] and c["message"]["reasoning_content"], j
+
+
+def test_the_grammar_compiler_builds_while_the_server_lock_is_held(srv, monkeypatch):
+    """The grammar build (O(vocab)) takes its own lock: a transcription holding the server lock does not hold it up."""
+    pytest.importorskip("xgrammar")
+    import threading
+    _, s = srv
+    monkeypatch.setattr(s.engine, "grammar", None)
+    with s.lock:
+        t = threading.Thread(target=s.grammar)
+        t.start()
+        t.join(30)
+        assert not t.is_alive() and s.engine.grammar is not None
+
+
+def test_response_format_constrains_the_output(srv, monkeypatch):
+    """json_object and json_schema answer JSON (the schema's), text is plain; a malformed format and a server without xgrammar refuse."""
+    pytest.importorskip("xgrammar")
+    base, s = srv
+    schema = {"type": "object", "properties": {"a": {"type": "boolean"}}, "required": ["a"], "additionalProperties": False}
+    for rf, ok in ((dict(type="json_schema", json_schema=dict(name="x", schema=schema)), lambda v: set(v) == {"a"} and isinstance(v["a"], bool)),
+                   (dict(type="json_object"), lambda v: isinstance(v, dict))):
+        st, j = call(base, "/v1/chat/completions", dict(messages=[{"role": "user", "content": "hi"}], max_tokens=100, seed=0, response_format=rf))
+        c = j["choices"][0]
+        assert st == 200 and c["finish_reason"] == "stop" and ok(json.loads(c["message"]["content"])), (rf, j)
+    assert call(base, "/v1/completions", dict(prompt="hi", max_tokens=2, response_format=dict(type="text")))[0] == 200
+    for rf in ("json", dict(type="yaml"), dict(type="json_schema", json_schema=dict(name="x")), dict(type="json_schema", json_schema="x")):
+        st, r = call(base, "/v1/completions", dict(prompt="hi", max_tokens=2, response_format=rf))
+        assert st == 400 and (r["error"]["code"], r["error"]["param"]) == ("invalid_parameter", "response_format"), rf
+    monkeypatch.setattr(s.engine, "grammar", None)
+    monkeypatch.setitem(__import__("sys").modules, "xgrammar", None)
+    st, r = call(base, "/v1/completions", dict(prompt="hi", max_tokens=2, response_format=dict(type="json_object")))
+    assert st == 400 and r["error"]["code"] == "unsupported_parameter" and "grammar extra" in r["error"]["message"], r
+
+
+def test_tokenize_detokenize_and_metrics(srv, monkeypatch):
+    """/tokenize gives the ids a prompt or a chat reads, /detokenize their text; /metrics exposes the engine's counts and serve's latency
+    histograms in Prometheus text, and counts a served request; ids outside the vocabulary are refused, and metrics that cannot be read
+    are a 503."""
+    base, _ = srv
+    st, j = call(base, "/tokenize", dict(prompt="hello"))
+    assert st == 200 and j == dict(tokens=list(b"hello"), count=5, max_model_len=128)
+    msgs = [{"role": "user", "content": "hi"}]
+    assert call(base, "/tokenize", dict(messages=msgs))[1]["tokens"] == list(b"<|user|>hi\n<|assistant|>")
+    assert call(base, "/detokenize", dict(tokens=list(b"hello"))) == (200, dict(prompt="hello"))
+    for path, body, param in (("/detokenize", dict(tokens=[999]), "tokens"), ("/detokenize", dict(tokens="x"), "tokens"),
+                              ("/tokenize", dict(prompt=5), "prompt"), ("/tokenize", dict(prompt=[1, 999]), "prompt"),
+                              ("/tokenize", dict(prompt=[-1]), "prompt")):
+        st, r = call(base, path, body)
+        assert st == 400 and r["error"]["param"] == param, (path, body, r)
+
+    def metrics():
+        st, raw = call(base, "/metrics", raw=True)
+        assert st == 200
+        return {ln.split(" ")[0]: float(ln.split(" ")[1]) for ln in raw.decode().splitlines() if not ln.startswith("#")}
+    t = time.monotonic() + 5
+    while srv[1].engine.live and time.monotonic() < t:   # a request an earlier test stopped by a stop string is counted when its abort lands
+        time.sleep(0.01)
+    m0 = metrics()
+    call(base, "/v1/completions", dict(prompt="hello", max_tokens=4, temperature=0))
+    m1 = metrics()
+    assert m1["goethe_engine_prompt_tokens_total"] - m0["goethe_engine_prompt_tokens_total"] == 5 and "goethe_engine_kv_blocks_free" in m1
+    ttft, itl = "goethe_engine_time_to_first_token_seconds", "goethe_engine_inter_token_latency_seconds"
+    assert m1[ttft + "_count"] - m0[ttft + "_count"] == 1 and m1[itl + "_count"] - m0[itl + "_count"] == 3
+    assert m1[ttft + '_bucket{le="+Inf"}'] == m1[ttft + "_count"] and m1[ttft + "_sum"] > m0[ttft + "_sum"]
+    assert call(base, "/metrics", key="bad")[0] == 401
+    monkeypatch.setattr(srv[1].engine, "metrics", lambda: (_ for _ in ()).throw(RuntimeError("changed")))   # the tree moves on every try
+    st, r = call(base, "/metrics")
+    assert st == 503 and r["error"]["type"] == "server_error", r
+
+
 def test_a_refused_request_leaves_a_kept_alive_connection_usable(srv):
     """A refusal before the body is used (bad key, no route, wrong task) still reads it: the next request on the connection (goethed
     pools them) is parsed from its own start."""
@@ -347,10 +482,46 @@ def test_tools_are_refused_where_the_engine_cannot_read_calls_back(srv):
     base, _ = srv
     tool = dict(type="function", function=dict(name="f", parameters={}))
     for path, body in (("/v1/chat/completions", dict(messages=[{"role": "user", "content": "x"}], tools=[tool])),
-                       ("/v1/chat/completions", dict(messages=[{"role": "user", "content": "x"}], tool_choice="required")),
                        ("/v1/completions", dict(prompt="x", tools=[tool]))):
         st, j = call(base, path, body)
         assert st == 400 and j["error"]["code"] == "unsupported_parameter", (body, j)
+
+
+def test_a_tool_without_a_function_never_drops_the_connection(srv):
+    """A malformed tool (no function) sent with no, auto or none tool_choice is answered (a 400 or a reply), never a dropped connection."""
+    base, _ = srv
+    for choice in (None, "auto", "none"):
+        st, _ = call(base, "/v1/chat/completions", dict(messages=[{"role": "user", "content": "x"}], tools=[{"type": "function"}], max_tokens=2,
+                                                        **({"tool_choice": choice} if choice else {})))
+        assert st in (200, 400), choice
+        assert serve.forced_calls(dict(tools=[{"type": "function"}], tool_choice=choice)) is None
+
+
+def test_a_forced_tool_choice_answers_calls_of_the_named_or_listed_tools(srv, monkeypatch):
+    """tool_choice required or a named function answers tool calls (whole, streamed as one delta) through a grammar, on a model whose
+    own call syntax the engine cannot read; a choice naming no listed tool, or with response_format, refuses."""
+    pytest.importorskip("xgrammar")
+    from goethe_engine.tokenizer import ByteTokenizer
+    base, s = srv
+    monkeypatch.setattr(s.tok, "chat", lambda ms, tools=None, **kw: ByteTokenizer().chat(ms))   # a template that takes tools
+    fn = lambda n, p: dict(type="function", function=dict(name=n, parameters=dict(type="object", properties=p, required=list(p),
+                                                                                  additionalProperties=False)))
+    tools = [fn("f", {"x": {"type": "boolean"}}), fn("g", {})]
+    body = dict(messages=[{"role": "user", "content": "x"}], tools=tools, max_tokens=100, seed=0,
+                logit_bias={str(ord(c)): -100 for c in " \t\r\n"})   # a random model would wander in the JSON's optional whitespace
+    for choice, names in ((dict(type="function", function=dict(name="f")), {"f"}), ("required", {"f", "g"})):
+        st, j = call(base, "/v1/chat/completions", dict(body, tool_choice=choice, parallel_tool_calls=False))
+        c = j["choices"][0]
+        tc = c["message"].get("tool_calls") or []
+        assert st == 200 and c["finish_reason"] == "tool_calls" and c["message"]["content"] is None and len(tc) == 1, (choice, j)
+        assert tc[0]["function"]["name"] in names and set(json.loads(tc[0]["function"]["arguments"])) == set(tools[tc[0]["function"]["name"] == "g"]["function"]["parameters"]["properties"])
+    evs = sse(base, "/v1/chat/completions", dict(body, tool_choice=dict(type="function", function=dict(name="f"))))
+    deltas = [d["tool_calls"] for e in evs for ch in e["choices"] if (d := ch.get("delta", {})).get("tool_calls")]
+    assert [d[0]["function"]["name"] for d in deltas] == ["f"] and not any(ch.get("delta", {}).get("content") for e in evs for ch in e["choices"])
+    for extra in (dict(tool_choice=dict(type="function", function=dict(name="h"))), dict(tool_choice="required", tools=None),
+                  dict(tool_choice="required", response_format=dict(type="json_object")), dict(tool_choice="any")):
+        st, r = call(base, "/v1/chat/completions", dict(body, **extra))
+        assert st == 400 and (r["error"]["code"], r["error"]["param"]) == ("invalid_parameter", "tool_choice"), (extra, r)
 
 
 def test_earlier_tool_calls_are_refused_where_the_template_drops_them(srv):
@@ -440,9 +611,14 @@ def test_anthropic_and_responses_requests_become_the_same_chat_request():
     assert r["messages"][2] == dict(role="assistant", content="a", tool_calls=[call_])
     for c in (a, r):
         assert c["messages"][0] == dict(role="system", content="sys") and c["messages"][-1] == dict(role="tool", tool_call_id="c1", content="r")
-        assert c["max_tokens"] == 9 and c["tool_choice"] == "auto" and [t["function"]["name"] for t in c["tools"]] == ["f"]
+        assert c["max_tokens"] == 9 and c["tool_choice"] == "required" and [t["function"]["name"] for t in c["tools"]] == ["f"]
         assert [serve.message(m) for m in c["messages"]]
     assert serve.from_responses(dict(input="q"))["messages"] == [dict(role="user", content="q")]
+    named = dict(type="function", function=dict(name="f"))
+    assert serve.from_anthropic(dict(tool_choice=dict(type="tool", name="f")))["tool_choice"] == named
+    assert serve.from_anthropic(dict(tool_choice=dict(type="any", disable_parallel_tool_use=True)))["parallel_tool_calls"] is False
+    assert "parallel_tool_calls" not in serve.from_anthropic(dict(tool_choice=dict(type="any")))
+    assert serve.from_responses(dict(tool_choice=dict(type="function", name="f")))["tool_choice"] == named
 
 
 class _Sink:
@@ -490,6 +666,21 @@ def test_a_malformed_messages_or_responses_request_is_a_400(conv, body):
     with pytest.raises(serve.ApiError) as e:
         serve.converted(conv, body)
     assert e.value.status == 400
+
+
+@pytest.mark.parametrize("kind", serve.MEDIA_PARTS)
+def test_a_media_content_part_is_refused_never_dropped(kind):
+    """Chat, Anthropic and Responses requests whose content holds an image, audio, video, file or document part are a 400 naming it, never answered as text
+    alone."""
+    part = {"type": kind, kind: {"url": "data:,"}}
+    for go, param in ((lambda: serve.message(dict(role="user", content=[{"type": "text", "text": "hi"}, part])), "messages"),
+                      (lambda: serve.converted(serve.from_anthropic, dict(messages=[dict(role="user", content=[part])])), "messages"),
+                      (lambda: serve.converted(serve.from_anthropic, dict(messages=[dict(role="user", content=[
+                          {"type": "tool_result", "tool_use_id": "t", "content": [part]}])])), "messages"),
+                      (lambda: serve.converted(serve.from_responses, dict(input=[dict(role="user", content=[part])])), "input")):
+        with pytest.raises(serve.ApiError) as e:
+            go()
+        assert (e.value.status, e.value.code, e.value.param) == (400, "unsupported_parameter", param) and kind in str(e.value)
 
 
 def test_host_sampler_parameters_and_logprobs(srv):
@@ -585,3 +776,13 @@ def test_a_client_that_resets_its_connection_is_not_an_error(capfd):
     httpd.shutdown()
     s.stop = True
     assert "Traceback" not in capfd.readouterr().err
+
+
+def test_a_template_refusal_names_its_parameter(srv, monkeypatch):
+    """A refused render names the parameter the tokenizer blames (reasoning_effort), else messages: never prompt on a chat request."""
+    from goethe_engine.errors import InvalidParameter
+    base, s = srv
+    for err, param in ((InvalidParameter("refused", "reasoning_effort"), "reasoning_effort"), (ValueError("refused"), "messages")):
+        monkeypatch.setattr(s.tok, "chat", lambda ms, err=err, **kw: (_ for _ in ()).throw(err))
+        st, r = call(base, "/v1/chat/completions", dict(messages=[{"role": "user", "content": "hi"}], reasoning_effort="medium"))
+        assert st == 400 and (r["error"]["code"], r["error"]["param"]) == ("invalid_parameter", param), r

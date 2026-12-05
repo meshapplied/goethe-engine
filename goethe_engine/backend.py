@@ -37,6 +37,8 @@ class Work:
     prev_token: bool = False  # ABI 1.3 GC_W_PREV_TOKEN: read tokens[0] from device last_token[sid]; with spec, pos is a lower bound and the backend (spec_prev_token) uses its own
     blocks_ver: int = -1  # monotonic version of blocks (< 0: compare by value)
     reject: bool = False  # ABI 1.4 GC_W_REJECT: this sampled spec round accepts its drafts by rejection sampling, else exact
+    edits: tuple | None = None  # ABI 1.5, a token row: (min_p, repetition, presence, frequency penalties, {token: output count}, logit_bias, logprobs n)
+    media: tuple | None = None  # ABI 1.6: (row_at, float16 rows [n, rows_dim * (1 + deepstack)] or None, int32 positions [pos_dims, n_tokens] or None, rope_delta)
 
 
 class Backend(Protocol):

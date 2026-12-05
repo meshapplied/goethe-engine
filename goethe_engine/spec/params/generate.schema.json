@@ -1,7 +1,7 @@
 {
  "$schema": "https://json-schema.org/draft/2020-12/schema",
  "title": "text model request parameters",
- "description": "parameters of a text generation request; a pack serves the names its bucket declares in io.params (absent: default_declared); the engine serves the host names itself on a backend that returns the request's logits and refuses them on one that returns device tokens only",
+ "description": "parameters of a text generation request; a pack serves the names its bucket declares in io.params (absent: default_declared); the engine serves the host names itself: priority (its scheduler) everywhere, the rest on a backend that returns the request's logits (it refuses them on one that returns device tokens only)",
  "type": "object",
  "additionalProperties": false,
  "properties": {
@@ -15,6 +15,10 @@
   "n": {"type": "integer", "minimum": 1},
   "ignore_eos": {"type": "boolean"},
   "logprobs": {"type": "integer", "minimum": 0, "maximum": 20},
+  "prompt_logprobs": {"type": "integer", "minimum": 0, "maximum": 20},
+  "allowed_token_ids": {"type": "array", "minItems": 1, "items": {"type": "integer", "minimum": 0}},
+  "min_tokens": {"type": "integer", "minimum": 0},
+  "priority": {"type": "integer"},
   "min_p": {"type": "number", "minimum": 0, "maximum": 1},
   "repetition_penalty": {"type": "number", "exclusiveMinimum": 0},
   "presence_penalty": {"type": "number", "minimum": -2, "maximum": 2},
@@ -24,5 +28,6 @@
                  "properties": {"kind": {"enum": ["json_schema", "regex", "ebnf"]}, "spec": {"type": "string"}}}
  },
  "default_declared": ["temperature", "top_p", "top_k", "max_tokens", "stop", "stop_token_ids", "seed", "n", "ignore_eos"],
- "host": ["min_p", "repetition_penalty", "presence_penalty", "frequency_penalty", "logit_bias", "logprobs"]
+ "host": ["min_p", "repetition_penalty", "presence_penalty", "frequency_penalty", "logit_bias", "logprobs", "prompt_logprobs", "allowed_token_ids",
+          "min_tokens", "priority"]
 }

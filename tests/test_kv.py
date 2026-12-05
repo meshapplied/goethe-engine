@@ -110,3 +110,37 @@ def test_double_free_is_caught():
     kv = KVManager(2, 2)
     with pytest.raises(AssertionError):
         kv.pool.decref(0)
+
+
+def test_a_release_is_one_pool_call_that_frees_only_the_last_refs():
+    """release hands every block to one decref (a 1M-token request holds 65k: a call per block stalled the step); a block another
+    holder keeps stays out of the free list, and a block twice in one call past its refs is a double free."""
+    kv = KVManager(8, 2)
+    a = seq(list(range(7)))
+    kv.attach(a)
+    kv.reserve(a, 7)
+    held, calls, decref = a.blocks[0], [], kv.pool.decref
+    kv.pool.incref(held)
+    kv.pool.decref = lambda *bs: calls.append(bs) or decref(*bs)
+    kv.release(a)
+    assert len(calls) == 1 and len(calls[0]) == 4 and held not in kv.pool.free and kv.pool.ref[held] == 1
+    with pytest.raises(AssertionError):
+        decref(held, held)
+
+
+@pytest.mark.parametrize("bounded", [False, True])
+def test_a_waiting_requests_snapshot_hit_is_kept_until_the_snapshots_or_its_tokens_change(bounded, monkeypatch):
+    """probe equals hit after every change (a new snapshot, an evicted one, more tokens) and matches only after one."""
+    kv = KVManager(16, 4, state_pages=2, bounded=bounded)
+    c, calls = kv.bsnaps or kv.snaps, []
+    put = (lambda t: c.put(t, [])) if bounded else c.put
+    real = c.match
+    monkeypatch.setattr(c, "match", lambda *a, **k: calls.append(1) or real(*a, **k))
+    s = seq(list(range(1, 12)))
+    steps = [(lambda: None, 0, 1), (lambda: None, 0, 0), (lambda: put(list(range(1, 5))), 4, 1), (lambda: None, 4, 0),
+             (lambda: put(list(range(1, 9))), 8, 1), (lambda: put([7, 7]), 8, 1),   # the oldest (length 4) goes for [7, 7]: 8 stays
+             (lambda: s.tokens.append(3), 8, 1), (lambda: None, 8, 0)]
+    for i, (change, hit, matched) in enumerate(steps):
+        change()
+        calls.clear()
+        assert (kv.probe(s), len(calls)) == (hit, matched) and hit == kv.hit(s.tokens), i

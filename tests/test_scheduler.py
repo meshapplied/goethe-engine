@@ -65,10 +65,12 @@ def test_stop_rules_finish_inside_the_step():
     eng.add_request("b", prompt(6), P(max_tokens=8, stop_sequences=((t[1], t[2]),)))
     eng.add_request("c", prompt(6), P(max_tokens=8, stop_token_ids=(t[0],)))
     eng.add_request("d", prompt(6), P(max_tokens=8, ignore_eos=True))
+    eng.add_request("e", prompt(6), P(max_tokens=8, ignore_eos=True, min_tokens=4, stop_sequences=((t[0], t[1]),)))   # not before 4 tokens
     out = {x.rid: x for x in run(eng) if x.finished}
     assert out["a"].finish_reason == "stop" and out["a"].stats["completion_tokens"] == 3
     assert out["b"].stats["completion_tokens"] == 3 and out["c"].stats["completion_tokens"] == 1
     assert out["d"].finish_reason == "length" and out["d"].stats["completion_tokens"] == 8
+    assert out["e"].stats["completion_tokens"] >= 4
 
 
 def test_preemption_resume_gives_identical_tokens_and_no_leak():
@@ -169,3 +171,74 @@ def test_parallel_sampling_forks_with_cow():
     ref = alone(prompt(6), p)
     assert got == {("a", i): ref[("r", i)] for i in range(3)}
     assert len(eng.kv.pool.free) + eng.metrics()["kv_tree_blocks"] == 64
+
+
+def test_prompt_logprobs_score_every_prompt_token_and_allowed_ids_bound_the_sample():
+    """prompt_logprobs: each prompt token after the first scored as that prefix alone would sample it (raw logits), whatever the chunking,
+    never served from the prefix cache; allowed_token_ids: every sampled token is one of them."""
+    p = prompt(9)
+
+    def scored(budget, cache=True):
+        eng, _ = make(blocks=64, bs=4, max_num_batched_tokens=budget, prefix_cache=cache)
+        eng.add_request("w", p, P(max_tokens=1))   # caches the prompt's blocks
+        run(eng)
+        eng.add_request("a", p, P(max_tokens=2, prompt_logprobs=2))
+        return next(o.prompt_logprobs for o in run(eng) if o.prompt_logprobs)
+    want = [None]
+    for k in range(1, len(p)):
+        eng, _ = make(blocks=64, bs=4)
+        eng.add_request("r", p[:k], P(max_tokens=1, logprobs=2, logit_bias=((p[k], 100.0),)))
+        want.append(next(o.logprobs[0] for o in run(eng) if o.logprobs))
+    assert all(scored(b) == want for b in (2048, 3, 1)) and scored(2048, False) == want
+    from goethe_engine import scheduler
+    eng, be = make(blocks=64, bs=4)
+    widest, step = [], be.step
+    be.step = lambda work, *a, **k: (widest.append(max(len(w.tokens) for w in work)), step(work, *a, **k))[1]
+    old, scheduler.PLP_BYTES = scheduler.PLP_BYTES, 4 * be.vocab_size * 3   # 3 rows of host logits per step at most
+    try:
+        eng.add_request("a", p, P(max_tokens=2, prompt_logprobs=2))
+        assert next(o.prompt_logprobs for o in run(eng) if o.prompt_logprobs) == want and max(widest) == 3, widest
+    finally:
+        scheduler.PLP_BYTES = old
+    eng, _ = make(blocks=64, bs=4)
+    for i in range(8):
+        eng.add_request(i, prompt(5, i), P(max_tokens=6, temperature=1.0, seed=i, allowed_token_ids=(3, 17, 30)))
+    assert {t for o in run(eng) for t in o.token_ids} <= {3, 17, 30}
+
+
+def test_a_gated_grammar_starts_after_its_closing_token():
+    """grammar_after: tokens up to and including the closing one are sampled free, the grammar constrains every one after it; without
+    the gate it constrains from the first."""
+    import numpy as np
+    from conftest import V
+
+    class Only5:
+        def mask(self):
+            return np.arange(V) == 5
+
+        def accept(self, t):
+            return t == 5
+
+        def done(self):
+            return False
+
+    grammar = type("G", (), {"compile": lambda self, kind, spec: type("C", (), {"new_matcher": lambda _: Only5()})()})()
+    free = alone(prompt(6), P(max_tokens=6))[("r", 0)]
+    gate = next(t for t in free[1:] if t != 5)
+    k = free.index(gate) + 1
+    for after, want in ((gate, free[:k] + [5] * (6 - k)), (None, [5] * 6)):
+        eng, _ = make(blocks=64, bs=4)
+        eng.grammar = grammar
+        eng.add_request("a", prompt(6), P(max_tokens=6, grammar=("x", ""), grammar_after=after))
+        assert toks(run(eng))[("a", 0)] == want, after
+
+
+def test_max_num_seqs_defaults_to_the_backends_lanes():
+    """Unset, max_num_seqs is what the backend serves (no engine cap): 100 lanes run 100 requests in one step."""
+    be = FakeBackend(num_blocks=256)
+    be.max_seqs = 100
+    e = Engine(be, Config())
+    for i in range(100):
+        e.add_request(i, [1 + i % 7, 2], P(max_tokens=2))
+    e.step()
+    assert e.cfg.max_num_seqs == 100 and len(be.steps[0]) == 100

@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cached_property, lru_cache
 
 import numpy as np
 
@@ -18,6 +18,7 @@ class SamplingParams:
     ignore_eos: bool = False
     n: int = 1
     grammar: tuple | None = None  # (kind, spec), see grammar.py
+    grammar_after: int | None = None  # the token closing a reasoning block the prompt opened: the grammar starts after it
     priority: int = 0
     accept: str | None = None  # speculative acceptance at temperature > 0: exact (seeded sample match) | rejection; None: the backend's default
     # The host sampler's own parameters (processed(), _keep()): a request with any of them needs its logits on the host.
@@ -27,6 +28,10 @@ class SamplingParams:
     frequency_penalty: float = 0.0  # subtracted per occurrence in the output
     logit_bias: tuple = ()  # (token id, bias) pairs added to the logits
     logprobs: int | None = None  # per sampled token its log-probability and the top n ones (of the raw logits)
+    prompt_logprobs: int | None = None  # per prompt token after the first its log-probability and the top n ones (no prefix cache hit)
+    allowed_token_ids: tuple = ()  # the only ids it may sample (empty: every id)
+    min_tokens: int = 0  # output tokens before the end token or a stop_token_ids id may be sampled
+    min_stop: tuple = ()  # set by the engine (add_request): the ids min_tokens holds back
 
     @cached_property
     def host_only(self):
@@ -34,9 +39,15 @@ class SamplingParams:
         return next((k for k, off in HOST_ONLY if getattr(self, k) != off), None)
 
     @cached_property
+    def host_params(self):
+        """Every parameter set to a value only the host sampler or a 1.5 device row honors."""
+        return frozenset(k for k, off in HOST_ONLY if getattr(self, k) != off)
+
+    @cached_property
     def edits(self):
         """The request changes its rows before sampling (logit_bias or a penalty: processed())."""
-        return bool(self.logit_bias) or self.repetition_penalty != 1 or bool(self.frequency_penalty or self.presence_penalty)
+        return (bool(self.logit_bias or self.min_stop or self.allowed_token_ids) or self.repetition_penalty != 1
+                or bool(self.frequency_penalty or self.presence_penalty))
 
     def validate(self):
         if not (self.temperature >= 0 and self.temperature < float("inf")):
@@ -63,12 +74,16 @@ class SamplingParams:
             raise ValueError("presence_penalty and frequency_penalty must be in [-2, 2]")
         if not all(isinstance(t, int) and t >= 0 and -100 <= b <= 100 for t, b in self.logit_bias):
             raise ValueError("logit_bias maps token ids to a bias in [-100, 100]")
-        if self.logprobs is not None and not 0 <= self.logprobs <= 20:
-            raise ValueError("logprobs must be in [0, 20]")
+        if any(n is not None and not 0 <= n <= 20 for n in (self.logprobs, self.prompt_logprobs)):
+            raise ValueError("logprobs and prompt_logprobs must be in [0, 20]")
+        if not all(isinstance(t, int) and t >= 0 for t in self.allowed_token_ids):
+            raise ValueError("allowed_token_ids are token ids")
+        if self.min_tokens < 0:
+            raise ValueError("min_tokens must be >= 0")
 
 
 HOST_ONLY = (("min_p", 0.0), ("repetition_penalty", 1.0), ("presence_penalty", 0.0), ("frequency_penalty", 0.0), ("logit_bias", ()),
-             ("logprobs", None))   # parameter -> its neutral value
+             ("logprobs", None), ("prompt_logprobs", None), ("allowed_token_ids", ()), ("min_tokens", 0))   # parameter -> its neutral value
 
 
 def from_request(r):
@@ -78,8 +93,9 @@ def from_request(r):
         r["grammar"] = (r["structured"]["kind"], r.pop("structured")["spec"])
     if "stop" in r:
         r["stop_sequences"] = tuple(r.pop("stop"))
-    if "stop_token_ids" in r:
-        r["stop_token_ids"] = tuple(r["stop_token_ids"])
+    for k in ("stop_token_ids", "allowed_token_ids"):
+        if k in r:
+            r[k] = tuple(r[k])
     if "logit_bias" in r:
         try:
             r["logit_bias"] = tuple(sorted((int(k), float(v)) for k, v in r["logit_bias"].items()))
@@ -87,6 +103,14 @@ def from_request(r):
             from .errors import InvalidParameter
             raise InvalidParameter("logit_bias keys are token ids", "logit_bias")
     return SamplingParams(**r)
+
+
+@lru_cache(maxsize=256)
+def allowed_mask(ids, vocab):
+    """The packed LSB-first uint32 bitmask of ids (gc.h GC_W_BITMASK). O(vocab / 32 + len(ids)) once per distinct set."""
+    m, a = np.zeros((vocab + 31) // 32, np.uint32), np.asarray(ids, np.int64)
+    np.bitwise_or.at(m, a >> 5, np.left_shift(np.uint32(1), (a & 31).astype(np.uint32)))
+    return m
 
 
 def mix(seed, i):
@@ -164,12 +188,16 @@ def _sample_row(x, p, u):
 
 
 def processed(x, p, tokens, nprompt):
-    """The row a request samples from (a copy, float32 as the logits): logit_bias added, then the repetition penalty on every token of
-    tokens (prompt and output), then the frequency and presence penalties on the output tokens[nprompt:] (the order and arithmetic of
-    vLLM's sampler). O(V + len(tokens)) per row; the counts are rebuilt each token (an incremental table is a noted task)."""
+    """The row a request samples from (a copy, float32 as the logits): logit_bias added, min_tokens' held-back ids and ids outside
+    allowed_token_ids out, then the repetition penalty on every token of tokens (prompt and output), then the frequency and presence
+    penalties on the output tokens[nprompt:] (the order and arithmetic of vLLM's sampler). O(V + len(tokens)) per row; the counts are rebuilt each token (an incremental table is a noted task)."""
     x = np.array(x, dtype=np.float32)
     for t, b in p.logit_bias:
         x[t] += np.float32(b)
+    if len(tokens) - nprompt < p.min_tokens:
+        x[list(p.min_stop)] = -np.inf
+    if p.allowed_token_ids:
+        x[np.isin(np.arange(len(x)), p.allowed_token_ids, invert=True)] = -np.inf
     if p.repetition_penalty != 1:
         seen, r = np.unique(np.asarray(tokens, dtype=np.int64)), np.float32(p.repetition_penalty)
         v = x[seen]

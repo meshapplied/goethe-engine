@@ -16,31 +16,42 @@ from .backend import KVGeometry, Work as W
 from .pack_backend import caps_of_bucket, numerics_of
 from .spec import rounds_off
 
-ABI_MAJOR, ABI_MINOR = 1, 0   # 1.1 adds state_pages, 1.2 embed/seq2seq, 1.3 device sample/bitmask/async/flat, 1.4 per-item accept
+ABI_MAJOR, ABI_MINOR = 1, 0   # 1.1 adds state_pages, 1.2 embed/seq2seq, 1.3 device sample/bitmask/async/flat, 1.4 per-item accept, 1.5 edits,
+# 1.6 image rows and rope positions
 OK, E_DEVICE, E_CAPACITY = 0, -4, -7
 OPEN_SPEC, OPEN_NO_CHECK = 1, 2
 L_PAGED, L_DEVICE_ARGMAX, L_SPEC, L_BOUNDED = 1, 2, 4, 8
 L_DEVICE_SAMPLE, L_DEVICE_BITMASK, L_ASYNC, L_FLAT = 1 << 6, 1 << 7, 1 << 8, 1 << 9
-W_GREEDY, W_SPEC, W_FEATS, W_SAMPLE, W_BITMASK, W_PREV_TOKEN, W_REJECT = 1, 2, 4, 8, 16, 32, 64
+W_GREEDY, W_SPEC, W_FEATS, W_SAMPLE, W_BITMASK, W_PREV_TOKEN, W_REJECT, W_EDITS, W_LOGPROBS = 1, 2, 4, 8, 16, 32, 64, 128, 256
+W_ROWS, W_POSITIONS, L_MEDIA_IMAGE = 1 << 9, 1 << 10, 1 << 14
+DEVICE_PARAMS = ((1 << 10, ("min_p",)), (1 << 11, ("repetition_penalty", "presence_penalty", "frequency_penalty")), (1 << 12, ("logit_bias",)),
+                 (1 << 13, ("logprobs",)))   # 1.5 layout bit -> the sampling parameters a token row applies on the device
+LOGPROBS_MAX = 20
 S_HOST_LOGITS, S_FLAT = 1, 4
 KV_DTYPE = {0: "f16", 1: "fp8"}
 
 
-def declared(lo, bs, paged):
+def declared(lo, bs, paged, host=0):
     """The runtime's layout agrees with what its buckets declare, else refused: a KV dtype this engine knows (never read as another),
-    spec_caps.paged_kv, and kv_groups (the attention layer count; one group: its heads, head dim and element size). O(groups)."""
+    spec_caps.paged_kv, the K + V rows of its state (kv_groups, or state_groups' attn rows: the attention layer count; one row: its
+    heads, head dim and element size), and host bytes within the host the open buckets declare. O(rows)."""
     P.need(lo.kv_dtype in KV_DTYPE, f"the runtime's KV dtype {lo.kv_dtype} is not one this engine knows {KV_DTYPE} (refused)")
+    P.need(lo.host_bytes <= host, f"the runtime holds {lo.host_bytes} host bytes, its buckets declare {host} (refused)")
     for b in bs:
-        sc, gs = b.get("spec_caps") or {}, b.get("kv_groups")
+        sc = b.get("spec_caps") or {}
         P.need(sc.get("paged_kv", paged) == paged, f"bucket {b['id']} declares paged_kv {sc.get('paged_kv')}; its runtime's KV is "
                f"{'' if paged else 'not '}paged (refused)")
-        if gs is None:
+        if "kv_groups" not in b and "state_groups" not in b:
             continue
+        gs = [g for g in P.state_groups(b) if g.get("attn")]
         n = sum(len(g["layers"]) for g in gs)
         P.need(n == lo.layers, f"bucket {b['id']}: kv_groups name {n} attention layers, its runtime has {lo.layers} (refused)")
-        got, want = (lo.kv_heads, lo.head_dim, P.KV_BYTES[KV_DTYPE[lo.kv_dtype]]), [(g["kv_heads"], g["head_dim"], P.KV_BYTES.get(g["dtype"])) for g in gs]
+        got = (lo.kv_heads, lo.head_dim, P.KV_BYTES[KV_DTYPE[lo.kv_dtype]])
+        want = [(g["attn"]["kv_heads"], g["attn"]["head_dim"], P.KV_BYTES.get(g["format"])) for g in gs]
         P.need(len(gs) != 1 or want[0] == got, f"bucket {b['id']}: its kv group (kv_heads, head_dim, element bytes) {want[0]} is not "
                f"its runtime's {got} (refused)")
+
+
 P_ = C.POINTER
 _P_I32, _P_U32, _P_U64, _P_F32 = P_(C.c_int32), P_(C.c_uint32), P_(C.c_uint64), P_(C.c_float)
 _I32 = "i" if array.array("i").itemsize == 4 else "l"
@@ -61,7 +72,8 @@ class Layout(C.Structure):
         "kv_bytes", "state_bytes", "device_bytes")] + [
         ("state_pages", C.c_uint32), ("pad1", C.c_uint32),
         ("embd_dim", C.c_uint32), ("embd_pool", C.c_uint32), ("enc_frames", C.c_uint32), ("enc_feat", C.c_uint32),
-        ("n_graph_buckets", C.c_uint32), ("graph_buckets", C.c_uint32 * 16), ("pad2", C.c_uint32)]
+        ("n_graph_buckets", C.c_uint32), ("graph_buckets", C.c_uint32 * 16), ("pad2", C.c_uint32),
+        ("pos_dims", C.c_uint32), ("rows_dim", C.c_uint32), ("deepstack", C.c_uint32), ("pad3", C.c_uint32), ("host_bytes", C.c_uint64)]
 
 
 class Work(C.Structure):
@@ -70,7 +82,10 @@ class Work(C.Structure):
                 ("blocks", _P_U32), ("n_blocks", C.c_uint32), ("want", C.c_uint32),
                 ("temperature", C.c_float), ("top_p", C.c_float), ("top_k", C.c_uint32),
                 ("bitmask_words", C.c_uint32), ("seed", C.c_uint64), ("step_idx", C.c_uint64),
-                ("bitmask", _P_U32)]
+                ("bitmask", _P_U32), ("min_p", C.c_float), ("repetition_penalty", C.c_float), ("presence_penalty", C.c_float),
+                ("frequency_penalty", C.c_float), ("n_counts", C.c_uint32), ("n_bias", C.c_uint32), ("count_tokens", _P_I32),
+                ("counts", _P_U32), ("bias_tokens", _P_I32), ("bias", _P_F32), ("logprobs", C.c_uint32), ("pad3", C.c_uint32),
+                ("n_rows", C.c_uint32), ("rope_delta", C.c_int32), ("row_at", _P_U32), ("rows", C.c_void_p), ("positions", _P_I32)]
 
 
 class BatchFlat(C.Structure):
@@ -91,7 +106,17 @@ class StepIn(C.Structure):
 class StepOut(C.Structure):
     _fields_ = [("size", C.c_uint32), ("n_rows", C.c_uint32), ("tokens", _P_I32), ("tokens_cap", C.c_uint32),
                 ("pad0", C.c_uint32), ("counts", _P_U32), ("logits", C.c_void_p), ("logits_cap", C.c_uint64),
-                ("logits_dev", C.c_uint64), ("feats", C.c_void_p), ("feats_cap", C.c_uint64)]
+                ("logits_dev", C.c_uint64), ("feats", C.c_void_p), ("feats_cap", C.c_uint64), ("logprobs", C.c_void_p),
+                ("logprob_tokens", C.c_void_p), ("logprobs_cap", C.c_uint64)]
+
+
+class MediaIn(C.Structure):
+    _fields_ = [("size", C.c_uint32), ("n_items", C.c_uint32), ("patch_dim", C.c_uint32), ("pad", C.c_uint32), ("grid", _P_U32),
+                ("patches", _P_F32)]
+
+
+class MediaOut(C.Structure):
+    _fields_ = [("size", C.c_uint32), ("n_rows", C.c_uint32), ("rows", C.c_void_p), ("rows_cap", C.c_uint64)]
 
 
 _P_WORK = P_(Work)
@@ -118,6 +143,7 @@ class _StepBuf:
         self.one_ar = self.one_blks = None
         self.in_flight = False
         self.meta = None
+        self.lp_rows = []
 
     def grow_counts(self, n):
         cap = max(n, self.cnt_cap * 2, 8)
@@ -192,10 +218,11 @@ def bind(path):
                gc_copy_blocks=(C.c_int, [C.c_void_p, _P_U32, _P_U32, C.c_uint32]),
                gc_state_save=(C.c_int, [C.c_void_p, C.c_uint64, C.c_uint32]),
                gc_state_restore=(C.c_int, [C.c_void_p, C.c_uint32, C.c_uint64]),
+               gc_encode_media=(C.c_int, [C.c_void_p, P_(MediaIn), P_(MediaOut)]),
                gc_release=(C.c_int, [C.c_void_p, C.c_uint64]), gc_last_error=(C.c_char_p, [C.c_void_p]),
                gc_close=(None, [C.c_void_p]))
     for n, (res, args) in sig.items():
-        if (n.startswith("gc_state_") or n.startswith("gc_step_")) and not hasattr(L, n):
+        if (n.startswith(("gc_state_", "gc_step_")) or n == "gc_encode_media") and not hasattr(L, n):
             continue
         f = getattr(L, n)
         f.restype, f.argtypes = res, args
@@ -376,6 +403,10 @@ class GcBackend:
             pool_blocks, self.resident = got["fit"]
         else:   # weights, slots and the smallest pool must fit the device; no pool_blocks: the largest that fits
             pool_blocks, self.resident = P.fit(lad + ([pf] if pf else []), state_pages, free, pool_blocks, self.launch_ws + P.overhead(m, b["sku"]), b["id"], tokens=self.pool_tokens)
+        self.loaded = [x for x in m["buckets"] if x["id"] in ids]
+        hb, hf = P.host_need(self.loaded), P.host_free()
+        P.need(hf is None or hb <= hf, f"{b['id']}: needs {hb / 1e9:.2f} GB of host memory (tables kept off the device), "
+                                       f"{hf / 1e9 if hf else 0:.2f} GB available (refused)")
         libpath = br.lib
         self.L = bind(libpath)
         paths = ws + ([None] + dws if self.spec and dws else [])     # groups: the target's files, a NULL, a drafter's (the runtime finds tensors by name)
@@ -394,7 +425,7 @@ class GcBackend:
         self.paged = bool(lo.flags & L_PAGED)
         self.state_pages = lo.state_pages   # snapshot pages: ids num_blocks ..., only copy_blocks addresses them
         self.bounded = bool(lo.flags & L_BOUNDED)   # window ring or recurrent state in the sequence's slot: a prefix is not shareable by block
-        declared(lo, [x for x in m["buckets"] if x["id"] in ids and x["role"] == "target"], self.paged)
+        declared(lo, [x for x in self.loaded if x["role"] == "target"], self.paged, hb)
         restore = (b.get("spec_caps") or {}).get("state_restore") is True   # a pair whose pack declares snapshot restore keeps a prefix cache
         self.prefix_cache = (not self.spec or restore) and ((self.paged and not self.bounded) or self.state_pages > 0)
         self.vocab_size, self.max_seqs, self.max_len, self.feat_width = lo.vocab, lo.max_seqs, lo.max_ctx, lo.feat_width
@@ -403,6 +434,9 @@ class GcBackend:
         self.device_argmax = bool(lo.flags & L_DEVICE_ARGMAX)
         self.device_sample = bool(lo.flags & L_DEVICE_SAMPLE)
         self.device_bitmask = bool(lo.flags & L_DEVICE_BITMASK)
+        self.device_params = frozenset(k for bit, ks in DEVICE_PARAMS if lo.flags & bit for k in ks)
+        self.media_image = bool(lo.flags & L_MEDIA_IMAGE) and hasattr(self.L, "gc_encode_media")
+        self.logprobs_out = {}   # sid -> (log-probability, top [(token, log-probability)]) of its GC_W_LOGPROBS row in the last step unpacked
         self.async_step = bool(lo.flags & L_ASYNC) and hasattr(self.L, "gc_step_begin") and hasattr(self.L, "gc_step_wait")
         self.spec_prev_token = bool(self.async_step and self.spec and (b.get("spec_caps") or {}).get("prev_token"))
         self.flat_batch = bool(lo.flags & L_FLAT)
@@ -425,6 +459,16 @@ class GcBackend:
         if self.spec_off:
             self._say(f"speculative rounds off at {sorted(self.spec_off)} active sequences: faster without them, as pack check measured")
         self._init_bufs()
+
+    def encode_media(self, grid, patches):
+        """gc.h 1.6: float16 rows [sum of t * h * w / merge^2, rows_dim * (1 + deepstack)] of items with grid [n, 3] (t, h, w) and
+        float32 patches [sum of t * h * w, patch_dim], in item order."""
+        g, p = np.ascontiguousarray(grid, np.uint32), np.ascontiguousarray(patches, np.float32)
+        rows = np.empty((len(p), self.layout.rows_dim * (1 + self.layout.deepstack)), np.float16)   # merge >= 1: at most a row a patch
+        i = MediaIn(C.sizeof(MediaIn), len(g), p.shape[1], 0, g.ctypes.data_as(_P_U32), p.ctypes.data_as(_P_F32))
+        o = MediaOut(C.sizeof(MediaOut), 0, rows.ctypes.data, len(rows))
+        self._ck(self.L.gc_encode_media(self.h, C.byref(i), C.byref(o)))
+        return rows[:o.n_rows]
 
     def _init_bufs(self):
         self._slots = (_StepBuf(), _StepBuf())
@@ -522,6 +566,8 @@ class GcBackend:
 
     def _item_flags(self, w, dev_tok):
         fl = (W_SPEC if w.spec else 0) | (W_FEATS if w.feats else 0) | (W_PREV_TOKEN if w.prev_token else 0)
+        if w.media is not None:
+            fl |= (W_ROWS if w.media[1] is not None else 0) | (W_POSITIONS if w.media[2] is not None else 0)
         if not dev_tok:
             return fl
         if not w.want or (w.greedy and w.bitmask is None):
@@ -529,6 +575,9 @@ class GcBackend:
         fl |= W_SAMPLE | (self.reject_bit if w.reject else 0) if w.temperature > 0 else W_GREEDY
         if w.bitmask is not None:
             fl |= W_BITMASK
+        e = w.edits
+        if e is not None:
+            fl |= (W_EDITS if e[0] or e[1] != 1 or e[2] or e[3] or e[5] else 0) | (W_LOGPROBS if e[6] is not None else 0)
         return fl
 
     def _pack_flat(self, slot, work, dev_tok, pad_cols):
@@ -722,6 +771,25 @@ class GcBackend:
                 wi.bitmask_words, wi.bitmask = bw, bm.ctypes.data_as(_P_U32)
             else:
                 wi.bitmask_words, wi.bitmask = 0, None
+            if fl & W_EDITS:   # O(distinct tokens + biases) per item
+                e = w.edits
+                wi.min_p, wi.repetition_penalty, wi.presence_penalty, wi.frequency_penalty = e[:4]
+                ct, b = e[4], e[5]
+                keep = ((C.c_int32 * len(ct))(*ct), (C.c_uint32 * len(ct))(*ct.values()), (C.c_int32 * len(b))(*(t for t, _ in b)),
+                        (C.c_float * len(b))(*(x for _, x in b)))
+                wi.n_counts, wi.n_bias = len(ct), len(b)
+                wi.count_tokens, wi.counts, wi.bias_tokens, wi.bias = keep
+                slot.bm_keep.append(keep)
+            if fl & W_LOGPROBS:
+                wi.logprobs = w.edits[6]
+                slot.lp_rows.append((w.sid, rows, w.edits[6]))
+            md = w.media
+            wi.rope_delta = md[3] if md else 0
+            if fl & (W_ROWS | W_POSITIONS):   # O(rows + positions) per item
+                at, rs, ps = (None if x is None else np.ascontiguousarray(x, t) for x, t in zip(md, (np.uint32, np.float16, np.int32)))
+                slot.bm_keep.append((at, rs, ps))
+                wi.n_rows, wi.row_at, wi.rows = (len(at), at.ctypes.data_as(_P_U32), rs.ctypes.data) if rs is not None else (0, None, None)
+                wi.positions = ps.ctypes.data_as(_P_I32) if ps is not None else None
             rows += (spec_w if dev_tok and w.spec and spec_w > want else want)
             if w.feats:
                 nf += nt
@@ -760,7 +828,13 @@ class GcBackend:
             out.feats, out.feats_cap = ft.ctypes.data, ft.size
         else:
             out.feats, out.feats_cap = None, 0
-        slot.meta = (n, dev_tok, nf, lg, ft)
+        lp = None
+        if dev_tok and slot.lp_rows:
+            lp = np.empty((rows, 1 + LOGPROBS_MAX), np.float32), np.empty((rows, LOGPROBS_MAX), np.int32)
+            out.logprobs, out.logprob_tokens, out.logprobs_cap = lp[0].ctypes.data, lp[1].ctypes.data, rows
+        else:
+            out.logprobs, out.logprob_tokens, out.logprobs_cap = None, None, 0
+        slot.meta = (n, dev_tok, nf, lg, ft, lp)
 
     def _pack_one(self, slot, w, pad_cols):
         # Fast O(1) path for single-sequence greedy/spec steps (avoids dict churn & loops, <5us/round).
@@ -790,7 +864,7 @@ class GcBackend:
         else:
             wi.blocks = None
         wi.want = w.want
-        wi.bitmask_words, wi.bitmask = 0, None
+        wi.bitmask_words, wi.bitmask, wi.rope_delta = 0, None, 0   # this struct also packs work items: no delta left from one
         spec_w = self.layout.spec_width
         rows = spec_w if (self.spec and spec_w > w.want) else w.want
         sin = slot.sin
@@ -801,19 +875,24 @@ class GcBackend:
         return rows, 0
 
     def _pack(self, slot, work, pad_cols=0):
-        dev_tok = self._can_dev_tok(work)
-        if (dev_tok and len(work) == 1 and work[0].parents is None and not work[0].feats
+        dev_tok, slot.lp_rows = self._can_dev_tok(work), []   # (sid, row, n) of each GC_W_LOGPROBS item
+        if (dev_tok and len(work) == 1 and work[0].parents is None and not work[0].feats and work[0].media is None
                 and work[0].bitmask is None and not work[0].sample and len(work[0].tokens) == 1):
             rows, nf = self._pack_one(slot, work[0], pad_cols)
         else:
-            use_flat = getattr(self, "flat_batch", False) and (len(work) > 1 or not getattr(self, "spec", False))
+            use_flat = (getattr(self, "flat_batch", False) and (len(work) > 1 or not getattr(self, "spec", False))
+                        and not (dev_tok and any(w.edits is not None for w in work))
+                        and all(w.media is None for w in work))   # 1.5 and 1.6 fields have no flat form
             rows, nf = (self._pack_flat if use_flat else self._pack_work)(slot, work, dev_tok, pad_cols)
         self._pack_out(slot, len(work), dev_tok, rows, nf)
         return dev_tok
 
     def _unpack(self, slot):
-        n, dev_tok, nf, lg, ft = slot.meta
+        n, dev_tok, nf, lg, ft, lp = slot.meta
         slot.meta = None
+        if lp is not None:
+            v, ids = lp
+            self.logprobs_out = {sid: (float(v[r, 0]), [(int(ids[r, i]), float(v[r, 1 + i])) for i in range(k)]) for sid, r, k in slot.lp_rows}
         if dev_tok:
             counts, tok = slot.counts, slot.tok_out
             if n == 1:
