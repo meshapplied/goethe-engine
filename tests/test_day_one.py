@@ -297,15 +297,47 @@ def attn(**kw):   # a new attn dict: the toy's rows share theirs
 ])
 def test_a_minor_6_runtime_is_checked_against_its_rows_not_the_kv_dtype(tmp_path, key, mocklib, monkeypatch, env, edit, refused):
     """Minor 6: the open reads the attn rows' heads and head dim and that the paged device rows' bytes cover the runtime's KV pool;
-    the K/V format is the row's (fp4 opens), never gc.h's dtype enum."""
+    the K/V format is the row's (fp4 opens), never gc.h's dtype enum; a dtype past the enum is reported as the row's format, so a
+    pinned fp8 KV is refused naming it."""
+    from goethe_engine import Config, Engine
     for k, v in env.items():
         monkeypatch.setenv(k, v)
     pack, w, _ = toy_pack(str(tmp_path), key, mocklib, abi="3.6.0", mutate=minor6(edit))
     if refused is None:
-        GcBackend(pack, w, sku="mock", trusted=(key.kid,), B=2).close()
+        be = GcBackend(pack, w, sku="mock", trusted=(key.kid,), B=2)
+        try:
+            assert be.geometry.dtype == ("fp4_e4m3_b16" if env else "f16"), be.geometry
+            with pytest.raises(ValueError, match="backend KV dtype fp4_e4m3_b16 != config fp8" if env else "f16 != config fp8"):
+                Engine(be, Config(kv_dtype="fp8"))
+        finally:
+            be.close()
     else:
         with pytest.raises(P.PackError, match=refused):
             GcBackend(pack, w, sku="mock", trusted=(key.kid,), B=2)
+
+
+@pytest.mark.parametrize("draft,refused", [
+    ([dict(INDEX1, name="draft_kv", ratio=1)], None),   # the drafter's paged K/V is priced with the target's, at open and in pack check
+    ([], "paged device rows price"),                    # a drafter cache the rows leave out
+])
+def test_a_minor_6_pair_prices_its_drafters_paged_rows(tmp_path, key, mocklib, monkeypatch, draft, refused):
+    """A pair handle's KV pool holds its drafter's paged rows too: the open and pack check price every open bucket (pack.pool_price)."""
+    def m6(m):
+        m["buckets"].append(dict(m["buckets"][0], id="target.mock.K1.2.256", ncol=2, batch=True, io=None))   # the target alone
+        minor6(lambda b: None)(m)
+        for b in m["buckets"]:
+            if b["role"] == "drafter":
+                b["state_groups"] = [dict(g) for g in draft]
+    monkeypatch.setenv("GCK_MOCK_DRAFT_KV", "1")
+    monkeypatch.setenv("GCK_MOCK_SPEC", "sample")
+    pack, w, dw = toy_pack(str(tmp_path), key, mocklib, abi="3.6.0", spec=True, mutate=m6)
+    if refused:
+        with pytest.raises(P.PackError, match=refused):
+            GcBackend(pack, w, sku="mock", trusted=(key.kid,), drafter_weights=dw, B=1)
+        return
+    GcBackend(pack, w, sku="mock", trusted=(key.kid,), drafter_weights=dw, B=1).close()
+    r = B.check(pack, w, dw, trusted=(key.kid,), sku="mock")
+    assert r["pairs"] and not r["failures"], r
 
 
 @pytest.mark.parametrize("env,edit,failure", [
@@ -314,7 +346,8 @@ def test_a_minor_6_runtime_is_checked_against_its_rows_not_the_kv_dtype(tmp_path
     ({"GCK_MOCK_STATE_BYTES": "64"}, rows(GDN), None),
     ({"GCK_MOCK_STATE_BYTES": "64"}, lambda b: None, "a request or ring state the groups leave out"),
     ({"GCK_MOCK_INDEX": "1"}, rows(INDEX1, RING), None),                                      # each row's own chunk split runs and passes
-    ({}, rows(INDEX1), "not the rows' price"),   # opens (the rows cover the pool), but the pool must equal their price
+    ({}, rows(INDEX1), "a paged row the runtime does not hold"),   # opens (the rows cover the pool), but holds 1 B a token less
+    ({"GCK_MOCK_INDEX": "4"}, rows(INDEX1), None),                # 1 B per 4 tokens priced at 1 B a token (rounded up): not a missing row
     ({"GCK_MOCK_CHUNK_SKEW": "1"}, rows(RING), "across the ring of state group ngram_ids"),
     ({"GCK_MOCK_NBLK": "600"}, rows(dict(RING, rows=1024)), None),
     ({"GCK_MOCK_CHUNK_SKEW": "1", "GCK_MOCK_NBLK": "600"}, rows(dict(RING, rows=1024)), "in chunks of 1025, across the ring"),   # the prompt runs past a long ring

@@ -31,11 +31,13 @@ S_HOST_LOGITS, S_FLAT = 1, 4
 KV_DTYPE = {0: "f16", 1: "fp8"}
 
 
-def declared(lo, bs, paged, host=0):
-    """The runtime's layout agrees with what its buckets declare, else refused: spec_caps.paged_kv, the K + V rows of its state
-    (kv_groups, or state_groups' attn rows: the attention layer count, the heads and head dim), and host bytes within the host the open
-    buckets declare. Before minor 6 a KV dtype this engine knows (never read as another) and one row's element size; from minor 6 the
-    rows' formats are the pack's and gc.h's dtype is not read: the paged device rows' bytes x the pool's tokens cover kv_bytes. O(rows)."""
+def declared(lo, loaded, paged, host=0):
+    """The runtime's layout agrees with what its open buckets declare, else refused: the targets' spec_caps.paged_kv and the K + V rows
+    of their state (kv_groups, or state_groups' attn rows: the attention layer count, the heads and head dim), and host bytes within
+    the host the open buckets declare. Before minor 6 a KV dtype this engine knows (never read as another) and one row's element size;
+    from minor 6 the rows' formats are the pack's and gc.h's dtype is not read: the paged device rows of every open bucket (drafters
+    too, pack.pool_price) cover kv_bytes. O(rows)."""
+    bs = [b for b in loaded if b["role"] == "target"]
     six = any("state_groups" in b for b in bs)
     P.need(six or lo.kv_dtype in KV_DTYPE, f"the runtime's KV dtype {lo.kv_dtype} is not one this engine knows {KV_DTYPE} (refused)")
     P.need(lo.host_bytes <= host, f"the runtime holds {lo.host_bytes} host bytes, its buckets declare {host} (refused)")
@@ -58,8 +60,7 @@ def declared(lo, bs, paged, host=0):
         P.need(len(gs) != 1 or want[0] == got, f"bucket {b['id']}: its kv group (kv_heads, head_dim, element bytes) {want[0]} is not "
                f"its runtime's {got} (refused)")
     if six:
-        per = sum(P.state_bytes(x, "device")["per_token"] for x in {x["variant"]: x for x in bs}.values())
-        tok = lo.num_blocks * lo.block_size
+        per, tok = P.pool_price(loaded)[0], lo.num_blocks * lo.block_size
         P.need(lo.kv_bytes <= per * tok, f"the runtime's KV pool is {lo.kv_bytes} bytes, its buckets' paged device rows price its {tok} "
                f"tokens at {per * tok} (refused)")
 
@@ -437,12 +438,13 @@ class GcBackend:
         self.paged = bool(lo.flags & L_PAGED)
         self.state_pages = lo.state_pages   # snapshot pages: ids num_blocks ..., only copy_blocks addresses them
         self.bounded = bool(lo.flags & L_BOUNDED)   # window ring or recurrent state in the sequence's slot: a prefix is not shareable by block
-        declared(lo, [x for x in self.loaded if x["role"] == "target"], self.paged, hb)
+        declared(lo, self.loaded, self.paged, hb)
         restore = (b.get("spec_caps") or {}).get("state_restore") is True   # a pair whose pack declares snapshot restore keeps a prefix cache
         self.prefix_cache = (not self.spec or restore) and ((self.paged and not self.bounded) or self.state_pages > 0)
         self.vocab_size, self.max_seqs, self.max_len, self.feat_width = lo.vocab, lo.max_seqs, lo.max_ctx, lo.feat_width
-        self.geometry = KVGeometry(lo.block_size, lo.num_blocks, lo.layers, lo.kv_heads, lo.head_dim,
-                                   KV_DTYPE.get(lo.kv_dtype, "f16"))
+        self.geometry = KVGeometry(lo.block_size, lo.num_blocks, lo.layers, lo.kv_heads, lo.head_dim,   # past gc.h's enum: the attn row's format
+                                   KV_DTYPE.get(lo.kv_dtype) or next((g["format"] for b in self.loaded if b["role"] == "target"
+                                                                      for g in P.state_groups(b) if g.get("attn")), "f16"))
         self.device_argmax = bool(lo.flags & L_DEVICE_ARGMAX)
         self.device_sample = bool(lo.flags & L_DEVICE_SAMPLE)
         self.device_bitmask = bool(lo.flags & L_DEVICE_BITMASK)
