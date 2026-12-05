@@ -202,3 +202,14 @@ def test_prompt_logprobs_score_every_prompt_token_and_allowed_ids_bound_the_samp
     for i in range(8):
         eng.add_request(i, prompt(5, i), P(max_tokens=6, temperature=1.0, seed=i, allowed_token_ids=(3, 17, 30)))
     assert {t for o in run(eng) for t in o.token_ids} <= {3, 17, 30}
+
+
+def test_max_num_seqs_defaults_to_the_backends_lanes():
+    """Unset, max_num_seqs is what the backend serves (no engine cap): 100 lanes run 100 requests in one step."""
+    be = FakeBackend(num_blocks=256)
+    be.max_seqs = 100
+    e = Engine(be, Config())
+    for i in range(100):
+        e.add_request(i, [1 + i % 7, 2], P(max_tokens=2))
+    e.step()
+    assert e.cfg.max_num_seqs == 100 and len(be.steps[0]) == 100
