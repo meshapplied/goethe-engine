@@ -253,7 +253,7 @@ def test_min_tokens_holds_the_end_back_and_a_stop_string_can_stay(srv):
 
 def test_prompt_logprobs_and_allowed_token_ids(srv):
     """prompt_logprobs: None for the first prompt token, then each one's entry holding it; allowed_token_ids bounds the text; a streamed
-    prompt_logprobs and an id outside the vocabulary refuse."""
+    prompt_logprobs, an id outside the vocabulary and ids min_tokens all holds back refuse."""
     base, _ = srv
     st, j = call(base, "/v1/completions", dict(prompt="hello", max_tokens=2, temperature=0, prompt_logprobs=1))
     pl = j["prompt_logprobs"]
@@ -262,7 +262,8 @@ def test_prompt_logprobs_and_allowed_token_ids(srv):
     assert st == 200 and set(j["choices"][0]["text"]) <= set("ab") and "prompt_logprobs" not in j, j
     assert call(base, "/v1/completions", dict(prompt="h", max_tokens=1, prompt_logprobs=0))[1]["prompt_logprobs"] == [None]   # one token: none scored
     for body, param in ((dict(prompt_logprobs=1, stream=True), "prompt_logprobs"), (dict(allowed_token_ids=[999]), "allowed_token_ids"),
-                        (dict(allowed_token_ids=[]), "allowed_token_ids")):   # empty: refused, never read as every id
+                        (dict(allowed_token_ids=[]), "allowed_token_ids"),   # empty: refused, never read as every id
+                        (dict(allowed_token_ids=[256], min_tokens=1), "allowed_token_ids")):   # only the end token, which min_tokens holds back
         st, r = call(base, "/v1/completions", dict(dict(prompt="hi", max_tokens=2), **body))
         assert st == 400 and r["error"]["param"] == param, (body, r)
 
