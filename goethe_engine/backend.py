@@ -9,7 +9,7 @@ class KVGeometry:
     layers: int
     kv_heads: int
     head_dim: int
-    dtype: str = "f16"  # "f16" | "fp8"
+    dtype: str = "f16"  # "f16" | "fp8" | from pack minor 6 a K/V format past gc.h's enum, the attn row's
 
     @property
     def bytes_per_block(self):
