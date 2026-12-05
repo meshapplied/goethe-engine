@@ -43,8 +43,13 @@ class RadixCache:
         self.heap = []   # (last, id, node) per leaf use, lazily: an entry is live while its node is attached, a leaf, at that last
 
     def _leaf(self, nd):
+        """Push a leaf's use; the heap is rebuilt from the live leaves (O(nodes), nodes <= blocks) once it outgrows twice the pool, so its
+        size stays O(blocks) and the rebuild is O(1) amortized per push."""
         if not nd.children and nd is not self.root:
             heapq.heappush(self.heap, (nd.last, id(nd), nd))
+            if len(self.heap) > 2 * len(self.pool.ref) + 64:
+                self.heap = [(x.last, id(x), x) for x in self.nodes() if not x.children and x is not self.root]
+                heapq.heapify(self.heap)
 
     def _page(self, tokens, i):
         return tuple(tokens[i * self.bs:(i + 1) * self.bs])
@@ -107,10 +112,7 @@ class RadixCache:
 
     def evict(self, n):
         """Free up to n blocks from least recently used leaves, trimming a leaf from its tail past unused blocks. O((n + stale and in-use
-        leaf entries popped) log H) over the lazy heap H, rebuilt (O(nodes)) only once it outgrows twice the pool."""
-        if len(self.heap) > 2 * len(self.pool.ref) + 64:
-            self.heap = [(nd.last, id(nd), nd) for nd in self.nodes() if not nd.children and nd is not self.root]
-            heapq.heapify(self.heap)
+        leaf entries popped) log H) over the lazy heap H (bounded by _leaf)."""
         freed, kept = 0, []
         while freed < n and self.heap:
             e = heapq.heappop(self.heap)

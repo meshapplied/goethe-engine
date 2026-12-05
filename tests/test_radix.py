@@ -124,3 +124,14 @@ def test_evict_frees_what_the_full_walk_frees():
             assert caches[0][1].evict(k) == walk_evict(caches[1][1], k), step
         assert caches[0][0].free == caches[1][0].free and caches[0][0].ref == caches[1][0].ref, step
     assert all(caches[0][1].match(t, 8, touch=False) == caches[1][1].match(t, 8, touch=False) for t in seqs)
+
+
+def test_the_leaf_heap_stays_bounded_without_evictions():
+    """Matches touch leaves and push their uses; without an eviction the heap is still compacted, bounded by twice the pool."""
+    pool, rc = build(16, 2)
+    held = hold(pool, rc, [1, 2, 3, 4])
+    for _ in range(5000):
+        rc.match([1, 2, 3, 4], 8)
+    for blk in held:
+        pool.decref(blk)
+    assert len(rc.heap) <= 2 * len(pool.ref) + 65 and rc.evict(2) == 2   # and still evicts the leaf
