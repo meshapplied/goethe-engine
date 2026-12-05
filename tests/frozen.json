@@ -1,0 +1,700 @@
+{
+ "abi": {
+  "gc_batch_flat": {
+   "bitmask_words": [16, 4],
+   "bitmasks": [136, 8],
+   "blk_offsets": [80, 8],
+   "blocks": [88, 8],
+   "flags": [32, 8],
+   "n_seqs": [4, 4],
+   "pad0": [20, 4],
+   "parents": [72, 8],
+   "pos": [40, 8],
+   "seed": [120, 8],
+   "sids": [24, 8],
+   "size": [0, 4],
+   "step_idx": [128, 8],
+   "temperature": [96, 8],
+   "tok_offsets": [56, 8],
+   "tokens": [64, 8],
+   "top_k": [112, 8],
+   "top_p": [104, 8],
+   "total_blocks": [12, 4],
+   "total_tokens": [8, 4],
+   "want": [48, 8]
+  },
+  "gc_embed_out": {
+   "n_rows": [4, 4],
+   "rows": [8, 8],
+   "rows_cap": [16, 8],
+   "size": [0, 4]
+  },
+  "gc_layout": {
+   "block_size": [24, 4],
+   "device_bytes": [72, 8],
+   "embd_dim": [88, 4],
+   "embd_pool": [92, 4],
+   "enc_feat": [100, 4],
+   "enc_frames": [96, 4],
+   "feat_width": [52, 4],
+   "flags": [4, 4],
+   "graph_buckets": [108, 64],
+   "head_dim": [40, 4],
+   "kv_bytes": [56, 8],
+   "kv_dtype": [44, 4],
+   "kv_heads": [36, 4],
+   "layers": [32, 4],
+   "max_cols": [12, 4],
+   "max_ctx": [20, 4],
+   "max_seqs": [16, 4],
+   "n_graph_buckets": [104, 4],
+   "num_blocks": [28, 4],
+   "pad1": [84, 4],
+   "pad2": [172, 4],
+   "size": [0, 4],
+   "spec_width": [48, 4],
+   "state_bytes": [64, 8],
+   "state_pages": [80, 4],
+   "vocab": [8, 4]
+  },
+  "gc_open_params": {
+   "buckets": [32, 8],
+   "device": [28, 4],
+   "flags": [4, 4],
+   "n_buckets": [40, 4],
+   "n_weights": [24, 4],
+   "pack_dir": [8, 8],
+   "pool_blocks": [44, 4],
+   "scratch_dir": [56, 8],
+   "size": [0, 4],
+   "spec_policy": [48, 8],
+   "state_pages": [64, 4],
+   "weights": [16, 8]
+  },
+  "gc_step_in": {
+   "flags": [4, 4],
+   "flat": [32, 8],
+   "n_work": [16, 4],
+   "pad": [20, 4],
+   "pad1": [28, 4],
+   "pad_cols": [24, 4],
+   "size": [0, 4],
+   "work": [8, 8]
+  },
+  "gc_step_out": {
+   "counts": [24, 8],
+   "feats": [56, 8],
+   "feats_cap": [64, 8],
+   "logits": [32, 8],
+   "logits_cap": [40, 8],
+   "logits_dev": [48, 8],
+   "n_rows": [4, 4],
+   "pad0": [20, 4],
+   "size": [0, 4],
+   "tokens": [8, 8],
+   "tokens_cap": [16, 4]
+  },
+  "gc_work": {
+   "bitmask": [88, 8],
+   "bitmask_words": [68, 4],
+   "blocks": [40, 8],
+   "flags": [4, 4],
+   "n_blocks": [48, 4],
+   "n_tokens": [20, 4],
+   "parents": [32, 8],
+   "pos": [16, 4],
+   "seed": [72, 8],
+   "sid": [8, 8],
+   "size": [0, 4],
+   "step_idx": [80, 8],
+   "temperature": [56, 4],
+   "tokens": [24, 8],
+   "top_k": [64, 4],
+   "top_p": [60, 4],
+   "want": [52, 4]
+  },
+  "gcm_chunk": {
+   "ids": [8, 8],
+   "kind": [0, 4],
+   "n": [4, 4],
+   "rows": [16, 8]
+  }
+ },
+ "constants": {
+  "GCM_ABI_MAJOR": 1,
+  "GCM_CHUNK_AUDIO": 1,
+  "GCM_CHUNK_TEXT": 0,
+  "GCM_E_ARG": -1,
+  "GCM_E_CAPACITY": -7,
+  "GCM_E_DEVICE": -4,
+  "GCM_E_UNSUPPORTED": -5,
+  "GCM_E_WEIGHTS": -3,
+  "GCM_OK": 0,
+  "GC_ABI_MAJOR": 1,
+  "GC_E_ARG": -1,
+  "GC_E_CAPACITY": -7,
+  "GC_E_DEVICE": -4,
+  "GC_E_MANIFEST": -2,
+  "GC_E_STATE": -6,
+  "GC_E_UNSUPPORTED": -5,
+  "GC_E_WEIGHTS": -3,
+  "GC_KV_F16": 0,
+  "GC_KV_FP8": 1,
+  "GC_L_ASYNC": 256,
+  "GC_L_BOUNDED": 8,
+  "GC_L_DEVICE_ARGMAX": 2,
+  "GC_L_DEVICE_BITMASK": 128,
+  "GC_L_DEVICE_SAMPLE": 64,
+  "GC_L_EMBED": 16,
+  "GC_L_FLAT": 512,
+  "GC_L_PAGED": 1,
+  "GC_L_SEQ2SEQ": 32,
+  "GC_L_SPEC": 4,
+  "GC_OK": 0,
+  "GC_OPEN_NO_CHECK": 2,
+  "GC_OPEN_SPEC": 1,
+  "GC_POOL_CLS": 2,
+  "GC_POOL_LAST": 3,
+  "GC_POOL_MEAN": 1,
+  "GC_POOL_NONE": 0,
+  "GC_S_FLAT": 4,
+  "GC_S_HOST_LOGITS": 1,
+  "GC_S_NORMALIZE": 2,
+  "GC_W_BITMASK": 16,
+  "GC_W_FEATS": 4,
+  "GC_W_GREEDY": 1,
+  "GC_W_PREV_TOKEN": 32,
+  "GC_W_REJECT": 64,
+  "GC_W_SAMPLE": 8,
+  "GC_W_SPEC": 2
+ },
+ "manifest": {
+  ".": {
+   "required": [
+    "schema",
+    "abi",
+    "compiler",
+    "model",
+    "arch",
+    "cuda",
+    "runtime",
+    "contracts",
+    "buckets",
+    "variants"
+   ],
+   "type": "object"
+  },
+  ".abi": {
+   "type": "string"
+  },
+  ".arch": {
+   "type": "string"
+  },
+  ".arches": {
+   "type": "object"
+  },
+  ".arches.*": {
+   "required": [],
+   "type": "object"
+  },
+  ".arches.*.cc": {
+   "type": "string"
+  },
+  ".arches.*.platform": {
+   "type": "string"
+  },
+  ".blob_raw": {
+   "type": "object"
+  },
+  ".blob_raw.*": {
+   "type": "integer"
+  },
+  ".buckets": {
+   "type": "array"
+  },
+  ".buckets[]": {
+   "required": [
+    "id",
+    "role",
+    "variant",
+    "sku",
+    "contract",
+    "ncol",
+    "batch",
+    "maxctx",
+    "files",
+    "lib",
+    "requires"
+   ],
+   "type": "object"
+  },
+  ".buckets[].act": {},
+  ".buckets[].batch": {
+   "type": "boolean"
+  },
+  ".buckets[].contract": {
+   "type": "string"
+  },
+  ".buckets[].contract_rev": {
+   "type": "integer"
+  },
+  ".buckets[].determinism": {
+   "type": "string"
+  },
+  ".buckets[].files": {
+   "type": "object"
+  },
+  ".buckets[].files.*": {
+   "type": "string"
+  },
+  ".buckets[].form": {
+   "enum": [
+    "chain",
+    "seq"
+   ]
+  },
+  ".buckets[].id": {
+   "type": "string"
+  },
+  ".buckets[].invariant_over": {
+   "type": "array"
+  },
+  ".buckets[].invariant_over[]": {
+   "type": "string"
+  },
+  ".buckets[].io": {
+   "required": [],
+   "type": [
+    "object",
+    "null"
+   ]
+  },
+  ".buckets[].io.bounds": {
+   "type": "object"
+  },
+  ".buckets[].io.bounds.*": {
+   "required": [],
+   "type": "object"
+  },
+  ".buckets[].io.bounds.*.exclusiveMinimum": {
+   "type": "number"
+  },
+  ".buckets[].io.bounds.*.maximum": {
+   "type": "number"
+  },
+  ".buckets[].io.bounds.*.minimum": {
+   "type": "number"
+  },
+  ".buckets[].io.media": {
+   "type": "string"
+  },
+  ".buckets[].io.params": {
+   "type": "array"
+  },
+  ".buckets[].io.params[]": {
+   "type": "string"
+  },
+  ".buckets[].kind": {
+   "type": "string"
+  },
+  ".buckets[].kv": {
+   "type": "string"
+  },
+  ".buckets[].kv_groups": {
+   "type": "array"
+  },
+  ".buckets[].kv_groups[]": {
+   "required": [
+    "layers",
+    "kv_heads",
+    "head_dim",
+    "dtype",
+    "scale",
+    "window",
+    "ring_rows",
+    "bytes_per_token"
+   ],
+   "type": "object"
+  },
+  ".buckets[].kv_groups[].bytes_per_token": {
+   "type": "integer"
+  },
+  ".buckets[].kv_groups[].dtype": {
+   "type": "string"
+  },
+  ".buckets[].kv_groups[].head_dim": {
+   "type": "integer"
+  },
+  ".buckets[].kv_groups[].kv_heads": {
+   "type": "integer"
+  },
+  ".buckets[].kv_groups[].layers": {
+   "type": "array"
+  },
+  ".buckets[].kv_groups[].layers[]": {
+   "type": "integer"
+  },
+  ".buckets[].kv_groups[].ring_rows": {
+   "type": "integer"
+  },
+  ".buckets[].kv_groups[].scale": {
+   "type": "string"
+  },
+  ".buckets[].kv_groups[].window": {
+   "type": "integer"
+  },
+  ".buckets[].lanes": {
+   "type": "integer"
+  },
+  ".buckets[].lib": {
+   "type": "string"
+  },
+  ".buckets[].maxctx": {
+   "type": "integer"
+  },
+  ".buckets[].mesh": {
+   "type": "object"
+  },
+  ".buckets[].ncol": {
+   "type": "integer"
+  },
+  ".buckets[].needs": {
+   "type": "array"
+  },
+  ".buckets[].needs[]": {
+   "enum": [
+    "cublas"
+   ]
+  },
+  ".buckets[].plan": {
+   "type": "string"
+  },
+  ".buckets[].platform": {
+   "type": "string"
+  },
+  ".buckets[].prefill": {
+   "type": "integer"
+  },
+  ".buckets[].provenance": {
+   "required": [],
+   "type": "object"
+  },
+  ".buckets[].provenance.body": {
+   "type": "string"
+  },
+  ".buckets[].requires": {
+   "required": [
+    "arch",
+    "sms"
+   ],
+   "type": "object"
+  },
+  ".buckets[].requires.arch": {
+   "type": "string"
+  },
+  ".buckets[].requires.cc": {
+   "type": "string"
+  },
+  ".buckets[].requires.name": {
+   "type": "string"
+  },
+  ".buckets[].requires.smem_block": {
+   "type": "integer"
+  },
+  ".buckets[].requires.sms": {
+   "type": "integer"
+  },
+  ".buckets[].resident": {
+   "required": [],
+   "type": "object"
+  },
+  ".buckets[].resident.scratch": {
+   "type": "integer"
+  },
+  ".buckets[].resident.wparts": {
+   "type": "object"
+  },
+  ".buckets[].resident.wparts.*": {
+   "type": "integer"
+  },
+  ".buckets[].role": {
+   "enum": [
+    "target",
+    "drafter"
+   ]
+  },
+  ".buckets[].sku": {
+   "type": "string"
+  },
+  ".buckets[].spec_caps": {
+   "required": [],
+   "type": "object"
+  },
+  ".buckets[].spec_caps.accept": {
+   "type": "array"
+  },
+  ".buckets[].spec_caps.accept[]": {
+   "enum": [
+    "exact",
+    "rejection"
+   ]
+  },
+  ".buckets[].spec_caps.checkpoints": {
+   "type": "string"
+  },
+  ".buckets[].spec_caps.max_beam": {
+   "type": "integer"
+  },
+  ".buckets[].spec_caps.max_nodes": {
+   "type": "integer"
+  },
+  ".buckets[].spec_caps.paged_kv": {
+   "type": "boolean"
+  },
+  ".buckets[].spec_caps.recurrent_commit": {
+   "type": "array"
+  },
+  ".buckets[].spec_caps.recurrent_commit[]": {
+   "type": "string"
+  },
+  ".buckets[].spec_caps.round_step": {
+   "type": "boolean"
+  },
+  ".buckets[].spec_caps.state_restore": {
+   "type": "boolean"
+  },
+  ".buckets[].spec_caps.tree_mask": {
+   "type": "boolean"
+  },
+  ".buckets[].spec_caps.verify": {
+   "type": "array"
+  },
+  ".buckets[].spec_caps.verify[]": {
+   "type": "string"
+  },
+  ".buckets[].spec_caps.verify_widths": {
+   "type": "array"
+  },
+  ".buckets[].spec_caps.verify_widths[]": {
+   "type": "integer"
+  },
+  ".buckets[].step_us": {
+   "type": "number"
+  },
+  ".buckets[].step_us_kv": {
+   "type": "array"
+  },
+  ".buckets[].step_us_kv[]": {
+   "type": "array"
+  },
+  ".buckets[].variant": {
+   "type": "string"
+  },
+  ".buckets[].weights": {
+   "type": "integer"
+  },
+  ".compiler": {
+   "required": [],
+   "type": "object"
+  },
+  ".compiler.commit": {
+   "type": "string"
+  },
+  ".compiler.dirty": {
+   "type": "boolean"
+  },
+  ".contracts": {
+   "type": "array"
+  },
+  ".contracts[]": {
+   "type": "string"
+  },
+  ".cuda": {
+   "type": "string"
+  },
+  ".hw": {
+   "type": "object"
+  },
+  ".hw.*": {
+   "type": "string"
+  },
+  ".model": {
+   "required": [
+    "weights"
+   ],
+   "type": "object"
+  },
+  ".model.graph_sha256": {
+   "type": "string"
+  },
+  ".model.limits": {
+   "type": "array"
+  },
+  ".model.limits[]": {
+   "required": [
+    "maxctx",
+    "why"
+   ],
+   "type": "object"
+  },
+  ".model.limits[].maxctx": {
+   "type": "integer"
+  },
+  ".model.limits[].why": {
+   "type": "string"
+  },
+  ".model.name": {
+   "type": "string"
+  },
+  ".model.type": {
+   "enum": [
+    "decoder",
+    "embedding",
+    "encoder-decoder",
+    "media"
+   ]
+  },
+  ".model.weights": {
+   "type": "array"
+  },
+  ".model.weights[]": {
+   "required": [
+    "file"
+   ],
+   "type": "object"
+  },
+  ".model.weights[].bytes": {
+   "type": "integer"
+  },
+  ".model.weights[].file": {
+   "type": "string"
+  },
+  ".model.weights[].sha256": {
+   "type": "string"
+  },
+  ".requires": {
+   "type": "array"
+  },
+  ".requires[]": {
+   "type": "string"
+  },
+  ".runtime": {
+   "required": [
+    "kind",
+    "version"
+   ],
+   "type": "object"
+  },
+  ".runtime.kind": {
+   "type": "string"
+  },
+  ".runtime.overhead": {
+   "type": "object"
+  },
+  ".runtime.overhead.*": {
+   "type": "integer"
+  },
+  ".runtime.version": {
+   "type": "integer"
+  },
+  ".schema": {
+   "enum": [
+    "gc-pack"
+   ]
+  },
+  ".spec": {
+   "type": "array"
+  },
+  ".spec[]": {
+   "required": [
+    "target",
+    "drafter",
+    "policy"
+   ],
+   "type": "object"
+  },
+  ".spec[].policy": {
+   "required": [
+    "kind"
+   ],
+   "type": "object"
+  },
+  ".spec[].policy.kind": {
+   "type": "string"
+  },
+  ".variants": {
+   "type": "object"
+  },
+  ".variants.*": {
+   "required": [
+    "structure",
+    "weights"
+   ],
+   "type": "object"
+  },
+  ".variants.*.desc": {
+   "required": [],
+   "type": "object"
+  },
+  ".variants.*.desc.broken": {
+   "type": "string"
+  },
+  ".variants.*.desc.format": {
+   "type": "string"
+  },
+  ".variants.*.desc.quant": {
+   "type": "string"
+  },
+  ".variants.*.desc.registry_key": {
+   "type": "string"
+  },
+  ".variants.*.desc.weights_id": {
+   "type": "string"
+  },
+  ".variants.*.pins": {
+   "required": [],
+   "type": "object"
+  },
+  ".variants.*.pins.capture": {},
+  ".variants.*.pins.reference": {},
+  ".variants.*.source": {
+   "required": [
+    "hf_repo"
+   ],
+   "type": "object"
+  },
+  ".variants.*.source.hf_repo": {
+   "type": "string"
+  },
+  ".variants.*.source.revision": {
+   "type": "string"
+  },
+  ".variants.*.structure": {
+   "required": [
+    "sha256",
+    "keys",
+    "kv",
+    "tensors"
+   ],
+   "type": "object"
+  },
+  ".variants.*.structure.keys": {
+   "type": "array"
+  },
+  ".variants.*.structure.kv": {
+   "type": "object"
+  },
+  ".variants.*.structure.sha256": {
+   "type": "string"
+  },
+  ".variants.*.structure.tensors": {
+   "type": "array"
+  },
+  ".variants.*.weights": {
+   "type": "array"
+  },
+  ".variants.*.weights[]": {
+   "type": "integer"
+  }
+ }
+}

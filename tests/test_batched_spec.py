@@ -599,6 +599,7 @@ def test_pack_check_records_a_pairs_spec_cell_and_proves_its_decode_without_roun
     assert c["b"] == [1, 2, 4] and all(off > on for on, off in zip(c["on_tok_s"], c["off_tok_s"])), c
     d = r["decode"][PAIR]   # the pair's decode cell: its rounds at 4 against 1, from the same measurement
     assert (d["lanes"], d["one_tok_s"], d["batch_tok_s"]) == (4, c["on_tok_s"][0], c["on_tok_s"][-1]) and d["gain"] == pytest.approx(d["batch_tok_s"] / d["one_tok_s"], abs=0.01), d
+    assert [(x["temperature"], x["ctx"] > 8) for x in d["by"]] == [(0.7, False), (1.0, False), (0.0, True)], d   # its rounds' other classes
     with Model(pack, w, drafter=dw, B=4, sku="mock", trusted=(key.kid,)) as mo:   # rounds slower at 4: its target alone opens instead
         assert (mo.backend.spec, mo.backend.spec_off) == ((True, set()) if fails else (False, set()))
     if not fails:   # checked again beside that record: every proof still runs the pair's rounds, only the cell's own runner none

@@ -171,3 +171,14 @@ def test_parallel_sampling_forks_with_cow():
     ref = alone(prompt(6), p)
     assert got == {("a", i): ref[("r", i)] for i in range(3)}
     assert len(eng.kv.pool.free) + eng.metrics()["kv_tree_blocks"] == 64
+
+
+def test_max_num_seqs_defaults_to_the_backends_lanes():
+    """Unset, max_num_seqs is what the backend serves (no engine cap): 100 lanes run 100 requests in one step."""
+    be = FakeBackend(num_blocks=256)
+    be.max_seqs = 100
+    e = Engine(be, Config())
+    for i in range(100):
+        e.add_request(i, [1 + i % 7, 2], P(max_tokens=2))
+    e.step()
+    assert e.cfg.max_num_seqs == 100 and len(be.steps[0]) == 100
