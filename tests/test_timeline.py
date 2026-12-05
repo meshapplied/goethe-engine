@@ -30,7 +30,7 @@ def test_a_stand_in_device_is_booked_to_lib():
 
 
 def test_the_mock_runtime_splits_its_library_call_from_marshalling(tmp_path, key, mocklib):
-    """A gc-c handle: gc_step (or begin + wait) is lib, the backend's packing around it marshal; the library is unwrapped afterwards."""
+    """A gc-c handle: gc_step (or begin + wait) is lib, the backend's packing around it marshal; the library and the engine are unwrapped afterwards."""
     pack, w, _ = toy_pack(str(tmp_path), key, mocklib)
     be = GcBackend(pack, w, sku="mock", trusted=(key.kid,), B=2)
     try:
@@ -42,5 +42,6 @@ def test_the_mock_runtime_splits_its_library_call_from_marshalling(tmp_path, key
         booked(rows)
         assert all(r["lib_us"] > 0 and r["marshal_us"] > 0 for r in rows), rows
         assert {n: getattr(be.L, n) for n in before} == before
+        assert not {"step", "step_begin", "step_wait"} & set(vars(be)) and "_build_work" not in vars(eng) and "schedule" not in vars(eng.sched)
     finally:
         be.close()
