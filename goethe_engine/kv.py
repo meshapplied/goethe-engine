@@ -266,6 +266,10 @@ class KVManager:
         return seq.probe[1]
 
     def attach(self, seq):
+        if seq.plp is not None:   # prompt_logprobs: every prompt row is computed, none served from the cache
+            seq.blocks, seq.tpages, seq.computed = [], 0, 0
+            seq.blocks_ver += 1
+            return
         if self.bsnaps:
             e, seq.computed = self.bsnaps.match(seq.tokens)
             seq.blocks, seq.tpages = (list(e[1]) if e else []), 0

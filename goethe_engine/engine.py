@@ -24,6 +24,7 @@ class RequestOutput:
     error: str | None = None
     stats: dict = field(default_factory=dict)  # on finish: prompt_tokens, completion_tokens, cached_tokens, computed_prefill_tokens, preemptions, seed
     logprobs: list | None = None  # params.logprobs: per token of token_ids (its log-probability, [(token, log-probability)] top n)
+    prompt_logprobs: list | None = None  # params.prompt_logprobs, once the prompt ran: None, then per prompt token as logprobs
 
 
 class Engine:
@@ -107,6 +108,8 @@ class Engine:
                                        "(a speculative pair samples on the device)", h)
         if any(t >= self.backend.vocab_size for t, _ in params.logit_bias):
             raise InvalidParameter("logit_bias names a token outside the vocabulary", "logit_bias")
+        if any(t >= self.backend.vocab_size for t in params.allowed_token_ids):
+            raise InvalidParameter("allowed_token_ids names a token outside the vocabulary", "allowed_token_ids")
         if params.n > self.cfg.max_num_seqs:
             raise ValueError("n exceeds max_num_seqs")
         limit = min(params.max_tokens, self.cfg.max_model_len - len(prompt))
@@ -566,7 +569,14 @@ class Engine:
             fo += n
             if s.computed < s.nprompt:
                 s.prefilled += min(s.computed + n, s.nprompt) - s.computed
-            want = it.want
+            want, pr = it.want, it.prompt_rows
+            if pr:   # the chunk's wanted rows start at the first unscored position; row j predicts the prompt token after it (O(V) each)
+                st = max(base, len(s.plp))
+                s.plp += [logprobs(res[off + j], s.tokens[st + j + 1], s.params.prompt_logprobs) for j in range(pr)]
+                off, want = off + pr, want - pr
+                if len(s.plp) == s.nprompt - 1:
+                    o = self._out.setdefault(s.sid, RequestOutput(s.rid, s.index, []))
+                    o.prompt_logprobs = [None] + s.plp
             s.computed += n
             if not want:
                 c = self.kv.commit(s)
