@@ -228,22 +228,27 @@ def test_parameter_refusals_have_one_shape(srv):
 
 
 def test_response_format_starts_after_a_reasoning_block_the_prompt_opened(srv, monkeypatch):
-    """A template that ends the prompt inside a reasoning block (Qwen4 by default) gets its JSON after the block closes, as content;
-    a template that opens none gets it from the first token. Either way the content is the schema's JSON."""
+    """A template that ends the prompt inside a reasoning block (Qwen4 by default) gets its JSON after the block closes; a template that
+    opens none gets it from the first token. Either way response_format's content is the schema's JSON and a forced tool_choice's
+    answer is its call."""
     pytest.importorskip("xgrammar")
     from goethe_engine.tokenizer import ByteTokenizer
     base, s = srv
-    body = dict(messages=[{"role": "user", "content": "hi"}], max_tokens=60, seed=0, response_format=dict(type="json_object"),
-                logit_bias={"2": 100, **{str(ord(c)): -100 for c in " \t\r\n"}})   # the close marker at once (then masked out)
+    msg = dict(messages=[{"role": "user", "content": "hi"}], max_tokens=80, seed=0,
+               logit_bias={"2": 100, **{str(ord(c)): -100 for c in " \t\r\n"}})   # the close marker at once (then masked out)
+    tool = dict(type="function", function=dict(name="f", parameters=dict(type="object", properties={}, additionalProperties=False)))
     monkeypatch.setattr(s.tok, "turn", dict(parts={1: ("reasoning", 2)}))
-    for opened in (True, False):
-        monkeypatch.setattr(s.tok, "chat", lambda ms, tools=None, opened=opened, **kw: ByteTokenizer().chat(ms) + [1] * opened)
-        st, j = call(base, "/v1/chat/completions", body)
-        c = j["choices"][0]
-        assert st == 200 and c["finish_reason"] == "stop" and isinstance(json.loads(c["message"]["content"]), dict), (opened, j)
+    for body, ok in ((dict(msg, response_format=dict(type="json_object")),
+                      lambda c: c["finish_reason"] == "stop" and isinstance(json.loads(c["message"]["content"]), dict)),
+                     (dict(msg, tools=[tool], tool_choice="required", parallel_tool_calls=False),
+                      lambda c: c["finish_reason"] == "tool_calls" and [t["function"]["name"] for t in c["message"]["tool_calls"]] == ["f"])):
+        for opened in (True, False):
+            monkeypatch.setattr(s.tok, "chat", lambda ms, tools=None, opened=opened, **kw: ByteTokenizer().chat(ms) + [1] * opened)
+            st, j = call(base, "/v1/chat/completions", body)
+            assert st == 200 and ok(j["choices"][0]), (opened, j)
     # a block that never closes: the grammar never starts, the output stays reasoning and ends at max_tokens
     monkeypatch.setattr(s.tok, "chat", lambda ms, tools=None, **kw: ByteTokenizer().chat(ms) + [1])
-    st, j = call(base, "/v1/chat/completions", dict(body, logit_bias={"2": -100}))
+    st, j = call(base, "/v1/chat/completions", dict(msg, response_format=dict(type="json_object"), logit_bias={"2": -100}))
     c = j["choices"][0]
     assert st == 200 and c["finish_reason"] == "length" and not c["message"]["content"] and c["message"]["reasoning_content"], j
 
@@ -434,10 +439,46 @@ def test_tools_are_refused_where_the_engine_cannot_read_calls_back(srv):
     base, _ = srv
     tool = dict(type="function", function=dict(name="f", parameters={}))
     for path, body in (("/v1/chat/completions", dict(messages=[{"role": "user", "content": "x"}], tools=[tool])),
-                       ("/v1/chat/completions", dict(messages=[{"role": "user", "content": "x"}], tool_choice="required")),
                        ("/v1/completions", dict(prompt="x", tools=[tool]))):
         st, j = call(base, path, body)
         assert st == 400 and j["error"]["code"] == "unsupported_parameter", (body, j)
+
+
+def test_a_tool_without_a_function_never_drops_the_connection(srv):
+    """A malformed tool (no function) sent with no, auto or none tool_choice is answered (a 400 or a reply), never a dropped connection."""
+    base, _ = srv
+    for choice in (None, "auto", "none"):
+        st, _ = call(base, "/v1/chat/completions", dict(messages=[{"role": "user", "content": "x"}], tools=[{"type": "function"}], max_tokens=2,
+                                                        **({"tool_choice": choice} if choice else {})))
+        assert st in (200, 400), choice
+        assert serve.forced_calls(dict(tools=[{"type": "function"}], tool_choice=choice)) is None
+
+
+def test_a_forced_tool_choice_answers_calls_of_the_named_or_listed_tools(srv, monkeypatch):
+    """tool_choice required or a named function answers tool calls (whole, streamed as one delta) through a grammar, on a model whose
+    own call syntax the engine cannot read; a choice naming no listed tool, or with response_format, refuses."""
+    pytest.importorskip("xgrammar")
+    from goethe_engine.tokenizer import ByteTokenizer
+    base, s = srv
+    monkeypatch.setattr(s.tok, "chat", lambda ms, tools=None, **kw: ByteTokenizer().chat(ms))   # a template that takes tools
+    fn = lambda n, p: dict(type="function", function=dict(name=n, parameters=dict(type="object", properties=p, required=list(p),
+                                                                                  additionalProperties=False)))
+    tools = [fn("f", {"x": {"type": "boolean"}}), fn("g", {})]
+    body = dict(messages=[{"role": "user", "content": "x"}], tools=tools, max_tokens=100, seed=0,
+                logit_bias={str(ord(c)): -100 for c in " \t\r\n"})   # a random model would wander in the JSON's optional whitespace
+    for choice, names in ((dict(type="function", function=dict(name="f")), {"f"}), ("required", {"f", "g"})):
+        st, j = call(base, "/v1/chat/completions", dict(body, tool_choice=choice, parallel_tool_calls=False))
+        c = j["choices"][0]
+        tc = c["message"].get("tool_calls") or []
+        assert st == 200 and c["finish_reason"] == "tool_calls" and c["message"]["content"] is None and len(tc) == 1, (choice, j)
+        assert tc[0]["function"]["name"] in names and set(json.loads(tc[0]["function"]["arguments"])) == set(tools[tc[0]["function"]["name"] == "g"]["function"]["parameters"]["properties"])
+    evs = sse(base, "/v1/chat/completions", dict(body, tool_choice=dict(type="function", function=dict(name="f"))))
+    deltas = [d["tool_calls"] for e in evs for ch in e["choices"] if (d := ch.get("delta", {})).get("tool_calls")]
+    assert [d[0]["function"]["name"] for d in deltas] == ["f"] and not any(ch.get("delta", {}).get("content") for e in evs for ch in e["choices"])
+    for extra in (dict(tool_choice=dict(type="function", function=dict(name="h"))), dict(tool_choice="required", tools=None),
+                  dict(tool_choice="required", response_format=dict(type="json_object")), dict(tool_choice="any")):
+        st, r = call(base, "/v1/chat/completions", dict(body, **extra))
+        assert st == 400 and (r["error"]["code"], r["error"]["param"]) == ("invalid_parameter", "tool_choice"), (extra, r)
 
 
 def test_earlier_tool_calls_are_refused_where_the_template_drops_them(srv):
@@ -527,9 +568,14 @@ def test_anthropic_and_responses_requests_become_the_same_chat_request():
     assert r["messages"][2] == dict(role="assistant", content="a", tool_calls=[call_])
     for c in (a, r):
         assert c["messages"][0] == dict(role="system", content="sys") and c["messages"][-1] == dict(role="tool", tool_call_id="c1", content="r")
-        assert c["max_tokens"] == 9 and c["tool_choice"] == "auto" and [t["function"]["name"] for t in c["tools"]] == ["f"]
+        assert c["max_tokens"] == 9 and c["tool_choice"] == "required" and [t["function"]["name"] for t in c["tools"]] == ["f"]
         assert [serve.message(m) for m in c["messages"]]
     assert serve.from_responses(dict(input="q"))["messages"] == [dict(role="user", content="q")]
+    named = dict(type="function", function=dict(name="f"))
+    assert serve.from_anthropic(dict(tool_choice=dict(type="tool", name="f")))["tool_choice"] == named
+    assert serve.from_anthropic(dict(tool_choice=dict(type="any", disable_parallel_tool_use=True)))["parallel_tool_calls"] is False
+    assert "parallel_tool_calls" not in serve.from_anthropic(dict(tool_choice=dict(type="any")))
+    assert serve.from_responses(dict(tool_choice=dict(type="function", name="f")))["tool_choice"] == named
 
 
 class _Sink:
