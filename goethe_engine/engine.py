@@ -125,6 +125,8 @@ class Engine:
             raise InvalidParameter("logit_bias names a token outside the vocabulary", "logit_bias")
         if any(t >= self.backend.vocab_size for t in params.allowed_token_ids):
             raise InvalidParameter("allowed_token_ids names a token outside the vocabulary", "allowed_token_ids")
+        if params.min_tokens and params.allowed_token_ids and set(params.allowed_token_ids) <= set(params.min_stop):
+            raise InvalidParameter("every allowed_token_ids id ends the output, which min_tokens holds back: allow another id", "allowed_token_ids")
         if params.n > self.cfg.max_num_seqs:
             raise ValueError("n exceeds max_num_seqs")
         limit = min(params.max_tokens, self.cfg.max_model_len - len(prompt))

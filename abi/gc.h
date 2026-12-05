@@ -127,7 +127,8 @@ typedef struct gc_layout {
   uint32_t kv_dtype;           /* GC_KV_* */
   uint32_t spec_width;         /* GC_L_SPEC: columns of one verify */
   uint32_t feat_width;         /* floats per token row of the tap features (0: no taps) */
-  uint64_t kv_bytes;           /* device bytes of the KV pool */
+  uint64_t kv_bytes;           /* device bytes of the KV pool; from pack minor 6 every paged device row of the open buckets'
+                                  state_groups (K/V and any other per-token cache, such as an index) */
   uint64_t state_bytes;        /* device bytes of recurrent state per sequence (0: none) */
   uint64_t device_bytes;       /* total device bytes held by the handle */
   uint32_t state_pages;        /* 1.1: pages beyond num_blocks (ids num_blocks .. num_blocks + state_pages - 1) that only
