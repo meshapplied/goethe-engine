@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 import uuid
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import numerics_kw as NK, pack as P_
@@ -146,7 +147,7 @@ class Server:
         self.embedding = hasattr(engine, "submit") and hasattr(engine, "embed")
         self.seq2seq = hasattr(engine, "frames")
         self.media = hasattr(engine, "text") and hasattr(engine, "transcribe")      # MediaRunner: a media model (audio into a decoder)
-        self.lock, self.instruction = threading.Lock(), None
+        self.lock, self.glock, self.instruction = threading.Lock(), threading.Lock(), None   # glock: the grammar compiler's build only
         self.pending, self.wake, self.stop, self.dead = {}, threading.Event(), False, None
         self.created = int(time.time())
         self.hist = {k: [[0] * (len(b) + 1), 0.0] for k, b in HIST.items()}   # per bucket (the last: above every bound), sum
@@ -167,6 +168,18 @@ class Server:
             self.dead = f"{type(e).__name__}: {e}"
             for q in list(self.pending.values()):
                 q.put(None)
+
+    def grammar(self):
+        """The engine's grammar compiler, built once from the tokenizer (O(vocab)) on the first request that needs one."""
+        with self.glock:
+            if self.engine.grammar is None:
+                try:
+                    from .grammar import XGrammarCompiler
+                    self.engine.grammar = XGrammarCompiler(getattr(self.tok, "t", None) or self.tok.pieces, self.tok.eos_ids,
+                                                           self.engine.backend.vocab_size)
+                except ImportError:
+                    raise ApiError(400, "response_format needs the grammar extra: pip install 'goethe-engine[grammar]'",
+                                   code="unsupported_parameter", param="response_format")
 
     def observe(self, k, v):
         """One latency (seconds) into its histogram. O(log buckets)."""
@@ -224,13 +237,25 @@ def parse_stop(v):
     return tuple(v)
 
 
+def response_format(rf):
+    """The structured parameter of OpenAI's response_format (None for text)."""
+    t = rf.get("type") if isinstance(rf, dict) else None
+    if rf is None or t == "text":
+        return None
+    js = rf.get("json_schema") if t == "json_schema" else dict(schema={"type": "object"})
+    schema = js.get("schema") if isinstance(js, dict) else None
+    if t not in ("json_object", "json_schema") or not isinstance(schema, dict):
+        raise ApiError(400, "response_format is text, json_object or json_schema with json_schema.schema an object", code="invalid_parameter",
+                       param="response_format")
+    return dict(kind="json_schema", spec=json.dumps(schema))
+
+
 def sampling(body, srv, plen, chat=False):
     known_fields(body, "generate")
     for k in UNSUPPORTED:
         if body.get(k) not in (None, False):
             raise ApiError(400, f"{k} is not supported", code="unsupported_parameter", param=k)
-    if (body.get("response_format") or {}).get("type", "text") != "text":
-        raise ApiError(400, "response_format is not supported", code="unsupported_parameter", param="response_format")
+    structured = response_format(body.get("response_format"))
     lp, top = body.get("logprobs"), body.get("top_logprobs")   # chat: a boolean and the top count; completions: the top count
     if chat:
         if lp not in (None, True, False):
@@ -244,12 +269,15 @@ def sampling(body, srv, plen, chat=False):
     mt = body.get("max_completion_tokens", body.get("max_tokens"))
     req = dict(temperature=body.get("temperature", 1.0), top_p=body.get("top_p"), top_k=body.get("top_k"), seed=body.get("seed"),
                max_tokens=srv.ctx if mt is None else mt, n=body.get("n"), logprobs=lp,
-               **{k: body.get(k) for k in ("min_p", "repetition_penalty", "presence_penalty", "frequency_penalty", "logit_bias")})
+               structured=structured, **{k: body.get(k) for k in ("min_p", "repetition_penalty", "presence_penalty", "frequency_penalty", "logit_bias")})
     from .sampling import from_request
     try:
-        return from_request(checked("generate", req, srv))
-    except EngineError as e:
-        raise ApiError(400, str(e), code=e.code, param=e.param)
+        req = checked("generate", req, srv)
+        if "structured" in req:
+            srv.grammar()
+        return from_request(req)
+    except EngineError as e:   # the pack's refusal of a grammar names the field the client sent
+        raise ApiError(400, str(e), code=e.code, param="response_format" if e.param == "structured" else e.param)
 
 
 def checked(task, req, srv):
@@ -532,6 +560,8 @@ class Handler(BaseHTTPRequestHandler):
         s = self.srv
         prompt = self._prompt(body, chat)
         params, stops = sampling(body, s, len(prompt), chat), parse_stop(body.get("stop"))
+        if params.grammar and chat and s.tok.turn and (t := Turn(s.tok, s.tok.turn, prompt)).kind is not None:
+            params = replace(params, grammar_after=t.close)   # the prompt opened a reasoning block: the output is constrained after it
         stream = bool(body.get("stream"))
         rid, q = s.submit(prompt, params)
         last = time.perf_counter()

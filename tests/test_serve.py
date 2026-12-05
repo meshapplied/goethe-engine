@@ -227,6 +227,60 @@ def test_parameter_refusals_have_one_shape(srv):
         assert e["code"] in codes
 
 
+def test_response_format_starts_after_a_reasoning_block_the_prompt_opened(srv, monkeypatch):
+    """A template that ends the prompt inside a reasoning block (Qwen4 by default) gets its JSON after the block closes, as content;
+    a template that opens none gets it from the first token. Either way the content is the schema's JSON."""
+    pytest.importorskip("xgrammar")
+    from goethe_engine.tokenizer import ByteTokenizer
+    base, s = srv
+    body = dict(messages=[{"role": "user", "content": "hi"}], max_tokens=60, seed=0, response_format=dict(type="json_object"),
+                logit_bias={"2": 100, **{str(ord(c)): -100 for c in " \t\r\n"}})   # the close marker at once (then masked out)
+    monkeypatch.setattr(s.tok, "turn", dict(parts={1: ("reasoning", 2)}))
+    for opened in (True, False):
+        monkeypatch.setattr(s.tok, "chat", lambda ms, tools=None, opened=opened, **kw: ByteTokenizer().chat(ms) + [1] * opened)
+        st, j = call(base, "/v1/chat/completions", body)
+        c = j["choices"][0]
+        assert st == 200 and c["finish_reason"] == "stop" and isinstance(json.loads(c["message"]["content"]), dict), (opened, j)
+    # a block that never closes: the grammar never starts, the output stays reasoning and ends at max_tokens
+    monkeypatch.setattr(s.tok, "chat", lambda ms, tools=None, **kw: ByteTokenizer().chat(ms) + [1])
+    st, j = call(base, "/v1/chat/completions", dict(body, logit_bias={"2": -100}))
+    c = j["choices"][0]
+    assert st == 200 and c["finish_reason"] == "length" and not c["message"]["content"] and c["message"]["reasoning_content"], j
+
+
+def test_the_grammar_compiler_builds_while_the_server_lock_is_held(srv, monkeypatch):
+    """The grammar build (O(vocab)) takes its own lock: a transcription holding the server lock does not hold it up."""
+    pytest.importorskip("xgrammar")
+    import threading
+    _, s = srv
+    monkeypatch.setattr(s.engine, "grammar", None)
+    with s.lock:
+        t = threading.Thread(target=s.grammar)
+        t.start()
+        t.join(30)
+        assert not t.is_alive() and s.engine.grammar is not None
+
+
+def test_response_format_constrains_the_output(srv, monkeypatch):
+    """json_object and json_schema answer JSON (the schema's), text is plain; a malformed format and a server without xgrammar refuse."""
+    pytest.importorskip("xgrammar")
+    base, s = srv
+    schema = {"type": "object", "properties": {"a": {"type": "boolean"}}, "required": ["a"], "additionalProperties": False}
+    for rf, ok in ((dict(type="json_schema", json_schema=dict(name="x", schema=schema)), lambda v: set(v) == {"a"} and isinstance(v["a"], bool)),
+                   (dict(type="json_object"), lambda v: isinstance(v, dict))):
+        st, j = call(base, "/v1/chat/completions", dict(messages=[{"role": "user", "content": "hi"}], max_tokens=100, seed=0, response_format=rf))
+        c = j["choices"][0]
+        assert st == 200 and c["finish_reason"] == "stop" and ok(json.loads(c["message"]["content"])), (rf, j)
+    assert call(base, "/v1/completions", dict(prompt="hi", max_tokens=2, response_format=dict(type="text")))[0] == 200
+    for rf in ("json", dict(type="yaml"), dict(type="json_schema", json_schema=dict(name="x")), dict(type="json_schema", json_schema="x")):
+        st, r = call(base, "/v1/completions", dict(prompt="hi", max_tokens=2, response_format=rf))
+        assert st == 400 and (r["error"]["code"], r["error"]["param"]) == ("invalid_parameter", "response_format"), rf
+    monkeypatch.setattr(s.engine, "grammar", None)
+    monkeypatch.setitem(__import__("sys").modules, "xgrammar", None)
+    st, r = call(base, "/v1/completions", dict(prompt="hi", max_tokens=2, response_format=dict(type="json_object")))
+    assert st == 400 and r["error"]["code"] == "unsupported_parameter" and "grammar extra" in r["error"]["message"], r
+
+
 def test_tokenize_detokenize_and_metrics(srv, monkeypatch):
     """/tokenize gives the ids a prompt or a chat reads, /detokenize their text; /metrics exposes the engine's counts and serve's latency
     histograms in Prometheus text, and counts a served request; ids outside the vocabulary are refused, and metrics that cannot be read
