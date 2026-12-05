@@ -16,7 +16,8 @@ index.json (signed by index.sig, sign.py scheme, detached over the exact bytes):
                 "size": int bytes of the file, "min_engine": "MAJOR.MINOR.PATCH",
                 "max_ctx": int, "lanes": int,                         # optional: pack plan's numbers for the variant
                 "ttft": {"lanes": int >= 2, "gain": number, "serial_ms": number, "batch_ms": number},     # optional: pack check's widest
-                "decode": {"lanes": int >= 2, "gain": number, "one_tok_s": number, "batch_tok_s": number},   # TTFT, decode and
+                "decode": {"lanes": int >= 2, "gain": number, "one_tok_s": number, "batch_tok_s": number,    # TTFT, decode and
+                           "by": [{"temperature", "ctx", "gain", "one_tok_s", "batch_tok_s"}]},   # (by: optional, other classes)
                 "prefix": {"lanes": int >= 2, "gain": number, "cold_ms": number, "hit_ms": number},   # shared-prefix cells of
                                                               #   the variant on that arch (measurements, never a gate)
                 "spec": {pair target bucket id: {"b": [int], "on_tok_s": [number], "off_tok_s": [number]}}}]}   # optional: pack

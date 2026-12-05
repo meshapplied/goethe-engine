@@ -1,3 +1,6 @@
+import heapq
+import random
+
 from goethe_engine.kv import BlockPool, RadixCache
 
 
@@ -58,3 +61,77 @@ def test_evict_lru_leaves_then_parents_and_pinned_tail():
     pool.incref(c[0])  # a user holds the first page
     assert rc.evict(5) == 2
     assert rc.match([1, 2, 3, 4, 5, 6], 3, touch=False) == c[:1]
+
+
+def walk_evict(rc, n):
+    """The full-walk eviction the lazy leaf heap replaced (O(nodes log nodes) per call): the reference order."""
+    heap, stack, freed = [], [rc.root], 0
+    while stack:
+        nd = stack.pop()
+        stack += nd.children.values()
+        if not nd.children and nd is not rc.root:
+            heap.append((nd.last, id(nd), nd))
+    heapq.heapify(heap)
+    while freed < n and heap:
+        _, _, nd = heapq.heappop(heap)
+        key = nd.pages[0]
+        while freed < n and nd.blocks and rc.pool.ref[nd.blocks[-1]] == 1:
+            nd.pages.pop()
+            rc.pool.decref(nd.blocks.pop())
+            freed += 1
+        if not nd.blocks:
+            p = nd.parent
+            del p.children[key]
+            if not p.children and p is not rc.root:
+                heapq.heappush(heap, (p.last, id(p), p))
+    return freed
+
+
+def hold(pool, rc, tokens):
+    """Index a sequence's blocks as the engine's commit does: it then holds the tree's block for every page."""
+    blocks = pool.take(len(tokens) // rc.bs)
+    canon = rc.insert(tokens, blocks)
+    for b, c in zip(blocks, canon):
+        if b != c:
+            pool.incref(c)
+            pool.decref(b)
+    return canon
+
+
+def test_evict_frees_what_the_full_walk_frees():
+    """Random inserts, touches, held and dropped pages and evictions: the lazy heap frees the same blocks in the same order as a walk
+    over every leaf, and the trees answer every match alike."""
+    rng = random.Random(5)
+    caches = [build(64, 2), build(64, 2)]
+    seqs, held = [], []
+    for step in range(3000):
+        op = rng.random()
+        if op < 0.35 and min(len(p.free) for p, _ in caches) >= 8:
+            t = [rng.choice((1, 2)) for _ in range(2 * rng.randint(1, 2))] + [rng.randint(1, 6) for _ in range(2 * rng.randint(0, 2))]
+            got = [hold(p, rc, t) for p, rc in caches]
+            assert got[0] == got[1]
+            seqs.append(t)
+            held.append(got[0])
+        elif op < 0.55 and seqs:
+            t = rng.choice(seqs)
+            assert caches[0][1].match(t, 8) == caches[1][1].match(t, 8)
+        elif op < 0.75 and held:
+            for b in held.pop(rng.randrange(len(held))):
+                for p, _ in caches:
+                    p.decref(b)
+        else:
+            k = rng.randint(1, 6)
+            assert caches[0][1].evict(k) == walk_evict(caches[1][1], k), step
+        assert caches[0][0].free == caches[1][0].free and caches[0][0].ref == caches[1][0].ref, step
+    assert all(caches[0][1].match(t, 8, touch=False) == caches[1][1].match(t, 8, touch=False) for t in seqs)
+
+
+def test_the_leaf_heap_stays_bounded_without_evictions():
+    """Matches touch leaves and push their uses; without an eviction the heap is still compacted, bounded by twice the pool."""
+    pool, rc = build(16, 2)
+    held = hold(pool, rc, [1, 2, 3, 4])
+    for _ in range(5000):
+        rc.match([1, 2, 3, 4], 8)
+    for blk in held:
+        pool.decref(blk)
+    assert len(rc.heap) <= 2 * len(pool.ref) + 65 and rc.evict(2) == 2   # and still evicts the leaf
