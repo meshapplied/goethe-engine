@@ -190,6 +190,9 @@ def test_can_chain_table():
     s.grammar = object()
     assert not e._can_chain(items, work, True)
     s.grammar = None
+    s.gate = object()
+    assert not e._can_chain(items, work, True)                       # a grammar held back to a closing token: the host sees each token
+    s.gate = None
     work[0].greedy, work[0].sample = False, True
     assert not e._can_chain(items, work, True)                       # sampled: greedy only
     work[0].greedy, work[0].sample = True, False

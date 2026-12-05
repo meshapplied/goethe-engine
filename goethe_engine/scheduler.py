@@ -28,10 +28,13 @@ class Config:
 class Sequence:
     __slots__ = ("sid", "rid", "index", "params", "seed", "grammar", "tokens", "nprompt", "arrival", "limit",
                  "stop_len", "key", "blocks", "blocks_ver", "computed", "tpages", "restore", "hit", "prefilled",
-                 "preemptions", "preempted", "forks", "finished", "compiled", "probe")
+                 "preemptions", "preempted", "forks", "finished", "compiled", "gate", "probe")
 
     def __init__(self, sid, rid, index, prompt, params, arrival, seed, grammar, limit):
         self.sid, self.rid, self.index, self.params, self.seed, self.grammar = sid, rid, index, params, seed, grammar
+        self.gate = None   # params.grammar_after: the matcher held back until that token is sampled (grammar None until then)
+        if grammar is not None and params.grammar_after is not None:
+            self.grammar, self.gate = None, grammar
         self.tokens, self.nprompt, self.arrival, self.limit = list(prompt), len(prompt), arrival, limit
         self.stop_len = self.nprompt + limit
         self.key = (params.priority, arrival)

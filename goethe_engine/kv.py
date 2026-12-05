@@ -20,11 +20,15 @@ class BlockPool:
         assert self.ref[b] > 0, f"incref of free block {b}"
         self.ref[b] += 1
 
-    def decref(self, b):
-        assert self.ref[b] > 0, f"double free of block {b}"
-        self.ref[b] -= 1
-        if self.ref[b] == 0:
-            self.free.append(b)
+    def decref(self, *bs):
+        """One loop with locals, not a call per block: a 1M-token release is 65k blocks. O(len(bs))."""
+        ref, free = self.ref, self.free
+        for b in bs:
+            r = ref[b] - 1
+            assert r >= 0, f"double free of block {b}"
+            ref[b] = r
+            if not r:
+                free.append(b)
 
 
 class Node:
@@ -349,8 +353,7 @@ class KVManager:
         return []
 
     def release(self, seq):
-        for b in seq.blocks:
-            self.pool.decref(b)
+        self.pool.decref(*seq.blocks)
         seq.blocks, seq.computed, seq.tpages, seq.restore = [], 0, 0, None
         seq.blocks_ver += 1
 
