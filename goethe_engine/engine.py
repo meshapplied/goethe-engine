@@ -36,7 +36,7 @@ class Engine:
         shut = spec and not caps_of(backend)["state_restore"]   # a pair keeps snapshot pages only when its pack restores them
         snaps = 0 if shut or (getattr(backend, "paged", True) and not bounded) else getattr(backend, "state_pages", 0)
         if cfg.max_num_seqs is None or cfg.prefix_cache is None:   # unset knobs follow what the backend can do; explicit ones are checked below
-            cfg = replace(cfg, max_num_seqs=(1 if linear else min(64, backend.max_seqs)) if cfg.max_num_seqs is None else cfg.max_num_seqs,
+            cfg = replace(cfg, max_num_seqs=(1 if linear else backend.max_seqs) if cfg.max_num_seqs is None else cfg.max_num_seqs,
                           prefix_cache=(snaps > 0 if bounded or not getattr(backend, "paged", True) else not shut and not caps_of(backend)["recurrent"] and getattr(backend, "prefix_cache", True)) if cfg.prefix_cache is None else cfg.prefix_cache)
         if cfg.spec_off is None:   # pack check's measured choice (gc_c reads its spec cell); none: rounds at every batch size
             cfg = replace(cfg, spec_off=getattr(backend, "spec_off", frozenset()))
@@ -265,7 +265,9 @@ class Engine:
         return logits, feats
 
     def _can_chain(self, items, work, dev_tok):
-        if not (self._async and dev_tok and items) or self.inbox or self.sched.waiting or self._discard:
+        # an arrival (an add in the inbox, a waiting request) stops the chain only where admission can change the batch: a free slot
+        full = len(self.sched.running) >= self.cfg.max_num_seqs and all(op == "add" for op, _ in list(self.inbox))   # request threads append: a snapshot
+        if not (self._async and dev_tok and items) or (self.inbox or self.sched.waiting) and not full or self._discard:
             return False
         if self.drafter is not None or self.feats:
             return False
@@ -275,7 +277,7 @@ class Engine:
         need_free = 0
         for it, w in zip(items, work):
             s = it.seq
-            if it.want != 1 or it.spec != bool(self.width) or it.tree.tokens or s.finished or s.grammar is not None or s.forks or s.restore is not None:
+            if it.want != 1 or it.spec != bool(self.width) or it.tree.tokens or s.finished or s.grammar is not None or s.gate is not None or s.forks or s.restore is not None:
                 return False
             if not (w.greedy or w.sample) or s.nout + 1 >= s.limit:
                 return False
@@ -367,7 +369,7 @@ class Engine:
         """One scheduler step and one backend call. Returns the outputs (token deltas, finishes) of the step."""
         if self._inflight is not None:
             items, work, total_want, handle = self._inflight
-            abort_rids = {x for op, x in self.inbox if op == "abort"} if self.inbox else None
+            abort_rids = {x for op, x in list(self.inbox) if op == "abort"} if self.inbox else None   # a snapshot, as above
             running_set = set(self.sched.running)
             ext_drop = {it.seq.sid for it in items if it.seq not in running_set and it.seq.sid not in self._discard}
             if not abort_rids and not ext_drop and self._can_chain(items, work, handle[1]):
@@ -465,6 +467,8 @@ class Engine:
         p = s.params
         if s.grammar is not None and not s.grammar.accept(t):
             return "error"
+        if s.gate is not None and t == p.grammar_after:   # the reasoning block closed: the grammar constrains the next token on
+            s.grammar, s.gate = s.gate, None
         if (self.eos and not p.ignore_eos and t in self.eos) or (p.stop_token_ids and t in p.stop_token_ids):
             return "stop"
         if p.stop_sequences:
@@ -525,9 +529,10 @@ class Engine:
                         if t < 0:
                             r = "error"
                             break
+                        g = s.gate
                         r = self._append(s, t)
                         emitted.append(t)
-                        if r:
+                        if r or g is not s.gate:   # the gate opened: the round's later tokens were sampled without the grammar
                             break
                     if emitted:
                         o = out.get(s.sid)
@@ -611,12 +616,13 @@ class Engine:
                     reason[s.sid] = "error"
                     continue
                 lp = None if s.params.logprobs is None else logprobs(res[o + u], t, s.params.logprobs)
+                g = s.gate
                 r = self._append(s, t)
                 self._emit(s, [t], lp=lp)
                 self.m["generation_tokens"] += 1
                 if r:
                     reason[s.sid] = r
-                elif hit is not None:
+                elif hit is not None and (g is s.gate or not isinstance(res, list)):   # device tokens past an opened gate: unmasked
                     e[3] = hit
                     pth.append(hit)
                     nxt.append(e)

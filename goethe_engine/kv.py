@@ -44,6 +44,16 @@ class RadixCache:
     def __init__(self, pool, bs):
         self.pool, self.bs, self.tick = pool, bs, 0
         self.root = Node([], [], None)
+        self.heap = []   # (last, id, node) per leaf use, lazily: an entry is live while its node is attached, a leaf, at that last
+
+    def _leaf(self, nd):
+        """Push a leaf's use; the heap is rebuilt from the live leaves (O(nodes), nodes <= blocks) once it outgrows twice the pool, so its
+        size stays O(blocks) and the rebuild is O(1) amortized per push."""
+        if not nd.children and nd is not self.root:
+            heapq.heappush(self.heap, (nd.last, id(nd), nd))
+            if len(self.heap) > 2 * len(self.pool.ref) + 64:
+                self.heap = [(x.last, id(x), x) for x in self.nodes() if not x.children and x is not self.root]
+                heapq.heapify(self.heap)
 
     def _page(self, tokens, i):
         return tuple(tokens[i * self.bs:(i + 1) * self.bs])
@@ -61,6 +71,7 @@ class RadixCache:
                 k += 1
             if touch:
                 child.last = self.tick
+                self._leaf(child)
             out += child.blocks[:k]
             if k < len(child.pages):
                 break
@@ -73,6 +84,7 @@ class RadixCache:
         for c in low.children.values():
             c.parent = low
         node.pages, node.blocks, node.children = node.pages[:k], node.blocks[:k], {low.pages[0]: low}
+        self._leaf(low)
 
     def insert(self, tokens, blocks, start=0):
         """Index blocks for tokens[:len(blocks) * bs]; pages below start are known to be in the tree already.
@@ -88,6 +100,7 @@ class RadixCache:
                     self.pool.incref(b)
                 new.last = self.tick
                 cur.children[new.pages[0]] = new
+                self._leaf(new)
                 canon += blocks[max(i, start):]
                 break
             k = 0
@@ -97,30 +110,32 @@ class RadixCache:
                 self._split(child, k)
             canon += child.blocks[max(0, start - i):]
             child.last = self.tick
+            self._leaf(child)
             cur, i = child, i + k
         return canon
 
     def evict(self, n):
-        """Free up to n blocks from least recently used leaves, trimming a leaf from its tail past unused blocks."""
-        heap, stack, freed = [], [self.root], 0
-        while stack:
-            nd = stack.pop()
-            stack += nd.children.values()
-            if not nd.children and nd is not self.root:
-                heap.append((nd.last, id(nd), nd))
-        heapq.heapify(heap)
-        while freed < n and heap:
-            _, _, nd = heapq.heappop(heap)
+        """Free up to n blocks from least recently used leaves, trimming a leaf from its tail past unused blocks. O((n + stale and in-use
+        leaf entries popped) log H) over the lazy heap H (bounded by _leaf)."""
+        freed, kept = 0, []
+        while freed < n and self.heap:
+            e = heapq.heappop(self.heap)
+            nd = e[2]
+            if nd.parent is None or nd.children or e[0] != nd.last:
+                continue   # stale: evicted, no longer a leaf, or touched since
             key = nd.pages[0]
             while freed < n and nd.blocks and self.pool.ref[nd.blocks[-1]] == 1:
                 nd.pages.pop()
                 self.pool.decref(nd.blocks.pop())
                 freed += 1
-            if not nd.blocks:
-                p = nd.parent
-                del p.children[key]
-                if not p.children and p is not self.root:
-                    heapq.heappush(heap, (p.last, id(p), p))
+            if nd.blocks:
+                kept.append(e)   # its tail is in use, or enough is free: a leaf still
+                continue
+            p, nd.parent = nd.parent, None
+            del p.children[key]
+            self._leaf(p)
+        for e in kept:
+            heapq.heappush(self.heap, e)
         return freed
 
     def nodes(self):
@@ -139,6 +154,7 @@ class StateCache:
 
     def __init__(self, first, n):
         self.first, self.n, self.free, self.keys, self.tick = first, n, list(range(first + n - 1, first - 1, -1)), {}, 0
+        self.ver = 0   # bumped when the set of snapshots changes
 
     def match(self, tokens, touch=True):
         """(page, pos) of the longest snapshot that is a prefix of tokens[:-1] (its step gives the next token), else (None, 0)."""
@@ -162,6 +178,7 @@ class StateCache:
             self.free.append(self.keys.pop(min(self.keys, key=lambda k: self.keys[k][1]))[0])
         if not self.free:
             return None
+        self.ver += 1
         self.keys[key] = [self.free.pop(), self.tick]
         return self.keys[key][0]
 
@@ -177,6 +194,7 @@ class BoundedCache:
 
     def __init__(self, pool, n):
         self.pool, self.n, self.free, self.keys, self.tick = pool, n, list(range(n - 1, -1, -1)), {}, 0
+        self.ver = 0   # bumped when the set of entries changes
 
     def match(self, tokens, touch=True):
         """(entry, pos) of the longest entry that is a prefix of tokens[:-1], else (None, 0)."""
@@ -192,6 +210,7 @@ class BoundedCache:
     def evict_one(self):
         k = min(self.keys, key=lambda k: self.keys[k][2])
         snap, blocks, _ = self.keys.pop(k)
+        self.ver += 1
         for b in blocks:
             self.pool.decref(b)
         self.free.append(snap)
@@ -210,6 +229,7 @@ class BoundedCache:
         for b in blocks:
             self.pool.incref(b)
         snap = self.free.pop()
+        self.ver += 1
         self.keys[key] = [snap, list(blocks), self.tick]
         return snap
 
@@ -233,6 +253,17 @@ class KVManager:
         if self.bsnaps:
             return self.bsnaps.match(tokens, False)[1]
         return self.snaps.match(tokens, False)[1] if self.snaps else len(self.match(tokens)) * self.bs
+
+    def probe(self, seq):
+        """hit(seq.tokens), kept on the sequence until a snapshot cache's set or the sequence's tokens change: a waiting request is ordered
+        every step, and a snapshot match is O(snapshots x tokens) (a radix's match is O(tokens / bs) and is not kept)."""
+        c = self.bsnaps or self.snaps
+        if c is None:
+            return self.hit(seq.tokens)
+        key = (c.ver, len(seq.tokens))
+        if seq.probe is None or seq.probe[0] != key:
+            seq.probe = (key, self.hit(seq.tokens))
+        return seq.probe[1]
 
     def attach(self, seq):
         if self.bsnaps:

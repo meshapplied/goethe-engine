@@ -38,7 +38,9 @@ class FakeBatchedSpecBackend:
         bs = self.geometry.block_size
         for w in work:
             cap = len(w.blocks) * bs
-            if w.spec:
+            if w.spec and w.bitmask is not None:   # a masked round: its first allowed token only
+                out.append([next(i for i in range(self.vocab_size) if int(w.bitmask[i >> 5]) >> (i & 31) & 1)])
+            elif w.spec:
                 self.seen_block_caps.append((w.pos, cap))
                 assert cap >= w.pos + self.spec_width, f"KV blocks too small: {cap} < {w.pos + self.spec_width}"
                 # Emit deterministic variable accepted count in 1..spec_width per stream
@@ -75,6 +77,52 @@ def test_engine_defaults_and_batched_spec_parity():
         ref_eng = Engine(ref_be, cfg=Config(max_model_len=256), eos_ids=set())
         ref = ref_eng.generate([(p, SamplingParams(max_tokens=16, temperature=1.0, seed=10 + i))])[0][0]
         assert got[i] == ref
+
+
+def test_a_gated_grammar_next_to_a_plain_request_on_a_device_spec_pair():
+    """A request whose grammar starts after a closing token runs its rounds as a plain greedy request until a round samples that
+    token; the round's tokens after it (sampled without the grammar) are dropped and the grammar holds from the next round, which the
+    device samples under the bitmask. The plain request beside it is served as alone."""
+    import numpy as np
+
+    class Only:
+        def __init__(self, t):
+            self.t = t
+
+        def bitmask(self):
+            w = np.zeros(2, np.uint32)
+            w[self.t >> 5] = np.uint32(1 << (self.t & 31))
+            return w
+
+        def accept(self, t):
+            return t == self.t
+
+        def done(self):
+            return False
+
+    def run(reqs, grammar=None):
+        be = FakeBatchedSpecBackend(max_seqs=2, spec_width=4)
+        be.device_bitmask = True
+        eng = Engine(be, cfg=Config(max_model_len=256), eos_ids=set(), grammar=grammar)
+        for rid, (p, sp) in enumerate(reqs):
+            eng.add_request(rid, p, sp)
+        got, rounds = {}, []
+        while eng.has_work():
+            for o in eng.step():
+                got.setdefault(o.rid, []).extend(o.token_ids)
+                rounds.append((o.rid, list(o.token_ids)))
+            assert not any(s.finished == "error" for ss in eng.live.values() for s in ss)
+        return got, rounds
+
+    p0, p1 = [1, 2, 3, 4], [5, 6, 7]
+    free, rounds = run([(p0, SamplingParams(max_tokens=12, temperature=0.0))])
+    gate = next(r[0] for rid, r in rounds if len(r) > 1 and r[0] not in free[0][:free[0].index(r[0])])
+    k, want = free[0].index(gate) + 1, 3
+    g = type("G", (), {"compile": lambda self, kind, spec: type("C", (), {"new_matcher": lambda _: Only(want)})()})()
+    got, _ = run([(p0, SamplingParams(max_tokens=12, temperature=0.0, grammar=("x", ""), grammar_after=gate)),
+                  (p1, SamplingParams(max_tokens=12, temperature=0.0))], g)
+    assert got[0] == free[0][:k] + [want] * (12 - k), (gate, got[0], free[0])
+    assert got[1] == run([(p1, SamplingParams(max_tokens=12, temperature=0.0))])[0][0]
 
 
 def test_scheduler_reserves_spec_width_and_falls_back_when_tight():
@@ -599,6 +647,7 @@ def test_pack_check_records_a_pairs_spec_cell_and_proves_its_decode_without_roun
     assert c["b"] == [1, 2, 4] and all(off > on for on, off in zip(c["on_tok_s"], c["off_tok_s"])), c
     d = r["decode"][PAIR]   # the pair's decode cell: its rounds at 4 against 1, from the same measurement
     assert (d["lanes"], d["one_tok_s"], d["batch_tok_s"]) == (4, c["on_tok_s"][0], c["on_tok_s"][-1]) and d["gain"] == pytest.approx(d["batch_tok_s"] / d["one_tok_s"], abs=0.01), d
+    assert [(x["temperature"], x["ctx"] > 8) for x in d["by"]] == [(0.7, False), (1.0, False), (0.0, True)], d   # its rounds' other classes
     with Model(pack, w, drafter=dw, B=4, sku="mock", trusted=(key.kid,)) as mo:   # rounds slower at 4: its target alone opens instead
         assert (mo.backend.spec, mo.backend.spec_off) == ((True, set()) if fails else (False, set()))
     if not fails:   # checked again beside that record: every proof still runs the pair's rounds, only the cell's own runner none
