@@ -227,19 +227,20 @@ def test_parameter_refusals_have_one_shape(srv):
         assert e["code"] in codes
 
 
-def test_response_format_is_refused_where_the_prompt_opens_reasoning(srv, monkeypatch):
-    """A template that ends the prompt inside a reasoning block would put the constrained JSON there (content empty, finish stop):
-    response_format is refused there, served where the prompt opens none."""
+def test_response_format_starts_after_a_reasoning_block_the_prompt_opened(srv, monkeypatch):
+    """A template that ends the prompt inside a reasoning block (Qwen4 by default) gets its JSON after the block closes, as content;
+    a template that opens none gets it from the first token. Either way the content is the schema's JSON."""
     pytest.importorskip("xgrammar")
     from goethe_engine.tokenizer import ByteTokenizer
     base, s = srv
-    body = dict(messages=[{"role": "user", "content": "hi"}], max_tokens=4, response_format=dict(type="json_object"))
+    body = dict(messages=[{"role": "user", "content": "hi"}], max_tokens=60, seed=0, response_format=dict(type="json_object"),
+                logit_bias={"2": 100, **{str(ord(c)): -100 for c in " \t\r\n"}})   # the close marker at once (then masked out)
     monkeypatch.setattr(s.tok, "turn", dict(parts={1: ("reasoning", 2)}))
-    for opened, want in ((True, 400), (False, 200)):
+    for opened in (True, False):
         monkeypatch.setattr(s.tok, "chat", lambda ms, tools=None, opened=opened, **kw: ByteTokenizer().chat(ms) + [1] * opened)
-        st, r = call(base, "/v1/chat/completions", body)
-        assert st == want, (opened, r)
-        assert opened is False or (r["error"]["code"], r["error"]["param"]) == ("unsupported_parameter", "response_format")
+        st, j = call(base, "/v1/chat/completions", body)
+        c = j["choices"][0]
+        assert st == 200 and c["finish_reason"] == "stop" and isinstance(json.loads(c["message"]["content"]), dict), (opened, j)
 
 
 def test_the_grammar_compiler_builds_while_the_server_lock_is_held(srv, monkeypatch):

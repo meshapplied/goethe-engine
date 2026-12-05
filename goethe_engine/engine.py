@@ -234,14 +234,15 @@ class Engine:
             s, p, want = it.seq, it.seq.params, it.want
             total_want += want
             host = p.host_only    # its rows come back as logits: the device samples none of these parameters
-            greedy = p.temperature == 0 and s.grammar is None and not host
+            one = s.gate is None or not it.spec   # a gated sequence's grammar starts mid-round: its rounds sample on the host
+            greedy = p.temperature == 0 and s.grammar is None and not host and one
             bm, use_samp = None, False
             if want and not greedy and not host and not s.forks and not (strict(s) and it.tree.tokens):
                 if s.grammar is not None:
                     if want == 1 and db and hasattr(s.grammar, "bitmask") and (p.temperature == 0 or ds):
                         bm = s.grammar.bitmask()
                         use_samp = True
-                elif ds:
+                elif ds and one:
                     use_samp = True
             work.append(Work(s.sid, it.tokens, s.computed, s.blocks, want, greedy, it.spec, it.parents, feats_on,
                              use_samp, p.temperature, p.top_p, p.top_k, s.seed, s.nout, bm, False, s.blocks_ver,
@@ -275,7 +276,7 @@ class Engine:
         need_free = 0
         for it, w in zip(items, work):
             s = it.seq
-            if it.want != 1 or it.spec != bool(self.width) or it.tree.tokens or s.finished or s.grammar is not None or s.forks or s.restore is not None:
+            if it.want != 1 or it.spec != bool(self.width) or it.tree.tokens or s.finished or s.grammar is not None or s.gate is not None or s.forks or s.restore is not None:
                 return False
             if not (w.greedy or w.sample) or s.nout + 1 >= s.limit:
                 return False
@@ -465,6 +466,8 @@ class Engine:
         p = s.params
         if s.grammar is not None and not s.grammar.accept(t):
             return "error"
+        if s.gate is not None and t == p.grammar_after:   # the reasoning block closed: the grammar constrains the next token on
+            s.grammar, s.gate = s.gate, None
         if (self.eos and not p.ignore_eos and t in self.eos) or (p.stop_token_ids and t in p.stop_token_ids):
             return "stop"
         if p.stop_sequences:
