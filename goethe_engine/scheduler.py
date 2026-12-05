@@ -15,7 +15,7 @@ _EMPTY_TREE = Tree([], [])
 
 @dataclass
 class Config:
-    max_num_seqs: int | None = None  # None: the backend's capability (up to 64 sequences; 1 on a linear stream)
+    max_num_seqs: int | None = None  # None: the backend's capability (its lanes; 1 on a linear stream)
     max_num_batched_tokens: int = 2048
     max_model_len: int = 4096
     policy: str = "lpm"  # "fcfs" | "lpm"
@@ -28,7 +28,7 @@ class Config:
 class Sequence:
     __slots__ = ("sid", "rid", "index", "params", "seed", "grammar", "tokens", "nprompt", "arrival", "limit",
                  "stop_len", "key", "blocks", "blocks_ver", "computed", "tpages", "restore", "hit", "prefilled",
-                 "preemptions", "preempted", "forks", "finished", "compiled", "plp")
+                 "preemptions", "preempted", "forks", "finished", "compiled", "plp", "probe")
 
     def __init__(self, sid, rid, index, prompt, params, arrival, seed, grammar, limit):
         self.sid, self.rid, self.index, self.params, self.seed, self.grammar = sid, rid, index, params, seed, grammar
@@ -44,6 +44,7 @@ class Sequence:
         self.finished = None
         self.compiled = None
         self.plp = None if params.prompt_logprobs is None else []   # (log-probability, top) of prompt tokens 1 .. nprompt - 1 so far
+        self.probe = None  # ((cache version, tokens), prompt tokens a snapshot cache would serve): KVManager.probe
 
     @property
     def nout(self):
@@ -128,7 +129,7 @@ class Scheduler:
     def _order(self):
         if self.cfg.policy == "fcfs" or len(self.waiting) > 128:
             return sorted(self.waiting, key=_KEY)
-        hit = {s.sid: self.kv.hit(s.tokens) for s in self.waiting}
+        hit = {s.sid: self.kv.probe(s) for s in self.waiting}
         return sorted(self.waiting, key=lambda s: (s.params.priority, -hit[s.sid], s.arrival))
 
     def _chain(self, tokens, npages):
