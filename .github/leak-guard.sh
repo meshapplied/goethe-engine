@@ -15,5 +15,6 @@ check "home path"       '/hom[e]/[A-Za-z_][A-Za-z0-9_-]*/'
 check "scratch path"    '/scratc[h]/'
 check "private tool"    'gc[ ]pack\b|goethe-compile[r]'
 check "personal mail"   '(?i)[A-Za-z0-9._%+-]+@(gmail|googlemail|outlook|hotmail|yahoo|proton(mail)?|icloud)\.[a-z]+'
+check "style nickname"  '(?i)pony[t]ail|geoho[t]'
 check "AI co-author"    '(?i)co-authored-b[y]:\s*claude'
 exit $bad

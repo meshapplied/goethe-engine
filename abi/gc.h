@@ -30,7 +30,7 @@ extern "C" {
 #endif
 
 #define GC_ABI_MAJOR 1
-#define GC_ABI_MINOR 5
+#define GC_ABI_MINOR 6
 #define GC_ABI_VERSION ((GC_ABI_MAJOR << 16) | GC_ABI_MINOR)
 
 #if defined(__GNUC__)
@@ -105,7 +105,8 @@ enum {
   GC_L_DEVICE_MIN_P = 1u << 10,
   GC_L_DEVICE_PENALTY = 1u << 11, /* repetition, presence and frequency penalties from the item's count table */
   GC_L_DEVICE_BIAS = 1u << 12,
-  GC_L_DEVICE_LOGPROBS = 1u << 13 /* GC_W_LOGPROBS */
+  GC_L_DEVICE_LOGPROBS = 1u << 13, /* GC_W_LOGPROBS */
+  GC_L_MEDIA_IMAGE = 1u << 14  /* 1.6: gc_encode_media turns images into rows; a step takes them by GC_W_ROWS, positions by GC_W_POSITIONS */
 };
 
 /* gc_layout.embd_pool: how a sequence's rows become its one pooled row */
@@ -139,6 +140,12 @@ typedef struct gc_layout {
   uint32_t n_graph_buckets;    /* 1.3: ascending column ladder captured as graphs (0: runtime-internal) */
   uint32_t graph_buckets[16];  /* 1.3: valid entries [0 .. n_graph_buckets - 1] */
   uint32_t pad2;
+  uint32_t pos_dims;           /* 1.6: rope position dims a GC_W_POSITIONS item gives per token (1; 3 for t, h, w sections) */
+  uint32_t rows_dim;           /* 1.6, GC_L_MEDIA_IMAGE: values per supplied row and per deepstack level */
+  uint32_t deepstack;          /* 1.6, GC_L_MEDIA_IMAGE: levels after the input row (level k is added after decoder layer k) */
+  uint32_t pad3;
+  uint64_t host_bytes;         /* 1.6: host bytes the handle pins or maps (tables kept off the device, e.g. a hashed n-gram embedding);
+                                  at most the host rows of its buckets' state_groups; 0: none */
 } gc_layout;
 
 GC_API int gc_layout_get(gc_handle *h, gc_layout *out);
@@ -157,8 +164,11 @@ enum {
                                   in the open policy. Set only where the target bucket lists the rule in spec_caps.accept */
   GC_W_EDITS = 1u << 7,        /* 1.5, with GC_W_GREEDY or GC_W_SAMPLE, want <= 1, no GC_W_SPEC: the row is edited before its argmax
                                   or sample as the reference host sampler does (min_p .. bias below); a field left zero is no edit */
-  GC_W_LOGPROBS = 1u << 8      /* 1.5, GC_L_DEVICE_LOGPROBS, want <= 1: the row's token's log-probability and the top `logprobs` ones,
+  GC_W_LOGPROBS = 1u << 8,     /* 1.5, GC_L_DEVICE_LOGPROBS, want <= 1: the row's token's log-probability and the top `logprobs` ones,
                                   of the raw logits (before mask and edits), to gc_step_out.logprobs */
+  GC_W_ROWS = 1u << 9,         /* 1.6, GC_L_MEDIA_IMAGE, no GC_W_SPEC: tokens row_at[i] take rows[i] instead of their token embedding */
+  GC_W_POSITIONS = 1u << 10    /* 1.6, no parents: token i runs rope at positions[d * n_tokens + i] in each dim d < pos_dims (its KV row
+                                  stays pos + i); clear: at pos + i + rope_delta in every dim */
 };
 
 /* One sequence's tokens for a step: a decode (1 token), a prefill chunk (n tokens), or a spec verify (anchor and
@@ -200,6 +210,12 @@ typedef struct gc_work {
   const float *bias;           /* [n_bias] */
   uint32_t logprobs;           /* GC_W_LOGPROBS: top n, at most GC_LOGPROBS_MAX */
   uint32_t pad3;
+  /* 1.6 (no flat form: a step with them uses work) */
+  uint32_t n_rows;             /* GC_W_ROWS */
+  int32_t rope_delta;          /* added to every rope position of a token without GC_W_POSITIONS (a decode after media) */
+  const uint32_t *row_at;      /* [n_rows] ascending token indices within this item */
+  const uint16_t *rows;        /* [n_rows, rows_dim * (1 + deepstack)] float16 on the host: the input row, then each deepstack level */
+  const int32_t *positions;    /* GC_W_POSITIONS: [pos_dims, n_tokens] */
 } gc_work;
 
 #define GC_LOGPROBS_MAX 20
@@ -309,6 +325,26 @@ GC_API int gc_embed(gc_handle *h, const gc_step_in *in, gc_embed_out *out);
  * and writes the cross-attention KV of sid; its decoder steps then read it. Again for a live sid: GC_E_STATE. Exported only by a library
  * that can report GC_L_SEQ2SEQ. */
 GC_API int gc_encode(gc_handle *h, uint64_t sid, const float *frames, uint32_t n_frames, uint32_t n_feat);
+
+/* 1.6, GC_L_MEDIA_IMAGE: images (or other media items) of patches -> rows */
+typedef struct gc_media_in {
+  uint32_t size;
+  uint32_t n_items;
+  uint32_t patch_dim;          /* floats per patch: 3 * temporal_patch * patch^2 of the encode bucket's io.in (else GC_E_ARG) */
+  uint32_t pad;
+  const uint32_t *grid;        /* [n_items, 3] t, h, w patches of each item (h and w multiples of io.in merge, else GC_E_ARG) */
+  const float *patches;        /* [sum of t * h * w, patch_dim] in item order; at most the bucket's max_patches */
+} gc_media_in;
+
+typedef struct gc_media_out {
+  uint32_t size;
+  uint32_t n_rows;             /* rows written: sum of t * h * w / merge^2 (the rows needed on GC_E_CAPACITY) */
+  uint16_t *rows;              /* host float16 [n_rows, rows_dim * (1 + deepstack)] in item order, as gc_work.rows takes them */
+  uint64_t rows_cap;           /* capacity in rows */
+} gc_media_out;
+
+/* An item's rows depend only on its own patches (batch invariance); nothing is kept between calls. */
+GC_API int gc_encode_media(gc_handle *h, const gc_media_in *in, gc_media_out *out);
 
 /* Tree verify commit: keeps the rows of `path` (indices into the last verify's tokens) as the sequence's rows
  * base .. base + n - 1. A chain backend accepts only the identity path. */

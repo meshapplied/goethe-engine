@@ -14,7 +14,7 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 GOLDEN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "frozen.json")
 MIRRORS = [("gc_open_params", gc_c.OpenParams), ("gc_layout", gc_c.Layout), ("gc_layout", embed.Layout12), ("gc_work", gc_c.Work),
            ("gc_batch_flat", gc_c.BatchFlat), ("gc_step_in", gc_c.StepIn), ("gc_step_out", gc_c.StepOut),
-           ("gc_embed_out", embed.EmbedOut), ("gcm_chunk", media.Chunk)]   # C struct, the engine's ctypes mirror
+           ("gc_embed_out", embed.EmbedOut), ("gcm_chunk", media.Chunk), ("gc_media_in", gc_c.MediaIn), ("gc_media_out", gc_c.MediaOut)]   # C struct, the engine's ctypes mirror
 
 
 def constants():
