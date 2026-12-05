@@ -246,6 +246,11 @@ def test_response_format_starts_after_a_reasoning_block_the_prompt_opened(srv, m
             monkeypatch.setattr(s.tok, "chat", lambda ms, tools=None, opened=opened, **kw: ByteTokenizer().chat(ms) + [1] * opened)
             st, j = call(base, "/v1/chat/completions", body)
             assert st == 200 and ok(j["choices"][0]), (opened, j)
+    # a block that never closes: the grammar never starts, the output stays reasoning and ends at max_tokens
+    monkeypatch.setattr(s.tok, "chat", lambda ms, tools=None, **kw: ByteTokenizer().chat(ms) + [1])
+    st, j = call(base, "/v1/chat/completions", dict(msg, response_format=dict(type="json_object"), logit_bias={"2": -100}))
+    c = j["choices"][0]
+    assert st == 200 and c["finish_reason"] == "length" and not c["message"]["content"] and c["message"]["reasoning_content"], j
 
 
 def test_the_grammar_compiler_builds_while_the_server_lock_is_held(srv, monkeypatch):

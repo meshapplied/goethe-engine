@@ -234,15 +234,14 @@ class Engine:
             s, p, want = it.seq, it.seq.params, it.want
             total_want += want
             host = p.host_only    # its rows come back as logits: the device samples none of these parameters
-            one = s.gate is None or not it.spec   # a gated sequence's grammar starts mid-round: its rounds sample on the host
-            greedy = p.temperature == 0 and s.grammar is None and not host and one
+            greedy = p.temperature == 0 and s.grammar is None and not host
             bm, use_samp = None, False
             if want and not greedy and not host and not s.forks and not (strict(s) and it.tree.tokens):
                 if s.grammar is not None:
                     if want == 1 and db and hasattr(s.grammar, "bitmask") and (p.temperature == 0 or ds):
                         bm = s.grammar.bitmask()
                         use_samp = True
-                elif ds and one:
+                elif ds:
                     use_samp = True
             work.append(Work(s.sid, it.tokens, s.computed, s.blocks, want, greedy, it.spec, it.parents, feats_on,
                              use_samp, p.temperature, p.top_p, p.top_k, s.seed, s.nout, bm, False, s.blocks_ver,
@@ -528,9 +527,10 @@ class Engine:
                         if t < 0:
                             r = "error"
                             break
+                        g = s.gate
                         r = self._append(s, t)
                         emitted.append(t)
-                        if r:
+                        if r or g is not s.gate:   # the gate opened: the round's later tokens were sampled without the grammar
                             break
                     if emitted:
                         o = out.get(s.sid)
@@ -614,12 +614,13 @@ class Engine:
                     reason[s.sid] = "error"
                     continue
                 lp = None if s.params.logprobs is None else logprobs(res[o + u], t, s.params.logprobs)
+                g = s.gate
                 r = self._append(s, t)
                 self._emit(s, [t], lp=lp)
                 self.m["generation_tokens"] += 1
                 if r:
                     reason[s.sid] = r
-                elif hit is not None:
+                elif hit is not None and (g is s.gate or not isinstance(res, list)):   # device tokens past an opened gate: unmasked
                     e[3] = hit
                     pth.append(hit)
                     nxt.append(e)
