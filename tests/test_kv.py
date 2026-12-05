@@ -110,3 +110,19 @@ def test_double_free_is_caught():
     kv = KVManager(2, 2)
     with pytest.raises(AssertionError):
         kv.pool.decref(0)
+
+
+def test_a_release_is_one_pool_call_that_frees_only_the_last_refs():
+    """release hands every block to one decref (a 1M-token request holds 65k: a call per block stalled the step); a block another
+    holder keeps stays out of the free list, and a block twice in one call past its refs is a double free."""
+    kv = KVManager(8, 2)
+    a = seq(list(range(7)))
+    kv.attach(a)
+    kv.reserve(a, 7)
+    held, calls, decref = a.blocks[0], [], kv.pool.decref
+    kv.pool.incref(held)
+    kv.pool.decref = lambda *bs: calls.append(bs) or decref(*bs)
+    kv.release(a)
+    assert len(calls) == 1 and len(calls[0]) == 4 and held not in kv.pool.free and kv.pool.ref[held] == 1
+    with pytest.raises(AssertionError):
+        decref(held, held)
