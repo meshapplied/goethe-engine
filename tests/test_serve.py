@@ -2,6 +2,7 @@
 import json
 import re
 import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -227,6 +228,29 @@ def test_parameter_refusals_have_one_shape(srv):
         assert e["code"] in codes
 
 
+def test_min_tokens_holds_the_end_back_and_a_stop_string_can_stay(srv):
+    """min_tokens: the end token (forced by logit_bias) waits for that many tokens; include_stop_str_in_output keeps the stop string;
+    priority reaches the scheduler; --max-num-batched-tokens sets the step's token budget (below 1: refused); no stop string is looked for
+    before min_tokens tokens."""
+    base, s = srv
+    end, x = dict(logit_bias={"256": 100}), dict(logit_bias={"120": 100})
+    for body, text, n, why in ((end, "", 1, "stop"), (dict(end, min_tokens=3), None, 4, "stop"), (dict(x, stop=["x"]), "", 1, "stop"),
+                               (dict(x, stop=["x"], include_stop_str_in_output=True), "x", 1, "stop")):
+        st, j = call(base, "/v1/completions", dict(prompt="hello", max_tokens=8, temperature=0, **body))
+        c = j["choices"][0]
+        assert st == 200 and (c["finish_reason"], j["usage"]["completion_tokens"]) == (why, n) and text in (None, c["text"]), (body, j)
+        assert body.get("min_tokens") is None or len(c["text"]) == 3
+    assert serve.sampling(dict(prompt="x", priority=-2), s, 1).priority == -2
+    assert call(base, "/v1/completions", dict(prompt="x", include_stop_str_in_output="yes"))[1]["error"]["param"] == "include_stop_str_in_output"
+    e, _, _ = serve.build(serve.parser().parse_args(["--ref", "--max-num-batched-tokens", "64"]))
+    assert e.cfg.max_num_batched_tokens == 64
+    for v in ("0", "-3", "x"):   # never read as the default
+        with pytest.raises(SystemExit):
+            serve.parser().parse_args(["--ref", "--max-num-batched-tokens", v])
+    st, j = call(base, "/v1/completions", dict(prompt="hello", max_tokens=8, temperature=0, stop=["x"], min_tokens=3, **x))
+    assert st == 200 and (j["choices"][0]["text"], j["usage"]["completion_tokens"]) == ("xx", 3), j   # the stop is looked for from token 3
+
+
 def test_prompt_logprobs_and_allowed_token_ids(srv):
     """prompt_logprobs: None for the first prompt token, then each one's entry holding it; allowed_token_ids bounds the text; a streamed
     prompt_logprobs and an id outside the vocabulary refuse."""
@@ -322,6 +346,9 @@ def test_tokenize_detokenize_and_metrics(srv, monkeypatch):
         st, raw = call(base, "/metrics", raw=True)
         assert st == 200
         return {ln.split(" ")[0]: float(ln.split(" ")[1]) for ln in raw.decode().splitlines() if not ln.startswith("#")}
+    t = time.monotonic() + 5
+    while srv[1].engine.live and time.monotonic() < t:   # a request an earlier test stopped by a stop string is counted when its abort lands
+        time.sleep(0.01)
     m0 = metrics()
     call(base, "/v1/completions", dict(prompt="hello", max_tokens=4, temperature=0))
     m1 = metrics()

@@ -30,6 +30,8 @@ class SamplingParams:
     logprobs: int | None = None  # per sampled token its log-probability and the top n ones (of the raw logits)
     prompt_logprobs: int | None = None  # per prompt token after the first its log-probability and the top n ones (no prefix cache hit)
     allowed_token_ids: tuple = ()  # the only ids it may sample (empty: every id)
+    min_tokens: int = 0  # output tokens before the end token or a stop_token_ids id may be sampled
+    min_stop: tuple = ()  # set by the engine (add_request): the ids min_tokens holds back
 
     @cached_property
     def host_only(self):
@@ -44,7 +46,8 @@ class SamplingParams:
     @cached_property
     def edits(self):
         """The request changes its rows before sampling (logit_bias or a penalty: processed())."""
-        return bool(self.logit_bias or self.allowed_token_ids) or self.repetition_penalty != 1 or bool(self.frequency_penalty or self.presence_penalty)
+        return (bool(self.logit_bias or self.min_stop or self.allowed_token_ids) or self.repetition_penalty != 1
+                or bool(self.frequency_penalty or self.presence_penalty))
 
     def validate(self):
         if not (self.temperature >= 0 and self.temperature < float("inf")):
@@ -75,10 +78,12 @@ class SamplingParams:
             raise ValueError("logprobs and prompt_logprobs must be in [0, 20]")
         if not all(isinstance(t, int) and t >= 0 for t in self.allowed_token_ids):
             raise ValueError("allowed_token_ids are token ids")
+        if self.min_tokens < 0:
+            raise ValueError("min_tokens must be >= 0")
 
 
 HOST_ONLY = (("min_p", 0.0), ("repetition_penalty", 1.0), ("presence_penalty", 0.0), ("frequency_penalty", 0.0), ("logit_bias", ()),
-             ("logprobs", None), ("prompt_logprobs", None), ("allowed_token_ids", ()))   # parameter -> its neutral value
+             ("logprobs", None), ("prompt_logprobs", None), ("allowed_token_ids", ()), ("min_tokens", 0))   # parameter -> its neutral value
 
 
 def from_request(r):
@@ -183,12 +188,14 @@ def _sample_row(x, p, u):
 
 
 def processed(x, p, tokens, nprompt):
-    """The row a request samples from (a copy, float32 as the logits): logit_bias added, ids outside allowed_token_ids out, then the
-    repetition penalty on every token of tokens (prompt and output), then the frequency and presence penalties on the output
-    tokens[nprompt:] (the order and arithmetic of vLLM's sampler). O(V + len(tokens)) per row; the counts are rebuilt each token (an incremental table is a noted task)."""
+    """The row a request samples from (a copy, float32 as the logits): logit_bias added, min_tokens' held-back ids and ids outside
+    allowed_token_ids out, then the repetition penalty on every token of tokens (prompt and output), then the frequency and presence
+    penalties on the output tokens[nprompt:] (the order and arithmetic of vLLM's sampler). O(V + len(tokens)) per row; the counts are rebuilt each token (an incremental table is a noted task)."""
     x = np.array(x, dtype=np.float32)
     for t, b in p.logit_bias:
         x[t] += np.float32(b)
+    if len(tokens) - nprompt < p.min_tokens:
+        x[list(p.min_stop)] = -np.inf
     if p.allowed_token_ids:
         x[np.isin(np.arange(len(x)), p.allowed_token_ids, invert=True)] = -np.inf
     if p.repetition_penalty != 1:

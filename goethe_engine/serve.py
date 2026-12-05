@@ -31,7 +31,8 @@ CHAT_ONLY = ("tools", "tool_choice", "parallel_tool_calls", "reasoning_effort")
 # The body fields each route reads; any other non-null field is refused (unsupported_parameter), never silently ignored.
 FIELDS = {"generate": ("model", "messages", "prompt", "stream", "stream_options", "user", "max_tokens", "max_completion_tokens", "temperature",
                        "top_p", "top_k", "seed", "n", "stop", "frequency_penalty", "presence_penalty", "response_format", "min_p",
-                       "repetition_penalty", "logit_bias", "logprobs", "top_logprobs", "prompt_logprobs", "allowed_token_ids") +
+                       "repetition_penalty", "logit_bias", "logprobs", "top_logprobs", "prompt_logprobs", "allowed_token_ids", "min_tokens", "priority",
+                       "include_stop_str_in_output") +
                       UNSUPPORTED + CHAT_ONLY,
           "embed": ("model", "input", "encoding_format", "user", "normalize", "dimensions", "truncation")}
 
@@ -56,7 +57,9 @@ class ApiError(Exception):
 class Choice:
     """One output sequence: its turn's parts, stop strings on its content, the first tool call only when one_call, forced calls."""
 
-    def __init__(self, tok, stops, fmt=None, one_call=False, prompt=(), forced=False):
+    def __init__(self, tok, stops, fmt=None, one_call=False, prompt=(), keep_stop=False, min_tokens=0, forced=False):
+        self.keep_stop, self.min_tokens = keep_stop, min_tokens   # include_stop_str_in_output: the stop string ends the content with it;
+        # no stop string is looked for before min_tokens tokens (vLLM's rule)
         self.turn, self.stops, self.one_call, self.held, self.text, self.reasoning = Turn(tok, fmt, prompt), stops, one_call, "", "", ""
         self.forced = forced   # the content is forced calls (forced_calls): held whole, then read as calls
         self.calls, self.stopped, self.finish, self.ntok = [], False, None, 0
@@ -82,9 +85,9 @@ class Choice:
             elif not (self.one_call and self.calls):
                 self.calls.append(dict(id="call_" + uuid.uuid4().hex[:24], type="function", function=v))
                 out.append((k, dict(index=len(self.calls) - 1, **self.calls[-1])))
-        cut = min((i for i in (self.held.find(s) for s in self.stops) if i >= 0), default=-1)
-        if cut >= 0:
-            text, self.held, self.stopped, self.finish = self.held[:cut], "", True, "stop"
+        cut = min(((i, len(s)) for s in self.stops if (i := self.held.find(s)) >= 0), default=None) if self.ntok >= self.min_tokens else None
+        if cut:
+            text, self.held, self.stopped, self.finish = self.held[:cut[0] + cut[1] * self.keep_stop], "", True, "stop"
         else:
             keep = 0 if final else len(self.held) if self.forced else max((len(s) - 1 for s in self.stops), default=0)
             text, self.held = self.held[:len(self.held) - keep], self.held[len(self.held) - keep:]
@@ -281,6 +284,8 @@ def sampling(body, srv, plen, chat=False):
     for k in UNSUPPORTED:
         if body.get(k) not in (None, False):
             raise ApiError(400, f"{k} is not supported", code="unsupported_parameter", param=k)
+    if body.get("include_stop_str_in_output") not in (None, True, False):
+        raise ApiError(400, "include_stop_str_in_output is a boolean", code="invalid_parameter", param="include_stop_str_in_output")
     if body.get("prompt_logprobs") is not None and body.get("stream"):
         raise ApiError(400, "prompt_logprobs is not streamed: send it without stream", code="unsupported_parameter", param="prompt_logprobs")
     structured, forced = response_format(body.get("response_format")), chat and forced_calls(body)
@@ -302,7 +307,7 @@ def sampling(body, srv, plen, chat=False):
     req = dict(temperature=body.get("temperature", 1.0), top_p=body.get("top_p"), top_k=body.get("top_k"), seed=body.get("seed"),
                max_tokens=srv.ctx if mt is None else mt, n=body.get("n"), logprobs=lp,
                structured=structured, **{k: body.get(k) for k in ("min_p", "repetition_penalty", "presence_penalty", "frequency_penalty", "logit_bias",
-                                                           "prompt_logprobs", "allowed_token_ids")})
+                                                           "prompt_logprobs", "allowed_token_ids", "min_tokens", "priority")})
     from .sampling import from_request
     try:
         req = checked("generate", req, srv)
@@ -629,7 +634,8 @@ class Handler(BaseHTTPRequestHandler):
                 if o.index in closed:
                     continue
                 c = chs.setdefault(o.index, Choice(s.tok, stops, dict(s.tok.turn, tools=body.get("tools")) if chat and s.tok.turn else None,
-                                                    body.get("parallel_tool_calls") is False, prompt, chat and forced_calls(body) is not None))
+                                                    body.get("parallel_tool_calls") is False, prompt, body.get("include_stop_str_in_output") is True,
+                                                    params.min_tokens, chat and forced_calls(body) is not None))
                 parts = c.feed(o.token_ids, final=o.finished, lps=o.logprobs)
                 if o.finished and not c.finish:
                     c.finish = "length" if o.finish_reason == "length" else "tool_calls" if c.calls else "stop"
@@ -1050,7 +1056,7 @@ def build(args):
         mo = api.Model([args.pack] + list(args.overlay or []), args.weights if media else args.weights[0],
                        drafter=args.weights[1] if len(args.weights) > 1 and not media else None,
                        device=args.device, store=args.store, B=args.max_running_requests or 8, numerics=args.numerics, act=args.act, index=args.index,
-                       kv=args.kv, pool_tokens=pool, config=dict(max_num_seqs=args.max_running_requests, max_model_len=args.context_length,
+                       kv=args.kv, pool_tokens=pool, config=dict(max_num_seqs=args.max_running_requests, max_model_len=args.context_length, max_num_batched_tokens=args.max_num_batched_tokens,
                                                kv_dtype=None if args.kv == "auto" else args.kv))
         if mo.type == "media":                   # the library tokenizes; the text model GGUF carries the template and the pieces
             return mo.runner, None, args.context_length or mo.backend.bucket["maxctx"]
@@ -1063,9 +1069,17 @@ def build(args):
         ctx = mo.cfg.max_model_len if mo.cfg else args.context_length or mo.backend.max_len   # clamped to the handle's limit
         return mo.runner, tok, ctx
     seqs = min(args.max_running_requests or be.max_seqs, be.max_seqs)
-    eng = registry.runner(be, Config(max_num_seqs=seqs, max_model_len=ctx, kv_dtype="f16" if args.kv == "auto" else args.kv, prefix_cache=getattr(be, "prefix_cache", True)),
+    eng = registry.runner(be, Config(max_num_seqs=seqs, max_model_len=ctx, kv_dtype="f16" if args.kv == "auto" else args.kv, prefix_cache=getattr(be, "prefix_cache", True),
+                                     **({"max_num_batched_tokens": args.max_num_batched_tokens} if args.max_num_batched_tokens is not None else {})),
                  eos_ids=tok.eos_ids)
     return eng, tok, ctx
+
+
+def positive(v):
+    """An integer flag that must be at least 1."""
+    if not v.isdigit() or int(v) < 1:
+        raise argparse.ArgumentTypeError(f"{v!r} is not an integer >= 1")
+    return int(v)
 
 
 def parser():
@@ -1074,6 +1088,7 @@ def parser():
     ap.add_argument("--port", type=int, default=30000)
     ap.add_argument("--context-length", type=int)
     ap.add_argument("--max-running-requests", type=int)
+    ap.add_argument("--max-num-batched-tokens", type=positive, help="tokens one engine step runs at most (prefill chunks and decodes; default 2048)")
     ap.add_argument("--served-model-name")
     ap.add_argument("--api-key", default=os.environ.get("GOETHE_ENGINE_API_KEY"))
     ap.add_argument("--pack", metavar="FILE", help="signed kernel pack (.gcpack, signature in FILE.sig)")

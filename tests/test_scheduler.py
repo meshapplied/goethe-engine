@@ -65,10 +65,12 @@ def test_stop_rules_finish_inside_the_step():
     eng.add_request("b", prompt(6), P(max_tokens=8, stop_sequences=((t[1], t[2]),)))
     eng.add_request("c", prompt(6), P(max_tokens=8, stop_token_ids=(t[0],)))
     eng.add_request("d", prompt(6), P(max_tokens=8, ignore_eos=True))
+    eng.add_request("e", prompt(6), P(max_tokens=8, ignore_eos=True, min_tokens=4, stop_sequences=((t[0], t[1]),)))   # not before 4 tokens
     out = {x.rid: x for x in run(eng) if x.finished}
     assert out["a"].finish_reason == "stop" and out["a"].stats["completion_tokens"] == 3
     assert out["b"].stats["completion_tokens"] == 3 and out["c"].stats["completion_tokens"] == 1
     assert out["d"].finish_reason == "length" and out["d"].stats["completion_tokens"] == 8
+    assert out["e"].stats["completion_tokens"] >= 4
 
 
 def test_preemption_resume_gives_identical_tokens_and_no_leak():
