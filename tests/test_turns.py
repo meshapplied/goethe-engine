@@ -167,3 +167,17 @@ def test_xml_call_values_are_typed_by_the_request_s_tool_schema(tmp_path):
     for ts in (bad(parameters="x"), bad(parameters=dict(properties=["a"])), bad(parameters=dict(properties=dict(zip="string"))),
                ["x"], [dict(function="x")], "x"):                         # malformed schemas read as none and never raise
         assert read(ts) == [{"zip": 123, "count": 123}]
+
+
+def test_a_reasoning_effort_the_template_refuses_is_named(tmp_path):
+    """Qwen4 refuses an effort outside its list: the error names reasoning_effort (not the prompt); an effort it lists renders, and a
+    refusal that does not depend on the effort names no parameter."""
+    from goethe_engine.errors import InvalidParameter
+    tok, user = tokenizer(str(tmp_path / "tok"), "qwen4"), [dict(role="user", content="hi")]
+    with pytest.raises(InvalidParameter, match="reasoning_effort 'medium'") as e:
+        tok.chat(user, reasoning_effort="medium")
+    assert e.value.param == "reasoning_effort"
+    assert tok.chat(user, reasoning_effort="low")
+    with pytest.raises(ValueError, match="refused the request") as e:
+        tok.chat([dict(role="robot", content="hi")], reasoning_effort="low")
+    assert getattr(e.value, "param", None) is None
