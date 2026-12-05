@@ -30,7 +30,7 @@ extern "C" {
 #endif
 
 #define GC_ABI_MAJOR 1
-#define GC_ABI_MINOR 6
+#define GC_ABI_MINOR 7
 #define GC_ABI_VERSION ((GC_ABI_MAJOR << 16) | GC_ABI_MINOR)
 
 #if defined(__GNUC__)
@@ -83,7 +83,7 @@ GC_API uint32_t gc_abi_version(void);
 GC_API int gc_open(const gc_open_params *p, gc_handle **out);
 
 /* gc_layout.kv_dtype: an open enum, values appended and never reinterpreted; the engine refuses a value it does not know */
-enum { GC_KV_F16 = 0, GC_KV_FP8 = 1 };
+enum { GC_KV_F16 = 0, GC_KV_FP8 = 1, GC_KV_FP4_E4M3_B16 = 2 /* 1.7: fp4 values, an e4m3 scale per 16 (4.5 bits a value) */ };
 
 /* gc_layout.flags */
 enum {

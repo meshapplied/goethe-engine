@@ -64,7 +64,7 @@ Exit 1: pack or flag refused, or `--pack`/`--weights` missing without `--ref`.
   spec cell stands in where the pack has no pack check record), `--tokenizer DIR`, `--instruction TEXT` (media models), `--device N`
 - `--host H`, `--port P`, `--api-key K`, `--served-model-name S`, `--context-length N`, `--max-running-requests N`,
   `--max-num-batched-tokens N` (tokens one engine step runs at most, prefill chunks and decodes; default 2048)
-- `--numerics TIER` (below), `--act auto|a8|a16`, `--kv auto|f16|fp8`
+- `--numerics TIER` (below), `--act auto|a8|a16`, `--kv auto|f16|fp8|fp4_e4m3_b16`
 - `--kv-pool-tokens N`: the KV pool holds N tokens instead of filling the device's free memory; needs a `--context-length` of at most
   N (one request at the served context), refused when it does not fit the free memory or the pack keeps no paged pool
 - `--ref`, `--ref-type decoder|embedding|encoder-decoder`
@@ -197,7 +197,8 @@ cache), `ring` (the last `rows` positions), `request` (per sequence) or `global`
 (`{kv_heads, head_dim, window, scale}`) on the K + V rows, which name each attention layer once; an unknown addressing or residency is
 refused. A minor 5 template's `kv_groups` read as such rows. An open refuses when the host has less memory available than the host rows
 need or the runtime holds more; pack check proves the KV pool and per-sequence state within what the rows price and splits a chunked
-prefill inside each compressed row and across each ring. The builder reads what a build can read: structure from the model files, weight
+prefill inside each compressed row and across each ring. From minor 7 a bucket's `kv` may be `fp4_e4m3_b16` and must name its attn
+rows' format (`f16` covers f16 and bf16 rows). The builder reads what a build can read: structure from the model files, weight
 sizes and sha256, `cuda` from `nvcc`; `step_us` and the hw record hash only from `measured`. It writes through `pack.write` and prints `{"manifest_sha256", "out", "variants", "buckets"}`.
 Exit 1: a library not built, a manifest `pack.write` refuses, no `nvcc`.
 

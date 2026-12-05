@@ -17,7 +17,7 @@ from .pack_backend import caps_of_bucket, numerics_of
 from .spec import rounds_off
 
 ABI_MAJOR, ABI_MINOR = 1, 0   # 1.1 adds state_pages, 1.2 embed/seq2seq, 1.3 device sample/bitmask/async/flat, 1.4 per-item accept, 1.5 edits,
-# 1.6 image rows and rope positions
+# 1.6 image rows and rope positions, 1.7 GC_KV_FP4_E4M3_B16
 OK, E_DEVICE, E_CAPACITY = 0, -4, -7
 OPEN_SPEC, OPEN_NO_CHECK = 1, 2
 L_PAGED, L_DEVICE_ARGMAX, L_SPEC, L_BOUNDED = 1, 2, 4, 8
@@ -28,15 +28,15 @@ DEVICE_PARAMS = ((1 << 10, ("min_p",)), (1 << 11, ("repetition_penalty", "presen
                  (1 << 13, ("logprobs",)))   # 1.5 layout bit -> the sampling parameters a token row applies on the device
 LOGPROBS_MAX = 20
 S_HOST_LOGITS, S_FLAT = 1, 4
-KV_DTYPE = {0: "f16", 1: "fp8"}
+KV_DTYPE = {0: "f16", 1: "fp8", 2: "fp4_e4m3_b16"}
 
 
-def declared(lo, loaded, paged, host=0):
+def declared(lo, loaded, paged, host=0, minor=0):
     """The runtime's layout agrees with what its open buckets declare, else refused: the targets' spec_caps.paged_kv and the K + V rows
     of their state (kv_groups, or state_groups' attn rows: the attention layer count, the heads and head dim), and host bytes within
     the host the open buckets declare. Before minor 6 a KV dtype this engine knows (never read as another) and one row's element size;
     from minor 6 the rows' formats are the pack's and gc.h's dtype is not read: the paged device rows of every open bucket (drafters
-    too, pack.pool_price) cover kv_bytes. O(rows)."""
+    too, pack.pool_price) cover kv_bytes; from minor 7 a bucket's kv label is the dtype the runtime reports. O(rows)."""
     bs = [b for b in loaded if b["role"] == "target"]
     six = any("state_groups" in b for b in bs)
     P.need(six or lo.kv_dtype in KV_DTYPE, f"the runtime's KV dtype {lo.kv_dtype} is not one this engine knows {KV_DTYPE} (refused)")
@@ -45,6 +45,8 @@ def declared(lo, loaded, paged, host=0):
         sc = b.get("spec_caps") or {}
         P.need(sc.get("paged_kv", paged) == paged, f"bucket {b['id']} declares paged_kv {sc.get('paged_kv')}; its runtime's KV is "
                f"{'' if paged else 'not '}paged (refused)")
+        P.need(minor < 7 or b.get("kv") not in P.KV_AXIS or KV_DTYPE.get(lo.kv_dtype) == b["kv"],
+               f"bucket {b['id']} declares kv {b.get('kv')}; its runtime reports KV dtype {KV_DTYPE.get(lo.kv_dtype, lo.kv_dtype)} (refused)")
         if "kv_groups" not in b and "state_groups" not in b:
             continue
         gs = [g for g in P.state_groups(b) if g.get("attn")]
@@ -55,8 +57,9 @@ def declared(lo, loaded, paged, host=0):
             P.need(not gs or (lo.kv_heads, lo.head_dim) in heads, f"bucket {b['id']}: its attn rows' (kv_heads, head_dim) {sorted(heads)} "
                    f"do not include its runtime's {(lo.kv_heads, lo.head_dim)} (refused)")
             continue
-        got = (lo.kv_heads, lo.head_dim, P.KV_BYTES[KV_DTYPE[lo.kv_dtype]])
-        want = [(g["attn"]["kv_heads"], g["attn"]["head_dim"], P.KV_BYTES.get(g["format"])) for g in gs]
+        size = lambda f: P.KV_BYTES.get(f, f)   # a format this engine does not size compares by name
+        got = (lo.kv_heads, lo.head_dim, size(KV_DTYPE[lo.kv_dtype]))
+        want = [(g["attn"]["kv_heads"], g["attn"]["head_dim"], size(g["format"])) for g in gs]
         P.need(len(gs) != 1 or want[0] == got, f"bucket {b['id']}: its kv group (kv_heads, head_dim, element bytes) {want[0]} is not "
                f"its runtime's {got} (refused)")
     if six:
@@ -438,7 +441,7 @@ class GcBackend:
         self.paged = bool(lo.flags & L_PAGED)
         self.state_pages = lo.state_pages   # snapshot pages: ids num_blocks ..., only copy_blocks addresses them
         self.bounded = bool(lo.flags & L_BOUNDED)   # window ring or recurrent state in the sequence's slot: a prefix is not shareable by block
-        declared(lo, self.loaded, self.paged, hb)
+        declared(lo, self.loaded, self.paged, hb, P.semver(m["abi"])[1])
         restore = (b.get("spec_caps") or {}).get("state_restore") is True   # a pair whose pack declares snapshot restore keeps a prefix cache
         self.prefix_cache = (not self.spec or restore) and ((self.paged and not self.bounded) or self.state_pages > 0)
         self.vocab_size, self.max_seqs, self.max_len, self.feat_width = lo.vocab, lo.max_seqs, lo.max_ctx, lo.feat_width

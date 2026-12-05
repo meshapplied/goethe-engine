@@ -74,7 +74,7 @@ def test_every_numerics_tier_is_documented_and_each_flag_value_is_real():
         assert f"`{name}`" in tiers, name
     assert numerics_kw.DEFAULT == "invariant" and "default `invariant`" in tiers
     assert set(choices(serve.parser(), "numerics")) == set(numerics_kw.CHOICES)
-    for dest, vals in (("act", "auto|a8|a16"), ("kv", "auto|f16|fp8"), ("ref_type", "decoder|embedding|encoder-decoder")):
+    for dest, vals in (("act", "auto|a8|a16"), ("kv", "auto|f16|fp8|fp4_e4m3_b16"), ("ref_type", "decoder|embedding|encoder-decoder")):
         assert "|".join(choices(serve.parser(), dest)) == vals and vals in sections()["serve"], dest
 
 
