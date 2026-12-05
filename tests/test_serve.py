@@ -237,7 +237,8 @@ def test_prompt_logprobs_and_allowed_token_ids(srv):
     st, j = call(base, "/v1/completions", dict(prompt="hello", max_tokens=8, temperature=1.0, seed=3, allowed_token_ids=list(b"ab")))
     assert st == 200 and set(j["choices"][0]["text"]) <= set("ab") and "prompt_logprobs" not in j, j
     assert call(base, "/v1/completions", dict(prompt="h", max_tokens=1, prompt_logprobs=0))[1]["prompt_logprobs"] == [None]   # one token: none scored
-    for body, param in ((dict(prompt_logprobs=1, stream=True), "prompt_logprobs"), (dict(allowed_token_ids=[999]), "allowed_token_ids")):
+    for body, param in ((dict(prompt_logprobs=1, stream=True), "prompt_logprobs"), (dict(allowed_token_ids=[999]), "allowed_token_ids"),
+                        (dict(allowed_token_ids=[]), "allowed_token_ids")):   # empty: refused, never read as every id
         st, r = call(base, "/v1/completions", dict(dict(prompt="hi", max_tokens=2), **body))
         assert st == 400 and r["error"]["param"] == param, (body, r)
 
