@@ -227,22 +227,25 @@ def test_parameter_refusals_have_one_shape(srv):
         assert e["code"] in codes
 
 
-def test_response_format_is_refused_where_the_prompt_opens_reasoning(srv, monkeypatch):
-    """A template that ends the prompt inside a reasoning block would put the constrained JSON there (content empty, finish stop):
-    response_format and a forced tool_choice are refused there, served where the prompt opens none."""
+def test_response_format_starts_after_a_reasoning_block_the_prompt_opened(srv, monkeypatch):
+    """A template that ends the prompt inside a reasoning block (Qwen4 by default) gets its JSON after the block closes; a template that
+    opens none gets it from the first token. Either way response_format's content is the schema's JSON and a forced tool_choice's
+    answer is its call."""
     pytest.importorskip("xgrammar")
     from goethe_engine.tokenizer import ByteTokenizer
     base, s = srv
-    msg = dict(messages=[{"role": "user", "content": "hi"}], max_tokens=4)
-    tool = dict(type="function", function=dict(name="f", parameters={"type": "object"}))
+    msg = dict(messages=[{"role": "user", "content": "hi"}], max_tokens=80, seed=0,
+               logit_bias={"2": 100, **{str(ord(c)): -100 for c in " \t\r\n"}})   # the close marker at once (then masked out)
+    tool = dict(type="function", function=dict(name="f", parameters=dict(type="object", properties={}, additionalProperties=False)))
     monkeypatch.setattr(s.tok, "turn", dict(parts={1: ("reasoning", 2)}))
-    for k, body in (("response_format", dict(msg, response_format=dict(type="json_object"))),
-                    ("tool_choice", dict(msg, tools=[tool], tool_choice="required"))):
-        for opened, want in ((True, 400), (False, 200)):
+    for body, ok in ((dict(msg, response_format=dict(type="json_object")),
+                      lambda c: c["finish_reason"] == "stop" and isinstance(json.loads(c["message"]["content"]), dict)),
+                     (dict(msg, tools=[tool], tool_choice="required", parallel_tool_calls=False),
+                      lambda c: c["finish_reason"] == "tool_calls" and [t["function"]["name"] for t in c["message"]["tool_calls"]] == ["f"])):
+        for opened in (True, False):
             monkeypatch.setattr(s.tok, "chat", lambda ms, tools=None, opened=opened, **kw: ByteTokenizer().chat(ms) + [1] * opened)
-            st, r = call(base, "/v1/chat/completions", body)
-            assert st == want, (k, opened, r)
-            assert opened is False or (r["error"]["code"], r["error"]["param"]) == ("unsupported_parameter", k)
+            st, j = call(base, "/v1/chat/completions", body)
+            assert st == 200 and ok(j["choices"][0]), (opened, j)
 
 
 def test_the_grammar_compiler_builds_while_the_server_lock_is_held(srv, monkeypatch):

@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 import uuid
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import numerics_kw as NK, pack as P_
@@ -538,11 +539,8 @@ class Handler(BaseHTTPRequestHandler):
         s = self.srv
         prompt = self._prompt(body, chat)
         params, stops = sampling(body, s, len(prompt), chat), parse_stop(body.get("stop"))
-        if params.grammar and chat and s.tok.turn and Turn(s.tok, s.tok.turn, prompt).kind is not None:
-            k = "tool_choice" if forced_calls(body) else "response_format"
-            raise ApiError(400, f"{k}: this model's template opens a reasoning block in the prompt, so the constrained output would land "
-                           f"in it; send the request with reasoning off (reasoning_effort, if the template reads it) or without {k}",
-                           code="unsupported_parameter", param=k)
+        if params.grammar and chat and s.tok.turn and (t := Turn(s.tok, s.tok.turn, prompt)).kind is not None:
+            params = replace(params, grammar_after=t.close)   # the prompt opened a reasoning block: the output is constrained after it
         stream = bool(body.get("stream"))
         rid, q = s.submit(prompt, params)
         w = (fmt or ChatOut)(self, body, chat, len(prompt))
