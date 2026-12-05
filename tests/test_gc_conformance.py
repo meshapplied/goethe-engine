@@ -7,6 +7,7 @@ the mock libgck by default. Against real packs (on a GPU box):
 against the closed-form oracle of conftest.py."""
 import os
 import random
+from dataclasses import replace
 
 import pytest
 
@@ -234,7 +235,7 @@ def test_abi_1_0_struct_sizes_still_load(make, tmp_path, key, mocklib):
     import ctypes as C
     from goethe_engine import gc_c
     be = make()
-    assert be.L.gc_abi_version() == (1 << 16 | 4) and be.state_pages == 0
+    assert be.L.gc_abi_version() == (1 << 16 | 5) and be.state_pages == 0
 
     class Open10(C.Structure):
         _fields_ = gc_c.OpenParams._fields_[:-1]
@@ -306,6 +307,44 @@ def test_device_sample_matches_cpu_bit_for_bit(tmp_path, key, mocklib, mocklib12
     finally:
         be12.close()
         be13.close()
+
+
+def test_device_edits_match_the_host_sampler(make, monkeypatch):
+    """gc.h 1.5: min_p, the penalties, logit bias, allowed ids (the bitmask) and logprobs applied on the device give the host sampler's
+    tokens and logprobs (float32), greedy and seeded, in one batch; a device that edits off the host's contract changes them."""
+    be = make()
+    if not be.device_params:
+        pytest.skip("the runtime applies no sampling parameter on the device")
+    cases = [SamplingParams(logit_bias=((5, 3.0),), repetition_penalty=1.3, logprobs=3),
+             SamplingParams(temperature=1.0, seed=7, min_p=0.2, presence_penalty=0.5, frequency_penalty=0.3, logprobs=2),
+             SamplingParams(temperature=0.8, seed=3, top_k=10, allowed_token_ids=(3, 5, 7, 9, 11), logit_bias=((7, -2.0),)),
+             SamplingParams(temperature=1.2, seed=11, top_p=0.9, min_p=0.05, repetition_penalty=0.8, logit_bias=((2, 1.5), (9, -1.0))),
+             SamplingParams(frequency_penalty=-0.4, logprobs=0)]
+    ps = prompts(be, 2 * len(cases))
+
+    def run(dev):
+        saved = be.device_params, be.device_bitmask
+        be.device_params, be.device_bitmask = (saved if dev else (frozenset(), False))
+        try:
+            eng, got = Engine(be, Config(max_num_seqs=len(ps), max_model_len=min(be.max_len, 200))), {}
+            for i, p in enumerate(ps):
+                eng.add_request(i, p, replace(cases[i % len(cases)], max_tokens=12))
+            while eng.has_work():
+                for o in eng.step():
+                    t, lp = got.setdefault(o.rid, ([], []))
+                    t += o.token_ids
+                    lp += o.logprobs or []
+            eng.check()
+            return got
+        finally:
+            be.device_params, be.device_bitmask = saved
+    host, dev = run(False), run(True)
+    for i in host:
+        (ht, hl), (dt, dl) = host[i], dev[i]
+        assert dt == ht and [[t for t, _ in x[1]] for x in dl] == [[t for t, _ in x[1]] for x in hl], (i, cases[i % len(cases)])
+        assert all(abs(a - b) < 1e-5 for x, y in zip(dl, hl) for a, b in zip([x[0]] + [v for _, v in x[1]], [y[0]] + [v for _, v in y[1]]))
+    monkeypatch.setenv("GCK_MOCK_EDIT_SKEW", "1")
+    assert run(True) != dev and run(False) == host
 
 
 @pytest.mark.skipif(bool(REAL), reason="mock ABI 1.3 device bitmask parity")

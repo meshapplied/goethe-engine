@@ -144,7 +144,9 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
     a restored turn, after another conversation ran on the handle, as a cold one (greedy and each seed), and fails when that turn hit no
     snapshot. At invariant numerics, on every such handle (a target alone, each batch width, each pair) that keeps a prefix cache, a
     request that hits a cached prefix of whole blocks continues as the same request cold, greedy and each seed, at B=1 and at B =
-    min(8, lanes) sharing that prefix. Each acceptance rule the handle serves per request (backend.accepts, its default first; one where its runtime predates gc ABI
+    min(8, lanes) sharing that prefix. A target alone whose runtime applies sampling parameters on the device (gc.h 1.5: min_p, the
+    penalties, logit bias, logprobs; allowed ids by its bitmask) samples with them, greedy and seeded in one batch, the tokens the host
+    sampler samples from its logits, with logprobs within EDIT_TOL. Each acceptance rule the handle serves per request (backend.accepts, its default first; one where its runtime predates gc ABI
     1.4) is checked on that one handle. Rejection samples from the target's distribution rather than its transcript, so its sampled
     rounds are checked for staying in vocabulary and for live, non-degenerate sampling instead of an exact seeded match, and its sampled tokens 2 and 3 (the first the pair verifies: token 1 is the target's own) over `draws` seeds are
     tested against the target alone's over as many other seeds by a two-sample chi-square (refused below p 0.01; chi2 records N and p per
@@ -252,6 +254,13 @@ def _check_transcribe(model, n):
     return dict(arch=arch, pairs=[], targets=targets, failures=failures, proved={}, **({} if failures else {"sampled": targets}))
 
 
+EDITS = (dict(logit_bias=((5, 3.0),), repetition_penalty=1.3, logprobs=3),   # the device-edits proof's requests (temperature, seed and
+          dict(temperature=1.0, seed=7, min_p=0.2, presence_penalty=0.5, frequency_penalty=0.3, logprobs=2),   # top-k/p with them)
+          dict(temperature=0.8, seed=3, top_k=10, allowed_token_ids=(3, 5, 7, 9, 11), logit_bias=((7, -2.0),)),
+          dict(temperature=1.2, seed=11, top_p=0.9, min_p=0.05, repetition_penalty=0.8, logit_bias=((2, 1.5), (9, -1.0))))
+EDIT_TOL = 1e-3   # logprobs on a device (float32 log-softmax) against the host's float64 ones
+
+
 def _check(model, drafter, n, draws, cells):
     pairs, targets, failures, arch, chi2, ttft, decode, prefix, spec = [], [], [], None, {}, {}, {}, {}, {}
     proof, chunked, by = {}, {}, {}   # bucket id -> {invariant_over value: passed}; -> (prompt, {split: its continuation}); -> bucket
@@ -291,6 +300,35 @@ def _check(model, drafter, n, draws, cells):
         new = lambda: (lambda i: [1 + i % v, 1 + i // v % v] + [1 + (i * 7 + j * 13) % v for j in range(k - 2)])(next(c))
         one = lanes * min(first_tokens(mo, [new()])[0] for _ in range(TTFT_REPS))
         return one, min(first_tokens(mo, [new() for _ in range(lanes)])[0] for _ in range(TTFT_REPS))
+    def edits(mo, bid):   # gc.h 1.5: requests with the parameters the handle applies on the device sample as the host sampler does
+        be = mo.backend
+        if not getattr(be, "device_params", None):
+            return
+        saved = be.device_params, be.device_bitmask
+        be.device_params, be.device_bitmask = frozenset(), False   # a runner made now samples them on the host
+        try:
+            host = mo.with_config(None)
+        finally:
+            be.device_params, be.device_bitmask = saved
+        def go(m):
+            r, out = m.runner, {}
+            for i, e in enumerate(EDITS):
+                r.add_request(i, list(range(1, 9)), replace(m.sampling(max_tokens=n), **e))
+            while r.has_work():
+                for o in r.step():
+                    if o.finish_reason == "error":
+                        raise RuntimeError(f"request {o.rid}: {o.error or 'error'}")
+                    t, lp = out.setdefault(o.rid, ([], []))
+                    t += o.token_ids
+                    lp += [(x, [i for i, _ in top], [v for _, v in top]) for x, top in o.logprobs or []]
+            return [out.get(i, ([], [])) for i in range(len(EDITS))]
+        try:
+            for e, (dt, dl), (ht, hl) in zip(EDITS, go(mo.with_config(None)), go(host)):
+                close = all(d[1] == h[1] and all(abs(a - b) <= EDIT_TOL for a, b in zip([d[0]] + d[2], [h[0]] + h[2])) for d, h in zip(dl, hl))
+                if dt != ht or len(dl) != len(hl) or not close:
+                    failures.append(f"{bid}: sampling parameters applied on the device differ from the host sampler's ({e})")
+        except RuntimeError as e:
+            failures.append(f"{bid}: a request with sampling parameters applied on the device fails: {e}")
     def share(mo, bid, lanes):   # the shared-prefix cell of a handle with a prefix cache: lanes prompts behind one cached prefix in one
         if not cells or not mo.runner.cfg.prefix_cache:   # step, against the same prompts on a fresh runner without the cache, TTFT_REPS each
             return
@@ -503,6 +541,7 @@ def _check(model, drafter, n, draws, cells):
                 arch, ref_id = arch or b["requires"]["arch"], b["id"]
                 by.update((x["id"], x) for x in m["buckets"])
                 ref = runs(mo, list(range(1, 9)))
+                edits(mo, ref_id)
                 want, paired = P.wanted(numerics, single=False), {s["target"] for s in m.get("spec", [])}
                 wide = [x for x in m["buckets"] if x["role"] == "target" and x.get("batch") and x["sku"] == b["sku"] and x["id"] not in paired and want(x)]
                 # each sequence of every batch below alone (item i of batch_items is the same for every width)
