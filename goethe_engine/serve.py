@@ -525,7 +525,7 @@ class Handler(BaseHTTPRequestHandler):
         except (KeyError, AttributeError, TypeError) as e:
             raise ApiError(400, f"bad request: {e}", code="invalid_request")
         except ValueError as e:
-            raise ApiError(400, str(e), code="invalid_parameter", param="prompt")
+            raise ApiError(400, str(e), code="invalid_parameter", param=getattr(e, "param", None) or ("messages" if chat else "prompt"))
         raise ApiError(400, "prompt must be a string, a one-element list of one, or a list of token ids", code="invalid_parameter", param="prompt")
 
     def _complete(self, body, chat, fmt=None):

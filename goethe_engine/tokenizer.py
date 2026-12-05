@@ -6,6 +6,8 @@ import os
 import re
 import secrets
 
+from .errors import InvalidParameter
+
 # Turn formats, one row per model family, each read from the family's own chat template (tests/turns.json names repo and revision):
 # opening marker -> (part, closing marker; None: until the next marker), the call's arguments key, and where a call is not a JSON object
 # {name, arguments key} (or a list of them) its form, a regex with groups name and args (a JSON object) or a reader of the part's text;
@@ -204,6 +206,15 @@ class HFTokenizer:
         try:
             r = self.t.apply_chat_template(ms, tools=tools, add_generation_prompt=True, tokenize=not data, **kw)
         except TemplateError as e:
+            if "reasoning_effort" in kw:   # the template refuses only that value when it renders without it
+                try:
+                    self.t.apply_chat_template(ms, tools=tools, add_generation_prompt=True, tokenize=False,
+                                               **{k: v for k, v in kw.items() if k != "reasoning_effort"})
+                except TemplateError:
+                    pass
+                else:
+                    raise InvalidParameter(f"reasoning_effort {kw['reasoning_effort']!r} is refused by the chat template: {e}",
+                                           "reasoning_effort")
             raise ValueError(f"the chat template refused the request: {e}")
         if not data:
             return list(r["input_ids"] if hasattr(r, "keys") else r)   # transformers 5 returns a mapping
