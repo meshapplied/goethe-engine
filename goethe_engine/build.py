@@ -300,14 +300,18 @@ def _check(model, drafter, n, draws, cells):
         new = lambda: (lambda i: [1 + i % v, 1 + i // v % v] + [1 + (i * 7 + j * 13) % v for j in range(k - 2)])(next(c))
         one = lanes * min(first_tokens(mo, [new()])[0] for _ in range(TTFT_REPS))
         return one, min(first_tokens(mo, [new() for _ in range(lanes)])[0] for _ in range(TTFT_REPS))
-    def memory(mo, bid):   # minor 6: the KV pool holds no more than kv_groups price (host_bytes: refused at open, gc_c.declared)
+    def memory(mo, bid):   # minor 6: the runtime's KV pool and per-sequence state within what state_groups price (host: refused at open)
         be, lo = mo.backend, getattr(mo.backend, "layout", None)
         if lo is None or P.semver(be.m["abi"])[1] < 6:
             return
-        per = sum(g["bytes_per_token"] for gs in {x["variant"]: x.get("kv_groups") or [] for x in be.loaded}.values() for g in gs)
-        if per and lo.kv_bytes > per * lo.num_blocks * lo.block_size:
-            failures.append(f"{bid}: the runtime's KV pool is {lo.kv_bytes} bytes, kv_groups price its {lo.num_blocks * lo.block_size} "
-                            f"tokens at {per * lo.num_blocks * lo.block_size} (a cache the groups leave out, e.g. an index cache)")
+        dev = [P.state_bytes(x, "device") for x in {x["variant"]: x for x in be.loaded}.values()]
+        tok, per = lo.num_blocks * lo.block_size, sum(d["per_token"] for d in dev)
+        if lo.kv_bytes > per * tok:
+            failures.append(f"{bid}: the runtime's KV pool is {lo.kv_bytes} bytes, state_groups price its {tok} tokens at {per * tok} "
+                            "(a paged state the groups leave out)")
+        if lo.state_bytes > sum(d["per_request"] for d in dev):
+            failures.append(f"{bid}: the runtime keeps {lo.state_bytes} bytes of state per sequence, state_groups price "
+                            f"{sum(d['per_request'] for d in dev)} (a request or ring state the groups leave out)")
     def edits(mo, bid):   # gc.h 1.5: requests with the parameters the handle applies on the device sample as the host sampler does
         be = mo.backend
         if not getattr(be, "device_params", None):
@@ -442,11 +446,14 @@ def _check(model, drafter, n, draws, cells):
         except RuntimeError as e:
             return t2, e
     def chunk(mo, bid, long):   # long prefilled in 16-token chunks, split before its last token and at its last block boundary on this
-        if bid in chunked:      # handle, each compared with the target alone's whole one below
+        if bid in chunked:      # handle, and per state row: inside a compressed row, across a ring; each compared with the target alone's whole one below
             return
         n, bs, outs, ks = len(long), mo.backend.geometry.block_size, {}, set()
-        for split, k in (("in 16-token chunks", 16), ("split before its last token", n - 1), ("split at its last block boundary", (n - 1) // bs * bs)):
-            if not 0 < k < n or k in ks:   # a token budget of k prefills chunks of k, k, ...: the last two make one split each
+        rows = [(f"in chunks of {g['ratio'] + 1}, inside a row of state group {g['name']}", g["ratio"] + 1) for g in P.state_groups(by[bid])
+                if g.get("ratio", 1) > 1] + [(f"in chunks of {min(g['rows'] + 1, n - 1)}, across the ring of state group {g['name']}", min(g["rows"] + 1, n - 1))
+                                             for g in P.state_groups(by[bid]) if g["addressing"] == "ring"]   # ponytail: a ring longer than the prompt is split, not wrapped
+        for split, k in (("in 16-token chunks", 16), ("split before its last token", n - 1), ("split at its last block boundary", (n - 1) // bs * bs), *rows):
+            if not 0 < k < n or k in ks and "state group" not in split:   # a budget of k prefills chunks of k, k, ...; a row's split runs by name
                 continue
             ks.add(k)
             try:
@@ -704,6 +711,10 @@ def _check(model, drafter, n, draws, cells):
             miss.append(f"spec_caps.max_beam {sc['max_beam']}")
         if ck == "block" or ck == "turn" and "restore" not in got:   # the engine saves state at a turn's end only
             miss.append(f"spec_caps.checkpoints {ck}")
+        if "chunk" in b.get("invariant_over", ()) and "state_groups" in b:   # minor 6: each row's chunk split ran (restore: checkpoints above)
+            ran = chunked.get(bid, ((), {}))[1]
+            miss += [f"state group {g['name']}" for g in b["state_groups"] if g["addressing"] != "global"
+                     and not any(x.endswith(f"state group {g['name']}") for x in ran) and (g.get("ratio", 1) > 1 or g["addressing"] == "ring")]
         if miss:
             failures.append(f"{bid}: declares {', '.join(miss)}, which no pack check proof ran for on this device")
     P.need(targets, "this device serves none of the pack's target buckets: nothing to check")

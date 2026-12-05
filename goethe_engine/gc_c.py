@@ -33,22 +33,25 @@ KV_DTYPE = {0: "f16", 1: "fp8"}
 
 def declared(lo, bs, paged, host=0):
     """The runtime's layout agrees with what its buckets declare, else refused: a KV dtype this engine knows (never read as another),
-    spec_caps.paged_kv, kv_groups (the attention layer count; one K + V group: its heads, head dim and element size), and host bytes
-    within the host the open buckets declare. O(groups)."""
+    spec_caps.paged_kv, the K + V rows of its state (kv_groups, or state_groups' attn rows: the attention layer count; one row: its
+    heads, head dim and element size), and host bytes within the host the open buckets declare. O(rows)."""
     P.need(lo.kv_dtype in KV_DTYPE, f"the runtime's KV dtype {lo.kv_dtype} is not one this engine knows {KV_DTYPE} (refused)")
     P.need(lo.host_bytes <= host, f"the runtime holds {lo.host_bytes} host bytes, its buckets declare {host} (refused)")
     for b in bs:
-        sc, gs = b.get("spec_caps") or {}, b.get("kv_groups")
+        sc = b.get("spec_caps") or {}
         P.need(sc.get("paged_kv", paged) == paged, f"bucket {b['id']} declares paged_kv {sc.get('paged_kv')}; its runtime's KV is "
                f"{'' if paged else 'not '}paged (refused)")
-        if gs is None:
+        if "kv_groups" not in b and "state_groups" not in b:
             continue
-        gs = [g for g in gs if P.kv_kind(g) == "kv"]   # an index group's layers are kv layers too
+        gs = [g for g in P.state_groups(b) if g.get("attn")]
         n = sum(len(g["layers"]) for g in gs)
         P.need(n == lo.layers, f"bucket {b['id']}: kv_groups name {n} attention layers, its runtime has {lo.layers} (refused)")
-        got, want = (lo.kv_heads, lo.head_dim, P.KV_BYTES[KV_DTYPE[lo.kv_dtype]]), [(g["kv_heads"], g["head_dim"], P.KV_BYTES.get(g["dtype"])) for g in gs]
+        got = (lo.kv_heads, lo.head_dim, P.KV_BYTES[KV_DTYPE[lo.kv_dtype]])
+        want = [(g["attn"]["kv_heads"], g["attn"]["head_dim"], P.KV_BYTES.get(g["format"])) for g in gs]
         P.need(len(gs) != 1 or want[0] == got, f"bucket {b['id']}: its kv group (kv_heads, head_dim, element bytes) {want[0]} is not "
                f"its runtime's {got} (refused)")
+
+
 P_ = C.POINTER
 _P_I32, _P_U32, _P_U64, _P_F32 = P_(C.c_int32), P_(C.c_uint32), P_(C.c_uint64), P_(C.c_float)
 _I32 = "i" if array.array("i").itemsize == 4 else "l"

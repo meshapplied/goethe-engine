@@ -305,6 +305,7 @@ GC_API int gc_layout_get(gc_handle *h, gc_layout *o) {
   /* the toy kv group's K + V (4 B a token), plus an index cache's 1 B a token when GCK_MOCK_INDEX is set */
   l.kv_bytes = (uint64_t)l.num_blocks * l.block_size * (getenv("GCK_MOCK_INDEX") ? 5 : 4);
   l.host_bytes = getenv("GCK_MOCK_HOST_BYTES") ? strtoull(getenv("GCK_MOCK_HOST_BYTES"), NULL, 10) : 0;
+  if (getenv("GCK_MOCK_STATE_BYTES")) l.state_bytes = strtoull(getenv("GCK_MOCK_STATE_BYTES"), NULL, 10);
   uint32_t n = o->size < sizeof l ? o->size : sizeof l;
   memcpy(o, &l, n);
   o->size = n;

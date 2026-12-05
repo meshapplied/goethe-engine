@@ -141,18 +141,21 @@ def toy_pack(d, key, lib, *, spec=False, runtime="gc-c", abi="3.0.0", arch="sm_1
     return pack, w, dw
 
 
-KV1 = [dict(layers=[0], kv_heads=1, head_dim=1, dtype="f16", scale="none", window=0, ring_rows=0, bytes_per_token=4, kind="kv",
-           compress_ratio=1)]   # the mock's KV
-INDEX1 = dict(KV1[0], kind="index", head_dim=4, dtype="fp8", compress_ratio=4, bytes_per_token=1)   # its index cache (GCK_MOCK_INDEX)
+KV1 = [dict(layers=[0], kv_heads=1, head_dim=1, dtype="f16", scale="none", window=0, ring_rows=0, bytes_per_token=4)]   # the mock's KV
+STATE1 = [dict(name="kv", addressing="paged", residency="device", format="f16", layers=[0], bytes=4, ratio=1,
+               attn=dict(kv_heads=1, head_dim=1, window=0, scale="none"))]   # the same as minor 6 state_groups
+INDEX1 = dict(name="index", addressing="paged", residency="device", format="fp8", layers=[0], bytes=1, ratio=4)   # GCK_MOCK_INDEX's cache
 
 
 def day1(m):
     """The fields a builder writes on every bucket from pack abi minor 5, for the mock runtime (its KV: 1 layer, 1 head, head dim 1, f16;
-    paged unless opened as a pair): platform, mesh, and on targets every spec_caps key, invariant_over, io.bounds and kv_groups."""
+    paged unless opened as a pair): platform, mesh, and on targets every spec_caps key, invariant_over, io.bounds and kv_groups (state_groups from minor 6)."""
     pairs = {s["target"] for s in m.get("spec", [])}
     for b in m["buckets"]:
-        b.update(platform="cuda", mesh={}, **({"host_bytes": 0} if P.semver(m["abi"])[1] >= 6 else {}))
+        b.update(platform="cuda", mesh={})
+        if P.semver(m["abi"])[1] >= 6:
+            b["state_groups"] = [dict(g) for g in STATE1] if b["role"] == "target" else []
         if b["role"] == "target":
             b["spec_caps"] = dict(dict(max_nodes=1, max_beam=1, round_step=False, state_restore=False, checkpoints="none"),
                                   paged_kv=b["id"] not in pairs, **(b.get("spec_caps") or {}))
-            b.update(invariant_over=P.invariant_over(b), io=dict(b.get("io") or {}, bounds={}), kv_groups=[dict(g) for g in KV1])
+            b.update(invariant_over=P.invariant_over(b), io=dict(b.get("io") or {}, bounds={}), **({} if "state_groups" in b else {"kv_groups": [dict(g) for g in KV1]}))

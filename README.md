@@ -168,9 +168,9 @@ Exit 0 runs, 3 no SKU runs, 1 pack refused.
 ### `pack plan`
 
 Reads a PREFIX file (the first bytes of a pack: 16 bytes, header, manifest) and prints `{"manifest_sha256", "variants": [{"id", "role",
-"quant", "source", "files": [{"name", "bytes"}], "max_ctx", "lanes", "host_bytes", "runs", "why"}]}`: per variant the model files a download
-fetches and from where (`source` {hf_repo, revision}), its longest context, the streams its fastest path serves, the host memory its handle
-holds (minor 6; 0 before), and whether the visible device runs one of its SKUs (`runs` null without a visible
+"quant", "source", "files": [{"name", "bytes"}], "max_ctx", "lanes", "state", "runs", "why"}]}`: per variant the model files a download
+fetches and from where (`source` {hf_repo, revision}), its longest context, the streams its fastest path serves, its state's bytes
+(`{device, host}`: `{per_token, per_request, fixed}`), and whether the visible device runs one of its SKUs (`runs` null without a visible
 device). No weights are needed; compare `manifest_sha256` with the index entry's. From pack ABI minor 2 every variant carries `desc.quant` and
 `source`. Exit 1: prefix malformed, `--arch` differs.
 
@@ -190,10 +190,13 @@ has none), `invariant_over` (what its determinism covers: `[]` at tolerance, els
 checkpoints, `chained_rounds` with `round_step`), `io.bounds` (`{param: {minimum, exclusiveMinimum, maximum}}` narrowing `io.params`;
 a pack with a bound lists `io_bounds` in `requires`) and `kv_groups` (`[{layers, kv_heads, head_dim, dtype, scale, window, ring_rows,
 bytes_per_token}]`, each attention layer in one group; `[]` without KV), each checked against the runtime's layout when it opens. From
-minor 6 every template writes `host_bytes` (host memory its handle pins or maps, `0` for none; an open refuses when the host has less
-available or the runtime holds more) and every kv group `kind` (`kv`: K + V; `index`: K only, on kv layers) and `compress_ratio` (tokens a
-cached row covers; `bytes_per_token` is the kind's bytes over the group's layers divided by it, rounded up); pack check proves the KV pool
-holds no more than the groups price. The builder reads what a build can read: structure from the model files, weight
+minor 6 every template writes `state_groups` instead (`[]` for none): one row per state its handle keeps, `{name, addressing, residency,
+format, layers, bytes}` with addressing `paged` (per token in the KV pool, `ratio` tokens a row: 1 for K and V, more for a compressed
+cache), `ring` (the last `rows` positions), `request` (per sequence) or `global` (once), residency `device` or `host`, and `attn`
+(`{kv_heads, head_dim, window, scale}`) on the K + V rows, which name each attention layer once; an unknown addressing or residency is
+refused. A minor 5 template's `kv_groups` read as such rows. An open refuses when the host has less memory available than the host rows
+need or the runtime holds more; pack check proves the KV pool and per-sequence state within what the rows price and splits a chunked
+prefill inside each compressed row and across each ring. The builder reads what a build can read: structure from the model files, weight
 sizes and sha256, `cuda` from `nvcc`; `step_us` and the hw record hash only from `measured`. It writes through `pack.write` and prints `{"manifest_sha256", "out", "variants", "buckets"}`.
 Exit 1: a library not built, a manifest `pack.write` refuses, no `nvcc`.
 

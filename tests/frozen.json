@@ -302,9 +302,6 @@
     "seq"
    ]
   },
-  ".buckets[].host_bytes": {
-   "type": "integer"
-  },
   ".buckets[].id": {
    "type": "string"
   },
@@ -455,20 +452,11 @@
   ".buckets[].kv_groups[].bytes_per_token": {
    "type": "integer"
   },
-  ".buckets[].kv_groups[].compress_ratio": {
-   "type": "integer"
-  },
   ".buckets[].kv_groups[].dtype": {
    "type": "string"
   },
   ".buckets[].kv_groups[].head_dim": {
    "type": "integer"
-  },
-  ".buckets[].kv_groups[].kind": {
-   "enum": [
-    "kv",
-    "index"
-   ]
   },
   ".buckets[].kv_groups[].kv_heads": {
    "type": "integer"
@@ -621,6 +609,76 @@
    "type": "array"
   },
   ".buckets[].spec_caps.verify_widths[]": {
+   "type": "integer"
+  },
+  ".buckets[].state_groups": {
+   "type": "array"
+  },
+  ".buckets[].state_groups[]": {
+   "required": [
+    "name",
+    "addressing",
+    "residency",
+    "format",
+    "layers",
+    "bytes"
+   ],
+   "type": "object"
+  },
+  ".buckets[].state_groups[].addressing": {
+   "enum": [
+    "paged",
+    "ring",
+    "request",
+    "global"
+   ]
+  },
+  ".buckets[].state_groups[].attn": {
+   "required": [
+    "kv_heads",
+    "head_dim",
+    "window",
+    "scale"
+   ],
+   "type": "object"
+  },
+  ".buckets[].state_groups[].attn.head_dim": {
+   "type": "integer"
+  },
+  ".buckets[].state_groups[].attn.kv_heads": {
+   "type": "integer"
+  },
+  ".buckets[].state_groups[].attn.scale": {
+   "type": "string"
+  },
+  ".buckets[].state_groups[].attn.window": {
+   "type": "integer"
+  },
+  ".buckets[].state_groups[].bytes": {
+   "type": "integer"
+  },
+  ".buckets[].state_groups[].format": {
+   "type": "string"
+  },
+  ".buckets[].state_groups[].layers": {
+   "type": "array"
+  },
+  ".buckets[].state_groups[].layers[]": {
+   "type": "integer"
+  },
+  ".buckets[].state_groups[].name": {
+   "type": "string"
+  },
+  ".buckets[].state_groups[].ratio": {
+   "type": "integer"
+  },
+  ".buckets[].state_groups[].residency": {
+   "enum": [
+    "device",
+    "host"
+   ]
+  },
+  ".buckets[].state_groups[].rows": {
    "type": "integer"
   },
   ".buckets[].step_us": {
