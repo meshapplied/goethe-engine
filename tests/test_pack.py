@@ -43,7 +43,7 @@ def minor_fields(m):
         day1(m)
 
 
-@pytest.mark.parametrize("abi", ["3.0.0", "3.1.0", "3.2.0", "3.3.0", "3.4.0", "3.5.0"])
+@pytest.mark.parametrize("abi", ["3.0.0", "3.1.0", "3.2.0", "3.3.0", "3.4.0", "3.5.0", "3.6.0"])
 def test_every_published_abi_minor_still_loads(tmp_path, key, mocklib, abi):
     """Each ABI 3 minor a published pack uses (a new published minor is added here); a reader that stops loading one fails."""
     pack, _, _ = toy_pack(str(tmp_path), key, mocklib, abi=abi, mutate=minor_fields)

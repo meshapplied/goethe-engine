@@ -17,7 +17,7 @@ from .pack_backend import caps_of_bucket, numerics_of
 from .spec import rounds_off
 
 ABI_MAJOR, ABI_MINOR = 1, 0   # 1.1 adds state_pages, 1.2 embed/seq2seq, 1.3 device sample/bitmask/async/flat, 1.4 per-item accept, 1.5 edits,
-# 1.6 image rows and rope positions
+# 1.6 image rows and rope positions, 1.7 GC_KV_FP4_E4M3_B16
 OK, E_DEVICE, E_CAPACITY = 0, -4, -7
 OPEN_SPEC, OPEN_NO_CHECK = 1, 2
 L_PAGED, L_DEVICE_ARGMAX, L_SPEC, L_BOUNDED = 1, 2, 4, 8
@@ -28,7 +28,7 @@ DEVICE_PARAMS = ((1 << 10, ("min_p",)), (1 << 11, ("repetition_penalty", "presen
                  (1 << 13, ("logprobs",)))   # 1.5 layout bit -> the sampling parameters a token row applies on the device
 LOGPROBS_MAX = 20
 S_HOST_LOGITS, S_FLAT = 1, 4
-KV_DTYPE = {0: "f16", 1: "fp8"}
+KV_DTYPE = {0: "f16", 1: "fp8", 2: "fp4_e4m3_b16"}
 
 
 def declared(lo, loaded, paged, host=0):
@@ -55,8 +55,9 @@ def declared(lo, loaded, paged, host=0):
             P.need(not gs or (lo.kv_heads, lo.head_dim) in heads, f"bucket {b['id']}: its attn rows' (kv_heads, head_dim) {sorted(heads)} "
                    f"do not include its runtime's {(lo.kv_heads, lo.head_dim)} (refused)")
             continue
-        got = (lo.kv_heads, lo.head_dim, P.KV_BYTES[KV_DTYPE[lo.kv_dtype]])
-        want = [(g["attn"]["kv_heads"], g["attn"]["head_dim"], P.KV_BYTES.get(g["format"])) for g in gs]
+        size = lambda f: P.KV_BYTES.get(f, f)   # a format this engine does not size compares by name
+        got = (lo.kv_heads, lo.head_dim, size(KV_DTYPE[lo.kv_dtype]))
+        want = [(g["attn"]["kv_heads"], g["attn"]["head_dim"], size(g["format"])) for g in gs]
         P.need(len(gs) != 1 or want[0] == got, f"bucket {b['id']}: its kv group (kv_heads, head_dim, element bytes) {want[0]} is not "
                f"its runtime's {got} (refused)")
     if six:
