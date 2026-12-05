@@ -216,10 +216,11 @@ def test_host_parameters_validate():
     import pytest
     from goethe_engine.sampling import from_request
     for bad in (P(min_p=1.5), P(repetition_penalty=0), P(presence_penalty=2.5), P(frequency_penalty=-3), P(logit_bias=((1, 101.0),)),
-                P(logit_bias=((-1, 1.0),)), P(logprobs=21)):
+                P(logit_bias=((-1, 1.0),)), P(logprobs=21), P(min_tokens=-1)):
         with pytest.raises(ValueError):
             bad.validate()
     assert from_request(dict(logit_bias={"7": 1, "3": -2})).logit_bias == ((3, -2.0), (7, 1.0))
     with pytest.raises(ValueError, match="token ids"):
         from_request(dict(logit_bias={"x": 1}))
     assert P().host_only is None and P(min_p=0.1).host_only == "min_p" and P(logprobs=0).host_only == "logprobs"
+    assert P(min_tokens=2).host_only == "min_tokens" and P(priority=-1).host_only is None   # the scheduler's, on every backend

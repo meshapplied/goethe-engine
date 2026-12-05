@@ -1,8 +1,8 @@
 """goethe-engine: serve | worker | turn | index verify|build | pack match|verify|show|need|runs|plan|build|sign|check."""
 import sys
 
-USAGE = """usage: goethe-engine serve [--host H --port P --context-length N --max-running-requests N --served-model-name S
-                            --api-key K --pack FILE.gcpack [--overlay O]... --weights PATH... [--tokenizer DIR] [--device N]]
+USAGE = """usage: goethe-engine serve [--host H --port P --context-length N --max-running-requests N --max-num-batched-tokens N
+                            --served-model-name S --api-key K --pack FILE.gcpack [--overlay O]... --weights PATH... [--tokenizer DIR] [--device N]]
        goethe-engine worker --socket PATH [--device N]          (worker protocol v1, spec/proto/worker.proto)
        goethe-engine turn DIR                                   (what a model's turn holds: {"reasoning", "tools"})
        goethe-engine index verify --index F --sig F [--last-serial N]

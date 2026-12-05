@@ -113,6 +113,8 @@ class Engine:
                                        "rejection needs target logits, backend returns device tokens only"), "accept")
         if params.accept is None:
             params = replace(params, accept=acc)
+        if params.min_tokens:
+            params = replace(params, min_stop=tuple({*(() if params.ignore_eos else self.eos), *params.stop_token_ids}))
         # The host sampler applies these to the request's logits, so a speculative walk samples each node from the processed target row
         # with that node's history (exact and rejection acceptance stay exact); a backend without logits (device rounds) refuses them.
         h = params.host_only
@@ -494,7 +496,7 @@ class Engine:
             s.grammar, s.gate = s.gate, None
         if (self.eos and not p.ignore_eos and t in self.eos) or (p.stop_token_ids and t in p.stop_token_ids):
             return "stop"
-        if p.stop_sequences:
+        if p.stop_sequences and len(toks) - s.nprompt >= p.min_tokens:   # no stop sequence before min_tokens (vLLM's rule)
             for q in p.stop_sequences:
                 if toks[-len(q):] == list(q):
                     return "stop"
