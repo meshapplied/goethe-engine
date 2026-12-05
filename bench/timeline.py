@@ -43,8 +43,9 @@ class Nop:
 
 
 def wrap(obj, name, acc, key):
-    """obj.name, timed into acc[key] on every call (nested calls book to each of their keys). Returns an undo."""
-    f = getattr(obj, name)
+    """obj.name, timed into acc[key] on every call (nested calls book to each of their keys). Returns an undo that leaves obj as found
+    (a method its class gives comes back from the class)."""
+    f, own = getattr(obj, name), name in vars(obj)
 
     def timed(*a, **k):
         t = ns()
@@ -53,7 +54,7 @@ def wrap(obj, name, acc, key):
         finally:
             acc[key] += ns() - t
     setattr(obj, name, timed)
-    return lambda: setattr(obj, name, f)
+    return lambda: setattr(obj, name, f) if own else delattr(obj, name)
 
 
 def timeline(eng):
