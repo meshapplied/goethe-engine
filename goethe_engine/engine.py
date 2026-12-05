@@ -298,9 +298,8 @@ class Engine:
             s = it.seq
             if it.want != 1 or it.spec != bool(self.width) or it.tree.tokens or s.finished or s.grammar is not None or s.forks or s.restore is not None:
                 return False
-            if w.edits is not None or w.bitmask is not None:   # ponytail: penalties need the token in flight; bias, min_p, logprobs and
-                return False                                    # allowed ids could chain by copying their fields
-
+            if w.edits is not None or w.bitmask is not None:   # penalties need the token in flight (task: bias, min_p, logprobs and allowed
+                return False                                    # ids could chain by copying their fields)
             if not (w.greedy or w.sample) or s.nout + 1 >= s.limit:
                 return False
             if self.width and (not (w.greedy or (w.sample and self.caps["round_step"])) or s.params.stop_sequences):
