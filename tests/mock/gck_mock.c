@@ -282,7 +282,7 @@ GC_API int gc_layout_get(gc_handle *h, gc_layout *o) {
   l.layers = 1;
   l.kv_heads = 1;
   l.head_dim = 1;
-  l.kv_dtype = getenv("GCK_MOCK_KV_FP8") ? GC_KV_FP8 : GC_KV_F16;
+  l.kv_dtype = getenv("GCK_MOCK_KV_DTYPE") ? (uint32_t)atoi(getenv("GCK_MOCK_KV_DTYPE")) : getenv("GCK_MOCK_KV_FP8") ? GC_KV_FP8 : GC_KV_F16;   /* a value past the enum: a format only the pack names */
   l.feat_width = FEAT;
   if (h->spec) {
     l.max_seqs = spec_lanes();

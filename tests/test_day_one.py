@@ -284,17 +284,41 @@ def test_host_state_is_planned_checked_at_open_and_never_exceeded(tmp_path, key,
         GcBackend(pack, w, sku="mock", trusted=(key.kid,))
 
 
+def attn(**kw):   # a new attn dict: the toy's rows share theirs
+    return lambda b: b["state_groups"][0].update(attn=dict(b["state_groups"][0]["attn"], **kw))
+
+
+@pytest.mark.parametrize("env,edit,refused", [
+    ({"GCK_MOCK_KV_DTYPE": "2"}, row(0, format="fp4_e4m3_b16"), None),   # a K/V format gc.h's enum does not name: the row's bytes say it
+    ({}, row(0, format="fp4_e4m3_b16"), None),                         # whatever dtype the runtime reports: never compared to the row's
+    ({"GCK_MOCK_INDEX": "1"}, lambda b: None, r"KV pool is (\d+) bytes, its buckets' paged device rows price its \d+ tokens at \d+"),   # a state left out
+    ({}, row(0, format="fp4_e4m3_b16", bytes=3), r"KV pool is (\d+) bytes, its buckets. paged device rows price its \d+ tokens at \d+ \(refused\)"),
+    ({}, (lambda b: (row(0, bytes=8)(b), attn(kv_heads=2)(b))), r"\(kv_heads, head_dim\) \[\(2, 1\)\] do not include its runtime's \(1, 1\)"),
+])
+def test_a_minor_6_runtime_is_checked_against_its_rows_not_the_kv_dtype(tmp_path, key, mocklib, monkeypatch, env, edit, refused):
+    """Minor 6: the open reads the attn rows' heads and head dim and that the paged device rows' bytes cover the runtime's KV pool;
+    the K/V format is the row's (fp4 opens), never gc.h's dtype enum."""
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    pack, w, _ = toy_pack(str(tmp_path), key, mocklib, abi="3.6.0", mutate=minor6(edit))
+    if refused is None:
+        GcBackend(pack, w, sku="mock", trusted=(key.kid,), B=2).close()
+    else:
+        with pytest.raises(P.PackError, match=refused):
+            GcBackend(pack, w, sku="mock", trusted=(key.kid,), B=2)
+
+
 @pytest.mark.parametrize("env,edit,failure", [
     ({}, lambda b: None, None),
     ({"GCK_MOCK_INDEX": "1"}, rows(INDEX1), None),
-    ({"GCK_MOCK_INDEX": "1"}, lambda b: None, "a paged state the groups leave out"),
     ({"GCK_MOCK_STATE_BYTES": "64"}, rows(GDN), None),
     ({"GCK_MOCK_STATE_BYTES": "64"}, lambda b: None, "a request or ring state the groups leave out"),
-    ({}, rows(INDEX1, RING), None),                                                           # each row's own chunk split runs and passes
+    ({"GCK_MOCK_INDEX": "1"}, rows(INDEX1, RING), None),                                      # each row's own chunk split runs and passes
+    ({}, rows(INDEX1), "not the rows' price"),   # opens (the rows cover the pool), but the pool must equal their price
     ({"GCK_MOCK_CHUNK_SKEW": "1"}, rows(RING), "across the ring of state group ngram_ids"),
     ({"GCK_MOCK_NBLK": "600"}, rows(dict(RING, rows=1024)), None),
     ({"GCK_MOCK_CHUNK_SKEW": "1", "GCK_MOCK_NBLK": "600"}, rows(dict(RING, rows=1024)), "in chunks of 1025, across the ring"),   # the prompt runs past a long ring
-    ({}, rows(dict(INDEX1, ratio=1 << 20)), "declares state group index, which no pack check proof ran for"),   # no prompt crosses its row
+    ({"GCK_MOCK_INDEX": "1"}, rows(dict(INDEX1, ratio=1 << 20)), "declares state group index, which no pack check proof ran for"),   # no prompt crosses its row
 ])
 def test_pack_check_proves_each_state_row(tmp_path, key, mocklib, monkeypatch, env, edit, failure):
     """pack check: the runtime's KV pool and per-sequence state fit what the rows price, and each compressed or ring row's chunked

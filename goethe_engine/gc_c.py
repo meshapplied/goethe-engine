@@ -32,10 +32,12 @@ KV_DTYPE = {0: "f16", 1: "fp8"}
 
 
 def declared(lo, bs, paged, host=0):
-    """The runtime's layout agrees with what its buckets declare, else refused: a KV dtype this engine knows (never read as another),
-    spec_caps.paged_kv, the K + V rows of its state (kv_groups, or state_groups' attn rows: the attention layer count; one row: its
-    heads, head dim and element size), and host bytes within the host the open buckets declare. O(rows)."""
-    P.need(lo.kv_dtype in KV_DTYPE, f"the runtime's KV dtype {lo.kv_dtype} is not one this engine knows {KV_DTYPE} (refused)")
+    """The runtime's layout agrees with what its buckets declare, else refused: spec_caps.paged_kv, the K + V rows of its state
+    (kv_groups, or state_groups' attn rows: the attention layer count, the heads and head dim), and host bytes within the host the open
+    buckets declare. Before minor 6 a KV dtype this engine knows (never read as another) and one row's element size; from minor 6 the
+    rows' formats are the pack's and gc.h's dtype is not read: the paged device rows' bytes x the pool's tokens cover kv_bytes. O(rows)."""
+    six = any("state_groups" in b for b in bs)
+    P.need(six or lo.kv_dtype in KV_DTYPE, f"the runtime's KV dtype {lo.kv_dtype} is not one this engine knows {KV_DTYPE} (refused)")
     P.need(lo.host_bytes <= host, f"the runtime holds {lo.host_bytes} host bytes, its buckets declare {host} (refused)")
     for b in bs:
         sc = b.get("spec_caps") or {}
@@ -46,10 +48,20 @@ def declared(lo, bs, paged, host=0):
         gs = [g for g in P.state_groups(b) if g.get("attn")]
         n = sum(len(g["layers"]) for g in gs)
         P.need(n == lo.layers, f"bucket {b['id']}: kv_groups name {n} attention layers, its runtime has {lo.layers} (refused)")
+        if "state_groups" in b:
+            heads = {(g["attn"]["kv_heads"], g["attn"]["head_dim"]) for g in gs}
+            P.need(not gs or (lo.kv_heads, lo.head_dim) in heads, f"bucket {b['id']}: its attn rows' (kv_heads, head_dim) {sorted(heads)} "
+                   f"do not include its runtime's {(lo.kv_heads, lo.head_dim)} (refused)")
+            continue
         got = (lo.kv_heads, lo.head_dim, P.KV_BYTES[KV_DTYPE[lo.kv_dtype]])
         want = [(g["attn"]["kv_heads"], g["attn"]["head_dim"], P.KV_BYTES.get(g["format"])) for g in gs]
         P.need(len(gs) != 1 or want[0] == got, f"bucket {b['id']}: its kv group (kv_heads, head_dim, element bytes) {want[0]} is not "
                f"its runtime's {got} (refused)")
+    if six:
+        per = sum(P.state_bytes(x, "device")["per_token"] for x in {x["variant"]: x for x in bs}.values())
+        tok = lo.num_blocks * lo.block_size
+        P.need(lo.kv_bytes <= per * tok, f"the runtime's KV pool is {lo.kv_bytes} bytes, its buckets' paged device rows price its {tok} "
+               f"tokens at {per * tok} (refused)")
 
 
 P_ = C.POINTER

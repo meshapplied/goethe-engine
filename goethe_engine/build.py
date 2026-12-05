@@ -300,15 +300,15 @@ def _check(model, drafter, n, draws, cells):
         new = lambda: (lambda i: [1 + i % v, 1 + i // v % v] + [1 + (i * 7 + j * 13) % v for j in range(k - 2)])(next(c))
         one = lanes * min(first_tokens(mo, [new()])[0] for _ in range(TTFT_REPS))
         return one, min(first_tokens(mo, [new() for _ in range(lanes)])[0] for _ in range(TTFT_REPS))
-    def memory(mo, bid):   # minor 6: the runtime's KV pool and per-sequence state within what state_groups price (host: refused at open)
+    def memory(mo, bid):   # minor 6: the runtime's KV pool is exactly what state_groups price, its per-sequence state within theirs (host: refused at open)
         be, lo = mo.backend, getattr(mo.backend, "layout", None)
         if lo is None or P.semver(be.m["abi"])[1] < 6:
             return
         dev = [P.state_bytes(x, "device") for x in {x["variant"]: x for x in be.loaded}.values()]
         tok, per = lo.num_blocks * lo.block_size, sum(d["per_token"] for d in dev)
-        if lo.kv_bytes > per * tok:
+        if lo.kv_bytes != per * tok:   # exact: the open refuses a pool above the price, this one below it
             failures.append(f"{bid}: the runtime's KV pool is {lo.kv_bytes} bytes, state_groups price its {tok} tokens at {per * tok} "
-                            "(a paged state the groups leave out)")
+                            "(not the rows' price: a paged row the runtime does not hold)")
         if lo.state_bytes > sum(d["per_request"] for d in dev):
             failures.append(f"{bid}: the runtime keeps {lo.state_bytes} bytes of state per sequence, state_groups price "
                             f"{sum(d['per_request'] for d in dev)} (a request or ring state the groups leave out)")
