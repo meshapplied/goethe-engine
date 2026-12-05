@@ -178,6 +178,7 @@
   "GC_E_UNSUPPORTED": -5,
   "GC_E_WEIGHTS": -3,
   "GC_KV_F16": 0,
+  "GC_KV_FP4_E4M3_B16": 2,
   "GC_KV_FP8": 1,
   "GC_LOGPROBS_MAX": 20,
   "GC_L_ASYNC": 256,
