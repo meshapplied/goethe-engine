@@ -22,7 +22,7 @@
 #define VOCAB 53
 #define FEAT 4
 #define BSZ 4
-#define NBLK 64
+#define NBLK (getenv("GCK_MOCK_NBLK") ? atoi(getenv("GCK_MOCK_NBLK")) : 64)   /* the pool in blocks; a larger one holds a long prompt */
 #define MAXSEQ 64
 #define SPECW 4
 #define SPECCTX 200

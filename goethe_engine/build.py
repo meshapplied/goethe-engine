@@ -432,6 +432,8 @@ def _check(model, drafter, n, draws, cells):
                                by=classes(on, bid, lanes))
     def prompt(mo, k):   # k varied ids inside the vocabulary and the handle's room for n more tokens
         return [1 + (i * 131 + 7) % (mo.backend.vocab_size - 2) for i in range(min(k, (mo.backend.max_len - 2 * n) // 2))]
+    def chunk_prompt(mo):   # 600 tokens, or past the longest ring so its split at rows + 1 wraps. O(buckets x groups)
+        return prompt(mo, max([600] + [g["rows"] + 2 for b in mo.backend.m["buckets"] for g in P.state_groups(b) if g["addressing"] == "ring"]))
     def turn(mo):   # turn 1 runs on past its snapshot, another conversation runs on the slot, then turn 2 (turn 1 + 16 tokens) restores turn 1
         t1, r = prompt(mo, 512), mo.runner
         t2, other = t1 + t1[:16], [1 + (x * 5 + 3) % (mo.backend.vocab_size - 2) for x in t1]
@@ -451,7 +453,7 @@ def _check(model, drafter, n, draws, cells):
         n, bs, outs, ks = len(long), mo.backend.geometry.block_size, {}, set()
         rows = [(f"in chunks of {g['ratio'] + 1}, inside a row of state group {g['name']}", g["ratio"] + 1) for g in P.state_groups(by[bid])
                 if g.get("ratio", 1) > 1] + [(f"in chunks of {min(g['rows'] + 1, n - 1)}, across the ring of state group {g['name']}", min(g["rows"] + 1, n - 1))
-                                             for g in P.state_groups(by[bid]) if g["addressing"] == "ring"]   # ponytail: a ring longer than the prompt is split, not wrapped
+                                             for g in P.state_groups(by[bid]) if g["addressing"] == "ring"]   # task: a ring past the handle's room is split, not wrapped
         for split, k in (("in 16-token chunks", 16), ("split before its last token", n - 1), ("split at its last block boundary", (n - 1) // bs * bs), *rows):
             if not 0 < k < n or k in ks and "state group" not in split:   # a budget of k prefills chunks of k, k, ...; a row's split runs by name
                 continue
@@ -533,7 +535,7 @@ def _check(model, drafter, n, draws, cells):
                                 dist = e
                         spec_runs.append((b["id"], got, bitems, bgot, accept, got0, bgot0, mo.backend.vocab_size, dist))
                     if numerics == "invariant" and "chunk" in b.get("invariant_over", ()):
-                        chunk(mo, b["id"], prompt(mo, 600))
+                        chunk(mo, b["id"], chunk_prompt(mo))
                     if mo.backend.max_seqs == P.lanes(b):
                         if "exact" in accepts:
                             rounds(mo, b["id"], P.lanes(b))
@@ -575,7 +577,7 @@ def _check(model, drafter, n, draws, cells):
                             ref_batch0[tuple(p_i)] = mo.generate([p_i], n, temperature=0.0, seed=None)[0]
                 warm = None
                 if numerics == "invariant":   # the target alone's whole prefill of every prompt a handle prefills in chunks
-                    long = prompt(mo, 600)
+                    long = chunk_prompt(mo)
                     chunk(mo, ref_id, long)
                     whole = mo.with_config(dict(prefix_cache=False, max_num_batched_tokens=4096))
                     wref = {x: runs(whole, list(x), (None, 1)) for x in {x for x, _ in chunked.values()}}
@@ -610,7 +612,7 @@ def _check(model, drafter, n, draws, cells):
                         elif got != alone:
                             i = [g == r for g, r in zip(got, alone)].index(False)
                             failures.append(f"{t['id']}: a sequence sampled in a batch of {len(items)} differs from it alone (item {i}, seed {items[i][1]}): not batch invariant")
-                    if cells and mo.backend.max_seqs >= P.lanes(t) > 1:   # ponytail: batched pairs get no TTFT cell yet (no mock runtime serves one)
+                    if cells and mo.backend.max_seqs >= P.lanes(t) > 1:   # task: batched pairs get no TTFT cell yet (no mock runtime serves one)
                         try:
                             one, both = gain(mo, P.lanes(t))
                         except RuntimeError as e:

@@ -145,7 +145,7 @@ typedef struct gc_layout {
   uint32_t deepstack;          /* 1.6, GC_L_MEDIA_IMAGE: levels after the input row (level k is added after decoder layer k) */
   uint32_t pad3;
   uint64_t host_bytes;         /* 1.6: host bytes the handle pins or maps (tables kept off the device, e.g. a hashed n-gram embedding);
-                                  at most its buckets' manifest host_bytes; 0: none */
+                                  at most the host rows of its buckets' state_groups; 0: none */
 } gc_layout;
 
 GC_API int gc_layout_get(gc_handle *h, gc_layout *out);

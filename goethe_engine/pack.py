@@ -153,8 +153,8 @@ def validate(m, loader_abi=ABI):
         need(b["requires"]["arch"] in arches(m), f"bucket {b['id']}: arch {b['requires']['arch']} not in {sorted(arches(m))}")
         need(isinstance(b.get("bodies", {}), dict), f"bucket {b['id']}: bodies is not a map")
         need(isinstance(b.get("platform", PLATFORM), str) and isinstance(b.get("kind", ""), str), f"bucket {b['id']}: platform / kind")
-        need(pv[1] < 6 or "state_groups" in b and "kv_groups" not in b,
-             f"bucket {b['id']}: from minor 6 (3.6, 4.6) a bucket writes state_groups ([] for none) and no kv_groups")
+        need("state_groups" not in b if pv[1] < 6 else "state_groups" in b and "kv_groups" not in b,
+             f"bucket {b['id']}: from minor 6 (3.6, 4.6) a bucket writes state_groups ([] for none) and no kv_groups, before it no state_groups")
         need(pv[1] < 4 and "lanes" not in b or isinstance(b.get("lanes"), int) and not isinstance(b["lanes"], bool) and b["lanes"] >= 1,
              f"bucket {b['id']}: lanes, the sequences one step serves (an integer >= 1), is required from minor 4 (3.4, 4.4)")
         sc = b.get("spec_caps") or {}

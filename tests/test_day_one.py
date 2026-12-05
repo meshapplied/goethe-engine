@@ -43,6 +43,7 @@ def drop(k, sub=None):
     (lambda b: (b["spec_caps"].update(checkpoints="turn"), b["invariant_over"].append("restore")), None),
     (drop("bounds", "io"), "io.bounds is required"),
     (drop("kv_groups"), "kv_groups is required"),
+    (lambda b: b.update(state_groups=[]), "before it no state_groups"),                   # one table per minor: old engines read kv_groups
     (lambda b: b.update(kv_groups=[]), None),                                              # no KV declared: refused at open, below
     (group(layers=[1]), "each attention layer 0 .. N-1 exactly once"),
     (lambda b: b["kv_groups"].append(dict(b["kv_groups"][0])), "each attention layer 0 .. N-1 exactly once"),
@@ -225,7 +226,7 @@ TABLE = dict(name="ngram_table", addressing="global", residency="host", format="
 @pytest.mark.parametrize("edit,refused", [
     (lambda b: None, None),
     (rows(INDEX1, RING, GDN, TABLE), None),                                                   # K/V, index (r=4), ring, request, global host
-    (lambda b: b.update(kv_groups=[]), "writes state_groups \(\[\] for none\) and no kv_groups"),
+    (lambda b: b.update(kv_groups=[]), r"writes state_groups \(\[\] for none\) and no kv_groups"),
     (lambda b: b.pop("state_groups"), "writes state_groups"),
     (rows(dict(TABLE, addressing="a_later_addressing")), "state_groups is a list of"),         # a new addressing changes the fit: refused
     (rows(dict(TABLE, residency="disk")), "state_groups is a list of"),
@@ -234,8 +235,8 @@ TABLE = dict(name="ngram_table", addressing="global", residency="host", format="
     (rows(dict(GDN, layers=[])), "a request row names its layers"),
     (rows(dict(INDEX1, ratio=0)), "a paged row writes ratio"),
     (rows(dict(RING, rows=0)), "a ring row writes rows"),
-    (row(0, layers=[1]), "attn rows' layers \[1\] must name each attention layer"),
-    (row(0, bytes=3), "bytes 3 is not K \+ V of its 1 layers"),
+    (row(0, layers=[1]), r"attn rows' layers \[1\] must name each attention layer"),
+    (row(0, bytes=3), r"bytes 3 is not K \+ V of its 1 layers"),
     (row(0, ratio=2, bytes=2), None),                                                         # K + V per token / ratio, rounded up
     (row(0, format="a_later_format", bytes=3), None),                                         # an open format: sized by its builder
     (rows(dict(GDN, attn=dict(kv_heads=1, head_dim=1, window=0, scale="none"))), "attn is .* on a paged or ring row"),
@@ -291,6 +292,8 @@ def test_host_state_is_planned_checked_at_open_and_never_exceeded(tmp_path, key,
     ({"GCK_MOCK_STATE_BYTES": "64"}, lambda b: None, "a request or ring state the groups leave out"),
     ({}, rows(INDEX1, RING), None),                                                           # each row's own chunk split runs and passes
     ({"GCK_MOCK_CHUNK_SKEW": "1"}, rows(RING), "across the ring of state group ngram_ids"),
+    ({"GCK_MOCK_NBLK": "600"}, rows(dict(RING, rows=1024)), None),
+    ({"GCK_MOCK_CHUNK_SKEW": "1", "GCK_MOCK_NBLK": "600"}, rows(dict(RING, rows=1024)), "in chunks of 1025, across the ring"),   # the prompt runs past a long ring
     ({}, rows(dict(INDEX1, ratio=1 << 20)), "declares state group index, which no pack check proof ran for"),   # no prompt crosses its row
 ])
 def test_pack_check_proves_each_state_row(tmp_path, key, mocklib, monkeypatch, env, edit, failure):
