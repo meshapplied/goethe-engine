@@ -9,7 +9,7 @@ import numpy as np
 from .backend import Work
 from .errors import InvalidParameter, UnsupportedParameter
 from .kv import KVManager
-from .sampling import SamplingParams, dist, logprobs, mix, sample
+from .sampling import SamplingParams, allowed_mask, dist, logprobs, mix, sample
 from .scheduler import Config, Item, Scheduler, Sequence, _EMPTY_TREE, strict
 from .spec import Tree, caps_of, check, compatible, mss
 
@@ -24,6 +24,18 @@ class RequestOutput:
     error: str | None = None
     stats: dict = field(default_factory=dict)  # on finish: prompt_tokens, completion_tokens, cached_tokens, computed_prefill_tokens, preemptions, seed
     logprobs: list | None = None  # params.logprobs: per token of token_ids (its log-probability, [(token, log-probability)] top n)
+    prompt_logprobs: list | None = None  # params.prompt_logprobs, once the prompt ran: None, then per prompt token as logprobs
+
+
+def edits(s):
+    """A token row's gc.h 1.5 edits: the count table holds every distinct token of the sequence with its output count. O(len(tokens)) per
+    row, rebuilt each token as the host sampler's (an incremental table is a noted task)."""
+    p, ct = s.params, {}
+    if p.repetition_penalty != 1 or p.presence_penalty or p.frequency_penalty:
+        ct = dict.fromkeys(s.tokens[:s.nprompt], 0)
+        for t in s.tokens[s.nprompt:]:
+            ct[t] = ct.get(t, 0) + 1
+    return p.min_p, p.repetition_penalty, p.presence_penalty, p.frequency_penalty, ct, p.logit_bias, p.logprobs
 
 
 class Engine:
@@ -79,6 +91,8 @@ class Engine:
         self._spec_chain = bool(getattr(backend, "spec_prev_token", False))   # a spec round with GC_W_PREV_TOKEN takes its token and position from the device
         self._dev_sample = bool(getattr(backend, "device_sample", False))
         self._dev_bitmask = bool(getattr(backend, "device_bitmask", False))
+        # host parameters a token row applies on the device (gc.h 1.5; allowed_token_ids as its bitmask)
+        self._dev_params = frozenset(getattr(backend, "device_params", ())) | ({"allowed_token_ids"} if self._dev_bitmask else set())
         self._inflight = None        # (items, work, handle) currently executing on device
         self._inflight_sids = set()
         self._discard = {}           # sid -> Sequence deferred release while still in _inflight
@@ -109,6 +123,8 @@ class Engine:
                                        "(a speculative pair samples on the device)", h)
         if any(t >= self.backend.vocab_size for t, _ in params.logit_bias):
             raise InvalidParameter("logit_bias names a token outside the vocabulary", "logit_bias")
+        if any(t >= self.backend.vocab_size for t in params.allowed_token_ids):
+            raise InvalidParameter("allowed_token_ids names a token outside the vocabulary", "allowed_token_ids")
         if params.n > self.cfg.max_num_seqs:
             raise ValueError("n exceeds max_num_seqs")
         limit = min(params.max_tokens, self.cfg.max_model_len - len(prompt))
@@ -235,19 +251,24 @@ class Engine:
         for it in items:
             s, p, want = it.seq, it.seq.params, it.want
             total_want += want
-            host = p.host_only    # its rows come back as logits: the device samples none of these parameters
-            greedy = p.temperature == 0 and s.grammar is None and not host
+            hp = p.host_params   # the device applies them only to one token row of a request (gc.h 1.5), else its rows come back as logits
+            dev = bool(hp) and want == 1 and not it.spec and not it.tree.tokens and hp <= self._dev_params
+            host = hp and not dev
+            greedy = p.temperature == 0 and s.grammar is None and not hp
             bm, use_samp = None, False
             if want and not greedy and not host and not s.forks and not (strict(s) and it.tree.tokens):
-                if s.grammar is not None:
-                    if want == 1 and db and hasattr(s.grammar, "bitmask") and (p.temperature == 0 or ds):
-                        bm = s.grammar.bitmask()
+                if s.grammar is not None or p.allowed_token_ids:
+                    if want == 1 and db and (s.grammar is None or hasattr(s.grammar, "bitmask")) and (p.temperature == 0 or ds):
+                        bm = s.grammar.bitmask() if s.grammar is not None else None
+                        if p.allowed_token_ids:
+                            a = allowed_mask(p.allowed_token_ids, self.backend.vocab_size)
+                            bm = a if bm is None else bm & a
                         use_samp = True
-                elif ds:
+                elif ds or dev:
                     use_samp = True
             work.append(Work(s.sid, it.tokens, s.computed, s.blocks, want, greedy, it.spec, it.parents, feats_on,
                              use_samp, p.temperature, p.top_p, p.top_k, s.seed, s.nout, bm, False, s.blocks_ver,
-                             it.spec and use_samp and p.temperature > 0 and p.accept == "rejection"))
+                             it.spec and use_samp and p.temperature > 0 and p.accept == "rejection", edits(s) if use_samp and dev else None))
         return work, total_want
 
     def _validate(self, work, total_want, logits):
@@ -281,6 +302,8 @@ class Engine:
             s = it.seq
             if it.want != 1 or it.spec != bool(self.width) or it.tree.tokens or s.finished or s.grammar is not None or s.gate is not None or s.forks or s.restore is not None:
                 return False
+            if w.edits is not None or w.bitmask is not None:   # penalties need the token in flight (task: bias, min_p, logprobs and allowed
+                return False                                    # ids could chain by copying their fields)
             if not (w.greedy or w.sample) or s.nout + 1 >= s.limit:
                 return False
             if self.width and (not (w.greedy or (w.sample and self.caps["round_step"])) or s.params.stop_sequences):
@@ -511,9 +534,11 @@ class Engine:
                     r = self._append(s, t)
                     o = out.get(s.sid)
                     if o is None:
-                        out[s.sid] = RequestOutput(s.rid, s.index, [t])
+                        o = out[s.sid] = RequestOutput(s.rid, s.index, [t])
                     else:
                         o.token_ids.append(t)
+                    if s.params.logprobs is not None:   # the device's (gc.h 1.5 GC_W_LOGPROBS)
+                        o.logprobs = (o.logprobs or []) + [self.backend.logprobs_out[s.sid]]
                     m["generation_tokens"] += 1
                     s.computed = len(s.tokens) - 1
                     if r != "error":
@@ -568,7 +593,14 @@ class Engine:
             fo += n
             if s.computed < s.nprompt:
                 s.prefilled += min(s.computed + n, s.nprompt) - s.computed
-            want = it.want
+            want, pr = it.want, it.prompt_rows
+            if pr:   # the chunk's wanted rows start at the first unscored position; row j predicts the prompt token after it (O(V) each)
+                st = max(base, len(s.plp))
+                s.plp += [logprobs(res[off + j], s.tokens[st + j + 1], s.params.prompt_logprobs) for j in range(pr)]
+                off, want = off + pr, want - pr
+                if len(s.plp) == s.nprompt - 1:
+                    o = self._out.setdefault(s.sid, RequestOutput(s.rid, s.index, []))
+                    o.prompt_logprobs = [None] + s.plp
             s.computed += n
             if not want:
                 c = self.kv.commit(s)
@@ -617,7 +649,8 @@ class Engine:
                 if t < 0:
                     reason[s.sid] = "error"
                     continue
-                lp = None if s.params.logprobs is None else logprobs(res[o + u], t, s.params.logprobs)
+                lp = None if s.params.logprobs is None else (self.backend.logprobs_out[s.sid] if isinstance(res, list) else
+                                                             logprobs(res[o + u], t, s.params.logprobs))
                 g = s.gate
                 r = self._append(s, t)
                 self._emit(s, [t], lp=lp)

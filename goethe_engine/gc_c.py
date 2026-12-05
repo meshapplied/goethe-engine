@@ -16,12 +16,15 @@ from .backend import KVGeometry, Work as W
 from .pack_backend import caps_of_bucket, numerics_of
 from .spec import rounds_off
 
-ABI_MAJOR, ABI_MINOR = 1, 0   # 1.1 adds state_pages, 1.2 embed/seq2seq, 1.3 device sample/bitmask/async/flat, 1.4 per-item accept
+ABI_MAJOR, ABI_MINOR = 1, 0   # 1.1 adds state_pages, 1.2 embed/seq2seq, 1.3 device sample/bitmask/async/flat, 1.4 per-item accept, 1.5 edits
 OK, E_DEVICE, E_CAPACITY = 0, -4, -7
 OPEN_SPEC, OPEN_NO_CHECK = 1, 2
 L_PAGED, L_DEVICE_ARGMAX, L_SPEC, L_BOUNDED = 1, 2, 4, 8
 L_DEVICE_SAMPLE, L_DEVICE_BITMASK, L_ASYNC, L_FLAT = 1 << 6, 1 << 7, 1 << 8, 1 << 9
-W_GREEDY, W_SPEC, W_FEATS, W_SAMPLE, W_BITMASK, W_PREV_TOKEN, W_REJECT = 1, 2, 4, 8, 16, 32, 64
+W_GREEDY, W_SPEC, W_FEATS, W_SAMPLE, W_BITMASK, W_PREV_TOKEN, W_REJECT, W_EDITS, W_LOGPROBS = 1, 2, 4, 8, 16, 32, 64, 128, 256
+DEVICE_PARAMS = ((1 << 10, ("min_p",)), (1 << 11, ("repetition_penalty", "presence_penalty", "frequency_penalty")), (1 << 12, ("logit_bias",)),
+                 (1 << 13, ("logprobs",)))   # 1.5 layout bit -> the sampling parameters a token row applies on the device
+LOGPROBS_MAX = 20
 S_HOST_LOGITS, S_FLAT = 1, 4
 KV_DTYPE = {0: "f16", 1: "fp8"}
 
@@ -70,7 +73,9 @@ class Work(C.Structure):
                 ("blocks", _P_U32), ("n_blocks", C.c_uint32), ("want", C.c_uint32),
                 ("temperature", C.c_float), ("top_p", C.c_float), ("top_k", C.c_uint32),
                 ("bitmask_words", C.c_uint32), ("seed", C.c_uint64), ("step_idx", C.c_uint64),
-                ("bitmask", _P_U32)]
+                ("bitmask", _P_U32), ("min_p", C.c_float), ("repetition_penalty", C.c_float), ("presence_penalty", C.c_float),
+                ("frequency_penalty", C.c_float), ("n_counts", C.c_uint32), ("n_bias", C.c_uint32), ("count_tokens", _P_I32),
+                ("counts", _P_U32), ("bias_tokens", _P_I32), ("bias", _P_F32), ("logprobs", C.c_uint32), ("pad3", C.c_uint32)]
 
 
 class BatchFlat(C.Structure):
@@ -91,7 +96,8 @@ class StepIn(C.Structure):
 class StepOut(C.Structure):
     _fields_ = [("size", C.c_uint32), ("n_rows", C.c_uint32), ("tokens", _P_I32), ("tokens_cap", C.c_uint32),
                 ("pad0", C.c_uint32), ("counts", _P_U32), ("logits", C.c_void_p), ("logits_cap", C.c_uint64),
-                ("logits_dev", C.c_uint64), ("feats", C.c_void_p), ("feats_cap", C.c_uint64)]
+                ("logits_dev", C.c_uint64), ("feats", C.c_void_p), ("feats_cap", C.c_uint64), ("logprobs", C.c_void_p),
+                ("logprob_tokens", C.c_void_p), ("logprobs_cap", C.c_uint64)]
 
 
 _P_WORK = P_(Work)
@@ -118,6 +124,7 @@ class _StepBuf:
         self.one_ar = self.one_blks = None
         self.in_flight = False
         self.meta = None
+        self.lp_rows = []
 
     def grow_counts(self, n):
         cap = max(n, self.cnt_cap * 2, 8)
@@ -403,6 +410,8 @@ class GcBackend:
         self.device_argmax = bool(lo.flags & L_DEVICE_ARGMAX)
         self.device_sample = bool(lo.flags & L_DEVICE_SAMPLE)
         self.device_bitmask = bool(lo.flags & L_DEVICE_BITMASK)
+        self.device_params = frozenset(k for bit, ks in DEVICE_PARAMS if lo.flags & bit for k in ks)
+        self.logprobs_out = {}   # sid -> (log-probability, top [(token, log-probability)]) of its GC_W_LOGPROBS row in the last step unpacked
         self.async_step = bool(lo.flags & L_ASYNC) and hasattr(self.L, "gc_step_begin") and hasattr(self.L, "gc_step_wait")
         self.spec_prev_token = bool(self.async_step and self.spec and (b.get("spec_caps") or {}).get("prev_token"))
         self.flat_batch = bool(lo.flags & L_FLAT)
@@ -529,6 +538,9 @@ class GcBackend:
         fl |= W_SAMPLE | (self.reject_bit if w.reject else 0) if w.temperature > 0 else W_GREEDY
         if w.bitmask is not None:
             fl |= W_BITMASK
+        e = w.edits
+        if e is not None:
+            fl |= (W_EDITS if e[0] or e[1] != 1 or e[2] or e[3] or e[5] else 0) | (W_LOGPROBS if e[6] is not None else 0)
         return fl
 
     def _pack_flat(self, slot, work, dev_tok, pad_cols):
@@ -722,6 +734,18 @@ class GcBackend:
                 wi.bitmask_words, wi.bitmask = bw, bm.ctypes.data_as(_P_U32)
             else:
                 wi.bitmask_words, wi.bitmask = 0, None
+            if fl & W_EDITS:   # O(distinct tokens + biases) per item
+                e = w.edits
+                wi.min_p, wi.repetition_penalty, wi.presence_penalty, wi.frequency_penalty = e[:4]
+                ct, b = e[4], e[5]
+                keep = ((C.c_int32 * len(ct))(*ct), (C.c_uint32 * len(ct))(*ct.values()), (C.c_int32 * len(b))(*(t for t, _ in b)),
+                        (C.c_float * len(b))(*(x for _, x in b)))
+                wi.n_counts, wi.n_bias = len(ct), len(b)
+                wi.count_tokens, wi.counts, wi.bias_tokens, wi.bias = keep
+                slot.bm_keep.append(keep)
+            if fl & W_LOGPROBS:
+                wi.logprobs = w.edits[6]
+                slot.lp_rows.append((w.sid, rows, w.edits[6]))
             rows += (spec_w if dev_tok and w.spec and spec_w > want else want)
             if w.feats:
                 nf += nt
@@ -760,7 +784,13 @@ class GcBackend:
             out.feats, out.feats_cap = ft.ctypes.data, ft.size
         else:
             out.feats, out.feats_cap = None, 0
-        slot.meta = (n, dev_tok, nf, lg, ft)
+        lp = None
+        if dev_tok and slot.lp_rows:
+            lp = np.empty((rows, 1 + LOGPROBS_MAX), np.float32), np.empty((rows, LOGPROBS_MAX), np.int32)
+            out.logprobs, out.logprob_tokens, out.logprobs_cap = lp[0].ctypes.data, lp[1].ctypes.data, rows
+        else:
+            out.logprobs, out.logprob_tokens, out.logprobs_cap = None, None, 0
+        slot.meta = (n, dev_tok, nf, lg, ft, lp)
 
     def _pack_one(self, slot, w, pad_cols):
         # Fast O(1) path for single-sequence greedy/spec steps (avoids dict churn & loops, <5us/round).
@@ -801,19 +831,23 @@ class GcBackend:
         return rows, 0
 
     def _pack(self, slot, work, pad_cols=0):
-        dev_tok = self._can_dev_tok(work)
+        dev_tok, slot.lp_rows = self._can_dev_tok(work), []   # (sid, row, n) of each GC_W_LOGPROBS item
         if (dev_tok and len(work) == 1 and work[0].parents is None and not work[0].feats
                 and work[0].bitmask is None and not work[0].sample and len(work[0].tokens) == 1):
             rows, nf = self._pack_one(slot, work[0], pad_cols)
         else:
-            use_flat = getattr(self, "flat_batch", False) and (len(work) > 1 or not getattr(self, "spec", False))
+            use_flat = (getattr(self, "flat_batch", False) and (len(work) > 1 or not getattr(self, "spec", False))
+                        and not (dev_tok and any(w.edits is not None for w in work)))   # 1.5 fields have no flat form
             rows, nf = (self._pack_flat if use_flat else self._pack_work)(slot, work, dev_tok, pad_cols)
         self._pack_out(slot, len(work), dev_tok, rows, nf)
         return dev_tok
 
     def _unpack(self, slot):
-        n, dev_tok, nf, lg, ft = slot.meta
+        n, dev_tok, nf, lg, ft, lp = slot.meta
         slot.meta = None
+        if lp is not None:
+            v, ids = lp
+            self.logprobs_out = {sid: (float(v[r, 0]), [(int(ids[r, i]), float(v[r, 1 + i])) for i in range(k)]) for sid, r, k in slot.lp_rows}
         if dev_tok:
             counts, tok = slot.counts, slot.tok_out
             if n == 1:

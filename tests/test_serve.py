@@ -251,6 +251,22 @@ def test_min_tokens_holds_the_end_back_and_a_stop_string_can_stay(srv):
     assert st == 200 and (j["choices"][0]["text"], j["usage"]["completion_tokens"]) == ("xx", 3), j   # the stop is looked for from token 3
 
 
+def test_prompt_logprobs_and_allowed_token_ids(srv):
+    """prompt_logprobs: None for the first prompt token, then each one's entry holding it; allowed_token_ids bounds the text; a streamed
+    prompt_logprobs and an id outside the vocabulary refuse."""
+    base, _ = srv
+    st, j = call(base, "/v1/completions", dict(prompt="hello", max_tokens=2, temperature=0, prompt_logprobs=1))
+    pl = j["prompt_logprobs"]
+    assert st == 200 and len(pl) == 5 and pl[0] is None and all(str(t) in e and e[str(t)]["logprob"] <= 0 for t, e in zip(b"ello", pl[1:])), j
+    st, j = call(base, "/v1/completions", dict(prompt="hello", max_tokens=8, temperature=1.0, seed=3, allowed_token_ids=list(b"ab")))
+    assert st == 200 and set(j["choices"][0]["text"]) <= set("ab") and "prompt_logprobs" not in j, j
+    assert call(base, "/v1/completions", dict(prompt="h", max_tokens=1, prompt_logprobs=0))[1]["prompt_logprobs"] == [None]   # one token: none scored
+    for body, param in ((dict(prompt_logprobs=1, stream=True), "prompt_logprobs"), (dict(allowed_token_ids=[999]), "allowed_token_ids"),
+                        (dict(allowed_token_ids=[]), "allowed_token_ids")):   # empty: refused, never read as every id
+        st, r = call(base, "/v1/completions", dict(dict(prompt="hi", max_tokens=2), **body))
+        assert st == 400 and r["error"]["param"] == param, (body, r)
+
+
 def test_response_format_starts_after_a_reasoning_block_the_prompt_opened(srv, monkeypatch):
     """A template that ends the prompt inside a reasoning block (Qwen4 by default) gets its JSON after the block closes; a template that
     opens none gets it from the first token. Either way response_format's content is the schema's JSON and a forced tool_choice's

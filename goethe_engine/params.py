@@ -29,7 +29,7 @@ def declared(task, bucket=None):
 
 
 def errors(sch, v, path):
-    """Violations of a JSON Schema subset (type, enum, minimum, exclusiveMinimum, maximum, minLength, maxItems, pattern, anyOf, items,
+    """Violations of a JSON Schema subset (type, enum, minimum, exclusiveMinimum, maximum, minLength, minItems, maxItems, pattern, anyOf, items,
     uniqueItems, properties, required, additionalProperties false or a schema) as text."""
     out, t = [], sch.get("type")
     kinds = {"number": (int, float), "integer": (int,), "string": (str,), "boolean": (bool,), "array": (list,), "object": (dict,),
@@ -52,6 +52,8 @@ def errors(sch, v, path):
     if isinstance(v, list):
         if "maxItems" in sch and len(v) > sch["maxItems"]:
             out.append(f"{path}: at most {sch['maxItems']} items")
+        if "minItems" in sch and len(v) < sch["minItems"]:
+            out.append(f"{path}: at least {sch['minItems']} items")
         if sch.get("uniqueItems") and len({json.dumps(x, sort_keys=True) for x in v}) < len(v):
             out.append(f"{path}: items must be unique")
         for i, x in enumerate(v):

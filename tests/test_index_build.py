@@ -354,6 +354,7 @@ def day_one_pack(tmp_path, key, mocklib, spec=False, **caps):
     ({"GCK_MOCK_CHUNK_SKEW": "1"}, {}, ["target.mock.K1.2.256: a prompt continues differently whole and in 16-token chunks",
                                         "target.mock.K1.8.256: a prompt continues differently whole and in 16-token chunks"], None),
     ({"GCK_MOCK_BATCH_SKEW": "1"}, {}, ["not batch invariant"], None),
+    ({"GCK_MOCK_EDIT_SKEW": "1"}, {}, ["sampling parameters applied on the device differ from the host sampler's"], None),
     ({}, dict(checkpoints="turn"), [], {"target.mock.K1.2.256": ["batch", "chunk", "restore"],
                                         "target.mock.K1.8.256": ["batch", "chunk", "restore"]}),
     ({}, dict(checkpoints="block"), ["K1.2.256: declares spec_caps.checkpoints block", "K1.8.256: declares spec_caps.checkpoints block"], None),

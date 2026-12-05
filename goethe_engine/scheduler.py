@@ -28,7 +28,7 @@ class Config:
 class Sequence:
     __slots__ = ("sid", "rid", "index", "params", "seed", "grammar", "tokens", "nprompt", "arrival", "limit",
                  "stop_len", "key", "blocks", "blocks_ver", "computed", "tpages", "restore", "hit", "prefilled",
-                 "preemptions", "preempted", "forks", "finished", "compiled", "gate", "probe")
+                 "preemptions", "preempted", "forks", "finished", "compiled", "plp", "gate", "probe")
 
     def __init__(self, sid, rid, index, prompt, params, arrival, seed, grammar, limit):
         self.sid, self.rid, self.index, self.params, self.seed, self.grammar = sid, rid, index, params, seed, grammar
@@ -46,6 +46,7 @@ class Sequence:
         self.forks = params.n - 1 if index == 0 else 0
         self.finished = None
         self.compiled = None
+        self.plp = None if params.prompt_logprobs is None else []   # (log-probability, top) of prompt tokens 1 .. nprompt - 1 so far
         self.probe = None  # ((cache version, tokens), prompt tokens a snapshot cache would serve): KVManager.probe
 
     @property
@@ -70,7 +71,13 @@ class Item:
     @property
     def want(self):
         s, nt = self.seq, len(self.tree.tokens)
-        return nt + 1 if s.computed + self.n - nt >= len(s.tokens) else 0
+        return self.prompt_rows + (nt + 1 if s.computed + self.n - nt >= len(s.tokens) else 0)
+
+    @property
+    def prompt_rows(self):
+        """Rows of this chunk wanted before its sampled one for prompt_logprobs: each that predicts a prompt token not yet scored."""
+        s = self.seq
+        return 0 if s.plp is None else max(0, min(s.computed + self.n, s.nprompt - 1) - max(s.computed, len(s.plp)))
 
     @property
     def parents(self):
@@ -84,8 +91,14 @@ def strict(s):
     return s.params.accept == "rejection" and s.params.temperature > 0
 
 
-def chunk(s, need, snaps=False):
-    """Tokens of the next chunk: a page pack's prompt stops before its last token, where the state is snapshotted."""
+PLP_BYTES = 64 << 20   # host bytes of prompt_logprobs rows (float32 x vocab) one sequence brings back per step
+
+
+def chunk(s, need, snaps=False, vocab=1 << 30):
+    """Tokens of the next chunk: a page pack's prompt stops before its last token, where the state is snapshotted; a prompt still scored for
+    prompt_logprobs takes at most PLP_BYTES of rows."""
+    if s.plp is not None and len(s.plp) < s.nprompt - 1:
+        need = min(need, max(1, PLP_BYTES // (4 * vocab)))
     if snaps and s.computed < s.nprompt - 1 < s.computed + need:
         return s.nprompt - 1 - s.computed
     return need - 1 if need > 1 and s.nout and strict(s) else need
@@ -155,7 +168,7 @@ class Scheduler:
             s = running[i]
             need = len(s.tokens) - s.computed
             if need > 1:
-                need = chunk(s, need, snaps)
+                need = chunk(s, need, snaps, self.vocab)
             t = trees.get(s.sid, empty) if trees else empty
             nt = len(t.tokens)
             if need + nt > budget:
@@ -205,7 +218,7 @@ class Scheduler:
                     continue
             kv.attach(s)
             need = len(s.tokens) - s.computed
-            n = min(chunk(s, need, snaps) if need > 1 else need, budget)
+            n = min(chunk(s, need, snaps, self.vocab) if need > 1 else need, budget)
             if need == 1 and strict(s) and s.nout:
                 n = 0  # the anchor alone: next step's decode carries its drafts
             pairs = kv.reserve(s, s.computed + n)

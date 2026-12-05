@@ -173,6 +173,39 @@ def test_parallel_sampling_forks_with_cow():
     assert len(eng.kv.pool.free) + eng.metrics()["kv_tree_blocks"] == 64
 
 
+def test_prompt_logprobs_score_every_prompt_token_and_allowed_ids_bound_the_sample():
+    """prompt_logprobs: each prompt token after the first scored as that prefix alone would sample it (raw logits), whatever the chunking,
+    never served from the prefix cache; allowed_token_ids: every sampled token is one of them."""
+    p = prompt(9)
+
+    def scored(budget, cache=True):
+        eng, _ = make(blocks=64, bs=4, max_num_batched_tokens=budget, prefix_cache=cache)
+        eng.add_request("w", p, P(max_tokens=1))   # caches the prompt's blocks
+        run(eng)
+        eng.add_request("a", p, P(max_tokens=2, prompt_logprobs=2))
+        return next(o.prompt_logprobs for o in run(eng) if o.prompt_logprobs)
+    want = [None]
+    for k in range(1, len(p)):
+        eng, _ = make(blocks=64, bs=4)
+        eng.add_request("r", p[:k], P(max_tokens=1, logprobs=2, logit_bias=((p[k], 100.0),)))
+        want.append(next(o.logprobs[0] for o in run(eng) if o.logprobs))
+    assert all(scored(b) == want for b in (2048, 3, 1)) and scored(2048, False) == want
+    from goethe_engine import scheduler
+    eng, be = make(blocks=64, bs=4)
+    widest, step = [], be.step
+    be.step = lambda work, *a, **k: (widest.append(max(len(w.tokens) for w in work)), step(work, *a, **k))[1]
+    old, scheduler.PLP_BYTES = scheduler.PLP_BYTES, 4 * be.vocab_size * 3   # 3 rows of host logits per step at most
+    try:
+        eng.add_request("a", p, P(max_tokens=2, prompt_logprobs=2))
+        assert next(o.prompt_logprobs for o in run(eng) if o.prompt_logprobs) == want and max(widest) == 3, widest
+    finally:
+        scheduler.PLP_BYTES = old
+    eng, _ = make(blocks=64, bs=4)
+    for i in range(8):
+        eng.add_request(i, prompt(5, i), P(max_tokens=6, temperature=1.0, seed=i, allowed_token_ids=(3, 17, 30)))
+    assert {t for o in run(eng) for t in o.token_ids} <= {3, 17, 30}
+
+
 def test_a_gated_grammar_starts_after_its_closing_token():
     """grammar_after: tokens up to and including the closing one are sampled free, the grammar constrains every one after it; without
     the gate it constrains from the first."""
