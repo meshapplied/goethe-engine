@@ -246,6 +246,26 @@ def test_pack_check_proves_a_chunked_prefill_and_a_declared_restore(tmp_path, ke
     assert (not f) if fails is None else any(fails in x for x in f), f
 
 
+def test_a_refused_decode_class_costs_only_its_class(tmp_path, key, mocklib, monkeypatch):
+    """A decode class whose requests the engine refuses (ValueError) is a named failure; the other classes are still recorded."""
+    from goethe_engine.engine import Engine
+    add = Engine.add_request
+
+    def refuse(self, rid, prompt, params, *a, **kw):
+        if params.temperature == 0.7:
+            raise ValueError("refused")
+        return add(self, rid, prompt, params, *a, **kw)
+    monkeypatch.setattr(Engine, "add_request", refuse)
+    sp, pack = spec_dir(str(tmp_path / "s"), mocklib), str(tmp_path / "toy.gcpack")
+    B.build(sp, pack, key.priv, cuda="12.8")
+    monkeypatch.setattr(sign, "TRUSTED_KEY_IDS", (key.kid,))
+    with pytest.raises(SystemExit):
+        P.main(["check", pack, "--weights", str(tmp_path / "s" / "w.gguf"), "--sku", "mock", "--cells"])
+    r = json.load(open(pack + ".check.json"))["arches"]["sm_120a"]
+    assert any("temperature 0.7" in f and "refused" in f for f in r["failures"]), r["failures"]
+    assert all([c["temperature"] for c in x["by"]] == [1.0, 0.0] for x in r["decode"].values()), r["decode"]
+
+
 @pytest.mark.parametrize("env,lanes,fails,cells", [
     *[(e, n, f, c) for e, n, f in (({}, None, None),
                                    ({"GCK_MOCK_CHUNK_SKEW": "1"}, None, "16-token chunks"),

@@ -100,7 +100,7 @@ SEEDS = (1, 2, 3)
 DRAWS = 4096     # seeded continuations per side of a rejection pair's distribution test
 TTFT_REPS = 8    # timed single prefills and timed steps of B; each side keeps its fastest
 DECODE = (16, 3)   # decode cell: tokens per request after its first, runs per side; each side keeps its fastest
-DECODE_BY = ((0.7, 8), (1.0, 8), (0.0, 2048))   # the decode cell's other classes, one run per side: (temperature, prompt tokens), a long
+DECODE_BY = ((0.7, 8), (1.0, 8), (0.0, 2048))   # the decode cell's other classes, timed as it is: (temperature, prompt tokens), a long
                                                 # one cut to the pool
 HIT = 8          # tokens per request of the prefix-hit proof: B = 8 of them fit beside their shared prefix in a small pool at once
 
@@ -359,8 +359,8 @@ def _check(model, drafter, n, draws, cells):
             if plen < want and plen <= DECODE_BY[0][1]:   # no long prompt fits beside B of them: no long class
                 continue
             try:
-                one, both = rate(mo, 1, t, plen, 1), rate(mo, lanes, t, plen, 1)   # one run each: the handle is warm from the cell's own
-            except RuntimeError as e:
+                one, both = rate(mo, 1, t, plen), rate(mo, lanes, t, plen)   # the fastest of DECODE[1] runs each, as the cell's own
+            except (RuntimeError, ValueError) as e:   # a refused request (ValueError) costs its class, never the check
                 failures.append(f"{bid}: a decode request fails (temperature {t}, {plen} prompt tokens): {e}")
                 continue
             out.append(dict(temperature=t, ctx=plen, gain=round(both / one, 3), one_tok_s=round(one, 1), batch_tok_s=round(both, 1)))
