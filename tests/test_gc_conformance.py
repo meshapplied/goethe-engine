@@ -9,6 +9,7 @@ import os
 import random
 from dataclasses import replace
 
+import numpy as np
 import pytest
 
 from conftest import fake_greedy
@@ -235,7 +236,7 @@ def test_abi_1_0_struct_sizes_still_load(make, tmp_path, key, mocklib):
     import ctypes as C
     from goethe_engine import gc_c
     be = make()
-    assert be.L.gc_abi_version() == (1 << 16 | 5) and be.state_pages == 0
+    assert be.L.gc_abi_version() == (1 << 16 | 6) and be.state_pages == 0
 
     class Open10(C.Structure):
         _fields_ = gc_c.OpenParams._fields_[:-1]
@@ -345,6 +346,112 @@ def test_device_edits_match_the_host_sampler(make, monkeypatch):
         assert all(abs(a - b) < 1e-5 for x, y in zip(dl, hl) for a, b in zip([x[0]] + [v for _, v in x[1]], [y[0]] + [v for _, v in y[1]]))
     monkeypatch.setenv("GCK_MOCK_EDIT_SKEW", "1")
     assert run(True) != dev and run(False) == host
+
+
+IMG = 7   # the image placeholder id: a supplied row replaces its embedding, so any id serves
+
+
+def image_req(be, seed, gh=2, gw=2):
+    """3 text tokens, an image of gh x gw rows (seeded float16 rows), 2 text tokens: (tokens, media) with t, h, w rope positions (the text
+    after the image continues past its largest position) and the decode rope delta that follows from them."""
+    n, q, d = gh * gw, 3 + max(gh, gw), be.layout.rows_dim * (1 + be.layout.deepstack)
+    rows = np.random.default_rng(seed).uniform(-1, 1, (n, d)).astype(np.float16)
+    pos = np.array([[0, 1, 2] + [3] * n + [q, q + 1], [0, 1, 2] + [3 + i for i in range(gh) for _ in range(gw)] + [q, q + 1],
+                    [0, 1, 2] + [3 + j for _ in range(gh) for j in range(gw)] + [q, q + 1]], np.int32)
+    return [3, 9, 4] + [IMG] * n + [5, 6], (list(range(3, 3 + n)), rows, pos, q + 2 - (5 + n))
+
+
+def run_media(be, reqs, k=4, split=None):
+    """Requests {sid: (tokens, media or None)} stepped together on the backend: a prefill (in two chunks at `split` when given), then k
+    greedy decodes at each one's rope delta; {sid: (the prefill's last logits row, the decoded tokens)}. Releases every sid."""
+    bs = be.layout.block_size
+    nb = -(-(max(len(t) for t, _ in reqs.values()) + k) // bs)
+    blocks = {sid: list(range(i * nb, (i + 1) * nb)) for i, sid in enumerate(reqs)}
+
+    def cut(t, md, a, b):   # tokens a:b and their media, row indices from a (a chunk without image rows supplies none)
+        if md is None:
+            return t[a:b], None
+        at, rows, pos, delta = md
+        keep = [i for i, x in enumerate(at or ()) if a <= x < (b or len(t))]
+        return t[a:b], (*(([at[i] - a for i in keep], rows[keep]) if keep else (None, None)), None if pos is None else pos[:, a:b], delta)
+    parts = [(0, split), (split, None)] if split else [(0, None)]
+    for a, b in parts:
+        lg = be.step([Work(sid, ct, a, blocks[sid], int(b is None), media=cm) for sid, (t, md) in reqs.items() for ct, cm in [cut(t, md, a, b)]])
+    out = {sid: (lg[i], [int(np.argmax(lg[i]))]) for i, sid in enumerate(reqs)}
+    for j in range(k - 1):
+        lg = be.step([Work(sid, [out[sid][1][-1]], len(t) + j, blocks[sid], 1, media=md and (None, None, None, md[3]))
+                      for sid, (t, md) in reqs.items()])
+        for i, sid in enumerate(reqs):
+            out[sid][1].append(int(np.argmax(lg[i])))
+    for sid in reqs:
+        be.release(sid)
+    return out
+
+
+def media_only(be):
+    if not be.media_image or be.layout.pos_dims != 3:
+        pytest.skip("the runtime takes no image rows with t, h, w positions (gc.h 1.6)")
+
+
+def test_image_rows_and_positions_change_tokens(make):
+    """gc.h 1.6: supplied rows replace the placeholder's embedding and explicit positions its rope; other rows, the token embedding,
+    default positions or another decode delta each change what follows, and a text request after them reads none of it."""
+    be = make()
+    media_only(be)
+    text = gen(be, prompts(be, 1), max_num_seqs=1)
+    t, md = image_req(be, 1)
+    base = run_media(be, {1: (t, md)})[1]
+    for other in [None, (md[0], image_req(be, 2)[1][1], md[2], md[3]), (md[0], md[1], None, md[3]), (*md[:3], md[3] + 1)]:
+        got = run_media(be, {1: (t, other)})[1]
+        assert not np.array_equal(got[0], base[0]) or got[1] != base[1], other
+    assert gen(be, prompts(be, 1), max_num_seqs=1) == text
+
+
+def test_an_image_batch_equals_each_request_alone(make):
+    """A step of image and text requests gives each what it gets alone, and an image prefill split inside the image what it gets whole."""
+    be = make()
+    media_only(be)
+    batch_only(be)
+    reqs = {1: image_req(be, 1), 2: ([3, 9, 4, 5, 6, 8], None), 3: image_req(be, 3, 2, 4)}
+    together = run_media(be, reqs)
+    for sid, r in reqs.items():
+        alone = run_media(be, {sid: r})[sid]
+        assert np.array_equal(alone[0], together[sid][0]) and alone[1] == together[sid][1], sid
+    for at in (4, 5):
+        split = run_media(be, {1: reqs[1]}, split=at)[1]
+        assert np.array_equal(split[0], together[1][0]) and split[1] == together[1][1], at
+
+
+@pytest.mark.skipif(bool(REAL), reason="the mock's patch size; a pack's comes from its encode bucket's io.in")
+def test_encode_media_is_per_item_and_refuses_a_bad_grid(make):
+    """gc_encode_media: items encoded together give the rows each gives alone (t * h * w / merge^2 each); a grid off the merge is refused."""
+    be = make()
+    media_only(be)
+    rng = np.random.default_rng(0)
+    a, b = rng.standard_normal((16, 6)), rng.standard_normal((32, 6))
+    ra, rb, both = be.encode_media([[1, 4, 4]], a), be.encode_media([[2, 2, 8]], b), be.encode_media([[1, 4, 4], [2, 2, 8]], np.vstack([a, b]))
+    assert ra.shape == (4, be.layout.rows_dim * (1 + be.layout.deepstack)) and len(rb) == 8
+    assert np.array_equal(both, np.vstack([ra, rb])) and not np.array_equal(ra, be.encode_media([[1, 4, 4]], a + 1)[:4])
+    with pytest.raises(RuntimeError, match="multiples of merge"):
+        be.encode_media([[1, 3, 4]], a[:12])
+
+
+@pytest.mark.skipif(bool(REAL), reason="a 1.5 caller against the mock")
+def test_a_1_5_caller_is_read_as_1_5(tmp_path, key, mocklib, monkeypatch):
+    """A caller whose gc_work is 1.5's size gets 1.5 behaviour from a 1.6 runtime: the 1.6 fields past its size are never read (a rope
+    delta there changes nothing), while a 1.6 caller's delta does."""
+    from goethe_engine import gc_c
+    pack, w, _ = toy_pack(str(tmp_path), key, mocklib)
+    req = {1: ([3, 9, 4, 5, 6, 8], (None, None, None, 0))}
+    moved = {1: (req[1][0], (None, None, None, 5))}
+    for size, same in ((gc_c._WORK_SZ, False), (gc_c.Work.n_rows.offset, True)):
+        monkeypatch.setattr(gc_c, "_WORK_SZ", size)
+        be = GcBackend(pack, w, sku="mock", trusted=(key.kid,))
+        try:
+            a, b = run_media(be, moved)[1], run_media(be, req)[1]
+        finally:
+            be.close()
+        assert (np.array_equal(a[0], b[0]) and a[1] == b[1]) == same, size
 
 
 @pytest.mark.skipif(bool(REAL), reason="mock ABI 1.3 device bitmask parity")

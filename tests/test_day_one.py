@@ -1,12 +1,13 @@
 """Pack ABI minor 5: the day-one fields every bucket writes (platform, mesh; on targets every spec_caps key, invariant_over, io.bounds,
-kv_groups), refused when absent or inconsistent, honoured by params.check and checked against the runtime's layout at open."""
+kv_groups), refused when absent or inconsistent, honoured by params.check and checked against the runtime's layout at open; minor 6:
+image input, declared whole or refused."""
 import pytest
 
-from goethe_engine import gc_c, pack as P, params
+from goethe_engine import build as B, gc_c, pack as P, params
 from goethe_engine.errors import InvalidParameter
 from goethe_engine.gc_c import GcBackend
 from test_pack import minor_fields
-from toypack import toy_pack
+from toypack import INDEX1, toy_pack
 
 
 def caps(**kw):
@@ -42,6 +43,7 @@ def drop(k, sub=None):
     (lambda b: (b["spec_caps"].update(checkpoints="turn"), b["invariant_over"].append("restore")), None),
     (drop("bounds", "io"), "io.bounds is required"),
     (drop("kv_groups"), "kv_groups is required"),
+    (lambda b: b.update(state_groups=[]), "before it no state_groups"),                   # one table per minor: old engines read kv_groups
     (lambda b: b.update(kv_groups=[]), None),                                              # no KV declared: refused at open, below
     (group(layers=[1]), "each attention layer 0 .. N-1 exactly once"),
     (lambda b: b["kv_groups"].append(dict(b["kv_groups"][0])), "each attention layer 0 .. N-1 exactly once"),
@@ -146,3 +148,159 @@ def test_a_bucket_without_checkpoints_gets_no_snapshot_pages(tmp_path, key, mock
     be = GcBackend(pack, w, sku="mock", trusted=(key.kid,), B=2)
     assert be.L.gck_mock_last_state_pages() == pages
     be.close()
+
+
+IMAGE_IN = dict(patch=16, temporal_patch=2, merge=2, min_pixels=4096, max_pixels=1 << 24, mean=[0.5] * 3, std=[0.5] * 3, resample="bicubic")
+
+
+def image_fields(m):
+    """Minor 6 image input on the toy pack: the target's token ids and t, h, w positions, and an image encode bucket of its SKU."""
+    minor_fields(m)
+    m["requires"] = ["image"]
+    t = m["buckets"][0]
+    t["io"].update(image=dict(token=7, start=6, end=8), positions=dict(kind="mrope-thw", sections=[16, 24, 24], interleaved=True))
+    enc = dict(t, id="encode.mock.K1.1.256", kind="encode", io=dict(bounds={}, media="image", **{"in": dict(IMAGE_IN)}, out=dict(dim=2, deepstack=1)),
+               max_patches=1024)
+    m["buckets"].append(enc)
+
+
+def enc(**kw):
+    return lambda m: m["buckets"][-1]["io"]["in"].update(kw)
+
+
+@pytest.mark.parametrize("abi,edit,refused", [
+    ("3.6.0", lambda m: None, None),
+    ("3.5.0", lambda m: None, "image input is a field of minor 6"),
+    ("3.6.0", lambda m: m.update(requires=[]), "lists image in requires"),
+    ("3.6.0", lambda m: m["buckets"].pop(), "io.image needs an image encode bucket of its SKU"),
+    ("3.6.0", lambda m: m["buckets"][0]["io"]["positions"].update(sections=[16, 24]), "io.positions is"),
+    ("3.6.0", lambda m: m["buckets"][0]["io"].pop("positions"), "io.positions is"),
+    ("3.6.0", lambda m: m["buckets"][0]["io"]["image"].pop("end"), "io.image is"),
+    ("3.6.0", enc(merge=0), "io.in is"),
+    ("3.6.0", enc(min_pixels=1 << 25), "io.in is"),
+    ("3.6.0", enc(std=[0.5, 0, 0.5]), "io.in is"),
+    ("3.6.0", enc(resample="nearest"), "io.in is"),
+    ("3.6.0", lambda m: m["buckets"][-1]["io"]["out"].update(deepstack=-1), "io.out is"),
+    ("3.6.0", lambda m: m["buckets"][-1].pop("max_patches"), "max_patches >= 1"),
+    ("3.6.0", lambda m: m["buckets"][-1].pop("kind"), "io.media image is an encode bucket's"),
+])
+def test_minor_6_image_input_is_declared_whole_or_refused(tmp_path, key, mocklib, monkeypatch, abi, edit, refused):
+    """Minor 6: a pack's image input (the target's io.image and io.positions, its SKU's encode bucket with io.media image, io.in, io.out
+    and max_patches) is declared whole and requires image, else refused naming the field."""
+    monkeypatch.setitem(P.FEATURES, "image", "0.3.21")
+    pack, _, _ = toy_pack(str(tmp_path), key, mocklib, abi=abi, mutate=lambda m: (image_fields(m), edit(m)))
+    if refused is None:
+        P.verify(pack, trusted=(key.kid,))
+    else:
+        with pytest.raises(P.PackError, match=refused):
+            P.verify(pack, trusted=(key.kid,))
+
+
+def test_this_engine_refuses_a_pack_that_requires_image(tmp_path, key, mocklib):
+    """No image input is served yet: a pack that requires image is refused by name (fail closed), never loaded as text only."""
+    pack, _, _ = toy_pack(str(tmp_path), key, mocklib, abi="3.6.0", mutate=image_fields)
+    with pytest.raises(P.PackError, match=r"requires \['image'\], which goethe-engine"):
+        P.verify(pack, trusted=(key.kid,))
+
+
+
+def minor6(edit):
+    """The toy pack at minor 6 (state_groups: the mock's K + V row on targets, [] on drafters), then edit applied to every target bucket."""
+    from test_pack import minor_fields
+    return lambda m: (minor_fields(m), [edit(b) for b in m["buckets"] if b["role"] == "target"])
+
+
+def rows(*gs):
+    return lambda b: b["state_groups"].extend(dict(g) for g in gs)
+
+
+def row(i, **kw):
+    return lambda b: b["state_groups"][i].update(kw)
+
+
+RING = dict(name="ngram_ids", addressing="ring", residency="device", format="i32", layers=[0], bytes=4, rows=2)
+GDN = dict(name="gdn", addressing="request", residency="device", format="f32", layers=[0], bytes=64)
+TABLE = dict(name="ngram_table", addressing="global", residency="host", format="bf16", layers=[], bytes=4096)
+
+
+@pytest.mark.parametrize("edit,refused", [
+    (lambda b: None, None),
+    (rows(INDEX1, RING, GDN, TABLE), None),                                                   # K/V, index (r=4), ring, request, global host
+    (lambda b: b.update(kv_groups=[]), r"writes state_groups \(\[\] for none\) and no kv_groups"),
+    (lambda b: b.pop("state_groups"), "writes state_groups"),
+    (rows(dict(TABLE, addressing="a_later_addressing")), "state_groups is a list of"),         # a new addressing changes the fit: refused
+    (rows(dict(TABLE, residency="disk")), "state_groups is a list of"),
+    (rows(dict(TABLE, bytes=0)), "state_groups is a list of"),
+    (rows(dict(GDN, name="kv")), "names .* must be unique"),
+    (rows(dict(GDN, layers=[])), "a request row names its layers"),
+    (rows(dict(INDEX1, ratio=0)), "a paged row writes ratio"),
+    (rows(dict(RING, rows=0)), "a ring row writes rows"),
+    (row(0, layers=[1]), r"attn rows' layers \[1\] must name each attention layer"),
+    (row(0, bytes=3), r"bytes 3 is not K \+ V of its 1 layers"),
+    (row(0, ratio=2, bytes=2), None),                                                         # K + V per token / ratio, rounded up
+    (row(0, format="a_later_format", bytes=3), None),                                         # an open format: sized by its builder
+    (rows(dict(GDN, attn=dict(kv_heads=1, head_dim=1, window=0, scale="none"))), "attn is .* on a paged or ring row"),
+    (rows(dict(RING, attn=dict(kv_heads=1, head_dim=1, window=4, scale="none"), bytes=4, layers=[1])), "needs a window it holds"),
+])
+def test_minor_6_declares_every_state_as_a_row(tmp_path, key, mocklib, edit, refused):
+    """Minor 6: every bucket writes state_groups (no kv_groups): each state a row of addressing, residency, format, layers and bytes (a
+    paged row's ratio, a ring's rows); the attn rows are K + V, each attention layer once; an unknown addressing or residency is refused."""
+    pack, _, _ = toy_pack(str(tmp_path), key, mocklib, abi="3.6.0", mutate=minor6(edit))
+    if refused is None:
+        P.verify(pack, trusted=(key.kid,))
+    else:
+        with pytest.raises(P.PackError, match=refused):
+            P.verify(pack, trusted=(key.kid,))
+
+
+def test_a_minor_5_kv_group_reads_as_a_state_row():
+    """kv_groups (minor 5) read as state rows: K + V paged on the device (ratio 1), or a ring of its ring_rows; attn carries its geometry."""
+    from toypack import KV1
+    g = dict(KV1[0], window=8, ring_rows=8, layers=[1])
+    assert P.state_groups(dict(kv_groups=KV1 + [g])) == [
+        dict(name="kv0", addressing="paged", residency="device", format="f16", layers=[0], bytes=4, ratio=1,
+             attn=dict(kv_heads=1, head_dim=1, window=0, scale="none")),
+        dict(name="kv1", addressing="ring", residency="device", format="f16", layers=[1], bytes=4, rows=8,
+             attn=dict(kv_heads=1, head_dim=1, window=8, scale="none"))]
+    assert P.state_bytes(dict(kv_groups=KV1 + [g]), "device") == dict(per_token=4, per_request=32, fixed=0)
+
+
+def test_host_state_is_planned_checked_at_open_and_never_exceeded(tmp_path, key, mocklib, monkeypatch):
+    """pack plan reports each variant's device and host state bytes; an open refuses when the host has less available than its host rows
+    need (a global row once, request rows per lane), and a runtime that holds more host bytes than they price is refused."""
+    pack, w, _ = toy_pack(str(tmp_path), key, mocklib, abi="3.6.0", mutate=minor6(rows(TABLE, dict(GDN, residency="host"))))
+    m = P.verify(pack, trusted=(key.kid,))
+    st = {v["id"]: v["state"] for v in P.plan(m)}["q4"]
+    assert st == dict(device=dict(per_token=4, per_request=0, fixed=0), host=dict(per_token=0, per_request=64, fixed=4096)), st
+    need = P.host_need([b for b in m["buckets"] if b["role"] == "target"])
+    assert need == 4096 + 64 * max(P.lanes(b) for b in m["buckets"] if b["role"] == "target"), need
+    GcBackend(pack, w, sku="mock", trusted=(key.kid,)).close()
+    monkeypatch.setattr(P, "host_free", lambda: 4095)
+    with pytest.raises(P.PackError, match="of host memory .* available \\(refused\\)"):
+        GcBackend(pack, w, sku="mock", trusted=(key.kid,))
+    monkeypatch.setattr(P, "host_free", lambda: None)   # a platform that does not say: no check
+    monkeypatch.setenv("GCK_MOCK_HOST_BYTES", str(1 << 20))
+    with pytest.raises(P.PackError, match=f"the runtime holds {1 << 20} host bytes, its buckets declare"):
+        GcBackend(pack, w, sku="mock", trusted=(key.kid,))
+
+
+@pytest.mark.parametrize("env,edit,failure", [
+    ({}, lambda b: None, None),
+    ({"GCK_MOCK_INDEX": "1"}, rows(INDEX1), None),
+    ({"GCK_MOCK_INDEX": "1"}, lambda b: None, "a paged state the groups leave out"),
+    ({"GCK_MOCK_STATE_BYTES": "64"}, rows(GDN), None),
+    ({"GCK_MOCK_STATE_BYTES": "64"}, lambda b: None, "a request or ring state the groups leave out"),
+    ({}, rows(INDEX1, RING), None),                                                           # each row's own chunk split runs and passes
+    ({"GCK_MOCK_CHUNK_SKEW": "1"}, rows(RING), "across the ring of state group ngram_ids"),
+    ({"GCK_MOCK_NBLK": "600"}, rows(dict(RING, rows=1024)), None),
+    ({"GCK_MOCK_CHUNK_SKEW": "1", "GCK_MOCK_NBLK": "600"}, rows(dict(RING, rows=1024)), "in chunks of 1025, across the ring"),   # the prompt runs past a long ring
+    ({}, rows(dict(INDEX1, ratio=1 << 20)), "declares state group index, which no pack check proof ran for"),   # no prompt crosses its row
+])
+def test_pack_check_proves_each_state_row(tmp_path, key, mocklib, monkeypatch, env, edit, failure):
+    """pack check: the runtime's KV pool and per-sequence state fit what the rows price, and each compressed or ring row's chunked
+    prefill (split inside a compressed row, across the ring) equals the whole one."""
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    pack, w, _ = toy_pack(str(tmp_path), key, mocklib, abi="3.6.0", mutate=minor6(edit))
+    fs = B.check(pack, w, trusted=(key.kid,), sku="mock")["failures"]
+    assert (not fs) if failure is None else any(failure in f for f in fs), fs

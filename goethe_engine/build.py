@@ -300,6 +300,18 @@ def _check(model, drafter, n, draws, cells):
         new = lambda: (lambda i: [1 + i % v, 1 + i // v % v] + [1 + (i * 7 + j * 13) % v for j in range(k - 2)])(next(c))
         one = lanes * min(first_tokens(mo, [new()])[0] for _ in range(TTFT_REPS))
         return one, min(first_tokens(mo, [new() for _ in range(lanes)])[0] for _ in range(TTFT_REPS))
+    def memory(mo, bid):   # minor 6: the runtime's KV pool and per-sequence state within what state_groups price (host: refused at open)
+        be, lo = mo.backend, getattr(mo.backend, "layout", None)
+        if lo is None or P.semver(be.m["abi"])[1] < 6:
+            return
+        dev = [P.state_bytes(x, "device") for x in {x["variant"]: x for x in be.loaded}.values()]
+        tok, per = lo.num_blocks * lo.block_size, sum(d["per_token"] for d in dev)
+        if lo.kv_bytes > per * tok:
+            failures.append(f"{bid}: the runtime's KV pool is {lo.kv_bytes} bytes, state_groups price its {tok} tokens at {per * tok} "
+                            "(a paged state the groups leave out)")
+        if lo.state_bytes > sum(d["per_request"] for d in dev):
+            failures.append(f"{bid}: the runtime keeps {lo.state_bytes} bytes of state per sequence, state_groups price "
+                            f"{sum(d['per_request'] for d in dev)} (a request or ring state the groups leave out)")
     def edits(mo, bid):   # gc.h 1.5: requests with the parameters the handle applies on the device sample as the host sampler does
         be = mo.backend
         if not getattr(be, "device_params", None):
@@ -420,6 +432,8 @@ def _check(model, drafter, n, draws, cells):
                                by=classes(on, bid, lanes))
     def prompt(mo, k):   # k varied ids inside the vocabulary and the handle's room for n more tokens
         return [1 + (i * 131 + 7) % (mo.backend.vocab_size - 2) for i in range(min(k, (mo.backend.max_len - 2 * n) // 2))]
+    def chunk_prompt(mo):   # 600 tokens, or past the longest ring so its split at rows + 1 wraps. O(buckets x groups)
+        return prompt(mo, max([600] + [g["rows"] + 2 for b in mo.backend.m["buckets"] for g in P.state_groups(b) if g["addressing"] == "ring"]))
     def turn(mo):   # turn 1 runs on past its snapshot, another conversation runs on the slot, then turn 2 (turn 1 + 16 tokens) restores turn 1
         t1, r = prompt(mo, 512), mo.runner
         t2, other = t1 + t1[:16], [1 + (x * 5 + 3) % (mo.backend.vocab_size - 2) for x in t1]
@@ -434,11 +448,14 @@ def _check(model, drafter, n, draws, cells):
         except RuntimeError as e:
             return t2, e
     def chunk(mo, bid, long):   # long prefilled in 16-token chunks, split before its last token and at its last block boundary on this
-        if bid in chunked:      # handle, each compared with the target alone's whole one below
+        if bid in chunked:      # handle, and per state row: inside a compressed row, across a ring; each compared with the target alone's whole one below
             return
         n, bs, outs, ks = len(long), mo.backend.geometry.block_size, {}, set()
-        for split, k in (("in 16-token chunks", 16), ("split before its last token", n - 1), ("split at its last block boundary", (n - 1) // bs * bs)):
-            if not 0 < k < n or k in ks:   # a token budget of k prefills chunks of k, k, ...: the last two make one split each
+        rows = [(f"in chunks of {g['ratio'] + 1}, inside a row of state group {g['name']}", g["ratio"] + 1) for g in P.state_groups(by[bid])
+                if g.get("ratio", 1) > 1] + [(f"in chunks of {min(g['rows'] + 1, n - 1)}, across the ring of state group {g['name']}", min(g["rows"] + 1, n - 1))
+                                             for g in P.state_groups(by[bid]) if g["addressing"] == "ring"]   # task: a ring past the handle's room is split, not wrapped
+        for split, k in (("in 16-token chunks", 16), ("split before its last token", n - 1), ("split at its last block boundary", (n - 1) // bs * bs), *rows):
+            if not 0 < k < n or k in ks and "state group" not in split:   # a budget of k prefills chunks of k, k, ...; a row's split runs by name
                 continue
             ks.add(k)
             try:
@@ -478,6 +495,7 @@ def _check(model, drafter, n, draws, cells):
                                                  if t["id"] != b["id"] and t["id"] not in pairs))
                     if b["id"] in pairs or any(r[0] == b["id"] for r in spec_runs):
                         continue
+                    memory(mo, b["id"])
                     # every acceptance rule a request may pick on this handle (its default first) is proved on this one handle
                     accepts = getattr(mo.backend, "accepts", None) or ((b.get("spec_caps") or {}).get("default_accept") or "exact",)
                     nb, bitems = min(P.lanes(b), 4), None
@@ -517,7 +535,7 @@ def _check(model, drafter, n, draws, cells):
                                 dist = e
                         spec_runs.append((b["id"], got, bitems, bgot, accept, got0, bgot0, mo.backend.vocab_size, dist))
                     if numerics == "invariant" and "chunk" in b.get("invariant_over", ()):
-                        chunk(mo, b["id"], prompt(mo, 600))
+                        chunk(mo, b["id"], chunk_prompt(mo))
                     if mo.backend.max_seqs == P.lanes(b):
                         if "exact" in accepts:
                             rounds(mo, b["id"], P.lanes(b))
@@ -542,6 +560,7 @@ def _check(model, drafter, n, draws, cells):
                 by.update((x["id"], x) for x in m["buckets"])
                 ref = runs(mo, list(range(1, 9)))
                 edits(mo, ref_id)
+                memory(mo, ref_id)
                 want, paired = P.wanted(numerics, single=False), {s["target"] for s in m.get("spec", [])}
                 wide = [x for x in m["buckets"] if x["role"] == "target" and x.get("batch") and x["sku"] == b["sku"] and x["id"] not in paired and want(x)]
                 # each sequence of every batch below alone (item i of batch_items is the same for every width)
@@ -558,7 +577,7 @@ def _check(model, drafter, n, draws, cells):
                             ref_batch0[tuple(p_i)] = mo.generate([p_i], n, temperature=0.0, seed=None)[0]
                 warm = None
                 if numerics == "invariant":   # the target alone's whole prefill of every prompt a handle prefills in chunks
-                    long = prompt(mo, 600)
+                    long = chunk_prompt(mo)
                     chunk(mo, ref_id, long)
                     whole = mo.with_config(dict(prefix_cache=False, max_num_batched_tokens=4096))
                     wref = {x: runs(whole, list(x), (None, 1)) for x in {x for x, _ in chunked.values()}}
@@ -577,6 +596,7 @@ def _check(model, drafter, n, draws, cells):
                     if t["id"] in targets:
                         continue
                     targets.append(t["id"])
+                    memory(mo, t["id"])
                     if mo.backend.max_seqs < P.lanes(t):
                         failures.append(f"{t['id']}: the manifest's lanes is {P.lanes(t)}, the runtime serves max_seqs={mo.backend.max_seqs}")
                     elif numerics == "invariant" and P.lanes(t) > 1:
@@ -592,7 +612,7 @@ def _check(model, drafter, n, draws, cells):
                         elif got != alone:
                             i = [g == r for g, r in zip(got, alone)].index(False)
                             failures.append(f"{t['id']}: a sequence sampled in a batch of {len(items)} differs from it alone (item {i}, seed {items[i][1]}): not batch invariant")
-                    if cells and mo.backend.max_seqs >= P.lanes(t) > 1:   # ponytail: batched pairs get no TTFT cell yet (no mock runtime serves one)
+                    if cells and mo.backend.max_seqs >= P.lanes(t) > 1:   # task: batched pairs get no TTFT cell yet (no mock runtime serves one)
                         try:
                             one, both = gain(mo, P.lanes(t))
                         except RuntimeError as e:
@@ -693,6 +713,10 @@ def _check(model, drafter, n, draws, cells):
             miss.append(f"spec_caps.max_beam {sc['max_beam']}")
         if ck == "block" or ck == "turn" and "restore" not in got:   # the engine saves state at a turn's end only
             miss.append(f"spec_caps.checkpoints {ck}")
+        if "chunk" in b.get("invariant_over", ()) and "state_groups" in b:   # minor 6: each row's chunk split ran (restore: checkpoints above)
+            ran = chunked.get(bid, ((), {}))[1]
+            miss += [f"state group {g['name']}" for g in b["state_groups"] if g["addressing"] != "global"
+                     and not any(x.endswith(f"state group {g['name']}") for x in ran) and (g.get("ratio", 1) > 1 or g["addressing"] == "ring")]
         if miss:
             failures.append(f"{bid}: declares {', '.join(miss)}, which no pack check proof ran for on this device")
     P.need(targets, "this device serves none of the pack's target buckets: nothing to check")
