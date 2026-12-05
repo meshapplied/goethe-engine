@@ -300,6 +300,14 @@ def _check(model, drafter, n, draws, cells):
         new = lambda: (lambda i: [1 + i % v, 1 + i // v % v] + [1 + (i * 7 + j * 13) % v for j in range(k - 2)])(next(c))
         one = lanes * min(first_tokens(mo, [new()])[0] for _ in range(TTFT_REPS))
         return one, min(first_tokens(mo, [new() for _ in range(lanes)])[0] for _ in range(TTFT_REPS))
+    def memory(mo, bid):   # minor 6: the KV pool holds no more than kv_groups price (host_bytes: refused at open, gc_c.declared)
+        be, lo = mo.backend, getattr(mo.backend, "layout", None)
+        if lo is None or P.semver(be.m["abi"])[1] < 6:
+            return
+        per = sum(g["bytes_per_token"] for gs in {x["variant"]: x.get("kv_groups") or [] for x in be.loaded}.values() for g in gs)
+        if per and lo.kv_bytes > per * lo.num_blocks * lo.block_size:
+            failures.append(f"{bid}: the runtime's KV pool is {lo.kv_bytes} bytes, kv_groups price its {lo.num_blocks * lo.block_size} "
+                            f"tokens at {per * lo.num_blocks * lo.block_size} (a cache the groups leave out, e.g. an index cache)")
     def edits(mo, bid):   # gc.h 1.5: requests with the parameters the handle applies on the device sample as the host sampler does
         be = mo.backend
         if not getattr(be, "device_params", None):
@@ -478,6 +486,7 @@ def _check(model, drafter, n, draws, cells):
                                                  if t["id"] != b["id"] and t["id"] not in pairs))
                     if b["id"] in pairs or any(r[0] == b["id"] for r in spec_runs):
                         continue
+                    memory(mo, b["id"])
                     # every acceptance rule a request may pick on this handle (its default first) is proved on this one handle
                     accepts = getattr(mo.backend, "accepts", None) or ((b.get("spec_caps") or {}).get("default_accept") or "exact",)
                     nb, bitems = min(P.lanes(b), 4), None
@@ -542,6 +551,7 @@ def _check(model, drafter, n, draws, cells):
                 by.update((x["id"], x) for x in m["buckets"])
                 ref = runs(mo, list(range(1, 9)))
                 edits(mo, ref_id)
+                memory(mo, ref_id)
                 want, paired = P.wanted(numerics, single=False), {s["target"] for s in m.get("spec", [])}
                 wide = [x for x in m["buckets"] if x["role"] == "target" and x.get("batch") and x["sku"] == b["sku"] and x["id"] not in paired and want(x)]
                 # each sequence of every batch below alone (item i of batch_items is the same for every width)
@@ -577,6 +587,7 @@ def _check(model, drafter, n, draws, cells):
                     if t["id"] in targets:
                         continue
                     targets.append(t["id"])
+                    memory(mo, t["id"])
                     if mo.backend.max_seqs < P.lanes(t):
                         failures.append(f"{t['id']}: the manifest's lanes is {P.lanes(t)}, the runtime serves max_seqs={mo.backend.max_seqs}")
                     elif numerics == "invariant" and P.lanes(t) > 1:

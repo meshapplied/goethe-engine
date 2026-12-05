@@ -66,6 +66,7 @@ MESH_AXES = ("dp", "tp", "pp", "ep", "sp")  # data, tensor, pipeline, expert, se
 MODEL_TYPE = "decoder"                  # model.type of a manifest without the field
 CHECKPOINTS = ("none", "turn", "block")  # spec_caps.checkpoints: where a sequence's state is saved for a restore
 KV_BYTES = {"f16": 2, "bf16": 2, "fp8": 1, "int8": 1}   # kv_groups[].dtype -> bytes per element unscaled; an open enum: appended, never reinterpreted
+KV_KINDS = {"kv": 2, "index": 1}   # kv_groups[].kind (minor 6) -> tensors cached per token: K and V, or K only (an index cache)
 BOUNDS = ("minimum", "exclusiveMinimum", "maximum")      # io.bounds: the JSON Schema subset a bucket narrows a parameter with
 _int = lambda v, lo=0: isinstance(v, int) and not isinstance(v, bool) and v >= lo
 _strs = lambda v: isinstance(v, list) and all(isinstance(x, str) for x in v)
@@ -151,6 +152,8 @@ def validate(m, loader_abi=ABI):
         need(b["requires"]["arch"] in arches(m), f"bucket {b['id']}: arch {b['requires']['arch']} not in {sorted(arches(m))}")
         need(isinstance(b.get("bodies", {}), dict), f"bucket {b['id']}: bodies is not a map")
         need(isinstance(b.get("platform", PLATFORM), str) and isinstance(b.get("kind", ""), str), f"bucket {b['id']}: platform / kind")
+        need(pv[1] < 6 and "host_bytes" not in b or _int(b.get("host_bytes")),
+             f"bucket {b['id']}: host_bytes, the host bytes its handle pins or maps (0 for none), is required from minor 6 (3.6, 4.6)")
         need(pv[1] < 4 and "lanes" not in b or isinstance(b.get("lanes"), int) and not isinstance(b["lanes"], bool) and b["lanes"] >= 1,
              f"bucket {b['id']}: lanes, the sequences one step serves (an integer >= 1), is required from minor 4 (3.4, 4.4)")
         sc = b.get("spec_caps") or {}
@@ -171,7 +174,7 @@ def validate(m, loader_abi=ABI):
         if "image" in (b.get("io") or {}) or (b.get("io") or {}).get("media") == "image":
             image(b, req, pv)
         if "kv_groups" in b:
-            kv_groups(b["kv_groups"], f"bucket {b['id']}")
+            kv_groups(b["kv_groups"], f"bucket {b['id']}", pv[1])
         for rel, h in b["files"].items():
             need(HEX.match(h) and safe_rel(rel), f"bucket {b['id']}: bad file entry {rel!r}")
     for b in m["buckets"]:
@@ -275,18 +278,29 @@ def bounds(b, req):
     need(not bs or "io_bounds" in req, f"{w}: a pack that bounds a parameter lists io_bounds in requires")
 
 
-def kv_groups(gs, what):
-    """A per-group KV table checked: every field typed, each attention layer in exactly one group (ids 0 .. N-1),
-    an unscaled group of a known dtype sized K + V over its layers, a ring only on a window and holding it. O(layers)."""
+def kv_kind(g):
+    """A kv group's kind; a group before minor 6 is K + V."""
+    return g.get("kind", "kv")
+
+
+def kv_groups(gs, what, minor=6):
+    """A per-group KV table checked: every field typed (from minor 6 also kind and compress_ratio), each attention layer in exactly one
+    kv group (ids 0 .. N-1) and in at most one index group, an unscaled group of a known dtype sized as its kind's tensors over its
+    layers divided by its compress ratio (rounded up), a ring only on a window and holding it. O(layers)."""
     need(isinstance(gs, list) and all(isinstance(g, dict) and all(k in g and ok(g[k]) for k, ok in KV_GROUP.items()) for g in gs),
          f"{what}: kv_groups is a list of {{{', '.join(KV_GROUP)}}} ([] for no KV)")
-    ids = sorted(x for g in gs for x in g["layers"])
+    need(all((minor < 6 and "kind" not in g or g.get("kind") in KV_KINDS) and (minor < 6 and "compress_ratio" not in g or _int(g.get("compress_ratio"), 1))
+             for g in gs), f"{what}: from minor 6 (3.6, 4.6) each kv group writes kind ({' | '.join(KV_KINDS)}) and compress_ratio (>= 1)")
+    ids = sorted(x for g in gs if kv_kind(g) == "kv" for x in g["layers"])
     need(ids == list(range(len(ids))), f"{what}: kv_groups layers {ids} must name each attention layer 0 .. N-1 exactly once")
+    ix = sorted(x for g in gs if kv_kind(g) == "index" for x in g["layers"])
+    need(len(set(ix)) == len(ix) and set(ix) <= set(ids), f"{what}: index groups' layers {ix} must name attention layers, each at most once")
     for g in gs:
         e = KV_BYTES.get(g["dtype"]) if g["scale"] == "none" else None   # another dtype or a scale layout: sized by its builder
-        need(e is None or g["bytes_per_token"] == 2 * len(g["layers"]) * g["kv_heads"] * g["head_dim"] * e,
-             f"{what}: a kv group's bytes_per_token {g['bytes_per_token']} is not K + V of its {len(g['layers'])} layers "
-             f"x {g['kv_heads']} heads x {g['head_dim']} x {e} B ({g['dtype']})")
+        r, part = g.get("compress_ratio", 1), "K + V" if kv_kind(g) == "kv" else "K"
+        need(e is None or g["bytes_per_token"] == -(-KV_KINDS[kv_kind(g)] * len(g["layers"]) * g["kv_heads"] * g["head_dim"] * e // r),
+             f"{what}: a kv group's bytes_per_token {g['bytes_per_token']} is not {part} of its {len(g['layers'])} layers "
+             f"x {g['kv_heads']} heads x {g['head_dim']} x {e} B ({g['dtype']}) / compress_ratio {r}, rounded up")
         need(not g["ring_rows"] or g["window"] and g["ring_rows"] >= g["window"],
              f"{what}: a kv group's ring_rows {g['ring_rows']} needs a window it holds (window {g['window']})")
 
@@ -994,6 +1008,23 @@ def device_free(idx=None):
         return None
 
 
+def host_free():
+    """Available host memory in bytes (/proc/meminfo MemAvailable); None where the platform does not say."""
+    try:
+        with open("/proc/meminfo") as f:
+            return next(int(x.split()[1]) * 1024 for x in f if x.startswith("MemAvailable:"))
+    except (OSError, StopIteration, ValueError, IndexError):
+        return None
+
+
+def host_need(bs):
+    """Host bytes a handle opening buckets bs holds: each variant's largest host_bytes (its tables are held once), summed. O(buckets)."""
+    v = {}
+    for b in bs:
+        v[b.get("variant")] = max(v.get(b.get("variant"), 0), b.get("host_bytes", 0))
+    return sum(v.values())
+
+
 def overhead(m, sku):
     """Device bytes a handle needs beyond its declared parts on this SKU: the manifest's measured runtime.overhead, else 1 GiB."""
     return ((m.get("runtime") or {}).get("overhead") or {}).get(sku, 1024 * MIB)
@@ -1162,8 +1193,9 @@ def pick_variant(m, files, role="target", allow_broken=False):
 
 
 def plan(m, dev=None):
-    """Per variant: {id, role, quant, source, files [{name, bytes}], max_ctx, lanes, runs, why}: the files a download of that variant fetches,
-    its longest context, the streams its fastest path serves (its speculative targets' when it has a pair, else its widest batch), and
+    """Per variant: {id, role, quant, source, files [{name, bytes}], max_ctx, lanes, host_bytes, runs, why}: the files a download of that variant
+    fetches, its longest context, the streams its fastest path serves (its speculative targets' when it has a pair, else its widest batch),
+    the host memory its handle holds, and
     whether dev (a device record; None: not asked) runs one of its SKUs. Manifest only. O(variants x buckets)."""
     roles, lim, out = {b["variant"]: b["role"] for b in m["buckets"]}, ctx_limit(m), []
     by = {b["id"]: b for b in m["buckets"]}
@@ -1180,7 +1212,7 @@ def plan(m, dev=None):
                         files=[dict(name=m["model"]["weights"][i]["file"], bytes=m["model"]["weights"][i].get("bytes")) for i in v["weights"]],
                         max_ctx=min([max(b["maxctx"] for b in bs)] + ([lim[0]] if lim else [])),
                         lanes=max([lanes(by[s["target"]]) for s in m.get("spec", []) if by[s["target"]]["variant"] == vid]
-                                  or [lanes(b) for b in bs]), runs=runs, why=why))
+                                  or [lanes(b) for b in bs]), host_bytes=host_need(bs), runs=runs, why=why))
     return out
 
 

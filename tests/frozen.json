@@ -31,6 +31,7 @@
   },
   "gc_layout": {
    "block_size": [24, 4],
+   "deepstack": [184, 4],
    "device_bytes": [72, 8],
    "embd_dim": [88, 4],
    "embd_pool": [92, 4],
@@ -40,6 +41,7 @@
    "flags": [4, 4],
    "graph_buckets": [108, 64],
    "head_dim": [40, 4],
+   "host_bytes": [192, 8],
    "kv_bytes": [56, 8],
    "kv_dtype": [44, 4],
    "kv_heads": [36, 4],
@@ -51,11 +53,28 @@
    "num_blocks": [28, 4],
    "pad1": [84, 4],
    "pad2": [172, 4],
+   "pad3": [188, 4],
+   "pos_dims": [176, 4],
+   "rows_dim": [180, 4],
    "size": [0, 4],
    "spec_width": [48, 4],
    "state_bytes": [64, 8],
    "state_pages": [80, 4],
    "vocab": [8, 4]
+  },
+  "gc_media_in": {
+   "grid": [16, 8],
+   "n_items": [4, 4],
+   "pad": [12, 4],
+   "patch_dim": [8, 4],
+   "patches": [24, 8],
+   "size": [0, 4]
+  },
+  "gc_media_out": {
+   "n_rows": [4, 4],
+   "rows": [8, 8],
+   "rows_cap": [16, 8],
+   "size": [0, 4]
   },
   "gc_open_params": {
    "buckets": [32, 8],
@@ -88,6 +107,9 @@
    "logits": [32, 8],
    "logits_cap": [40, 8],
    "logits_dev": [48, 8],
+   "logprob_tokens": [80, 8],
+   "logprobs": [72, 8],
+   "logprobs_cap": [88, 8],
    "n_rows": [4, 4],
    "pad0": [20, 4],
    "size": [0, 4],
@@ -95,14 +117,31 @@
    "tokens_cap": [16, 4]
   },
   "gc_work": {
+   "bias": [144, 8],
+   "bias_tokens": [136, 8],
    "bitmask": [88, 8],
    "bitmask_words": [68, 4],
    "blocks": [40, 8],
+   "count_tokens": [120, 8],
+   "counts": [128, 8],
    "flags": [4, 4],
+   "frequency_penalty": [108, 4],
+   "logprobs": [152, 4],
+   "min_p": [96, 4],
+   "n_bias": [116, 4],
    "n_blocks": [48, 4],
+   "n_counts": [112, 4],
+   "n_rows": [160, 4],
    "n_tokens": [20, 4],
+   "pad3": [156, 4],
    "parents": [32, 8],
    "pos": [16, 4],
+   "positions": [184, 8],
+   "presence_penalty": [104, 4],
+   "repetition_penalty": [100, 4],
+   "rope_delta": [164, 4],
+   "row_at": [168, 8],
+   "rows": [176, 8],
    "seed": [72, 8],
    "sid": [8, 8],
    "size": [0, 4],
@@ -140,13 +179,19 @@
   "GC_E_WEIGHTS": -3,
   "GC_KV_F16": 0,
   "GC_KV_FP8": 1,
+  "GC_LOGPROBS_MAX": 20,
   "GC_L_ASYNC": 256,
   "GC_L_BOUNDED": 8,
   "GC_L_DEVICE_ARGMAX": 2,
+  "GC_L_DEVICE_BIAS": 4096,
   "GC_L_DEVICE_BITMASK": 128,
+  "GC_L_DEVICE_LOGPROBS": 8192,
+  "GC_L_DEVICE_MIN_P": 1024,
+  "GC_L_DEVICE_PENALTY": 2048,
   "GC_L_DEVICE_SAMPLE": 64,
   "GC_L_EMBED": 16,
   "GC_L_FLAT": 512,
+  "GC_L_MEDIA_IMAGE": 16384,
   "GC_L_PAGED": 1,
   "GC_L_SEQ2SEQ": 32,
   "GC_L_SPEC": 4,
@@ -161,10 +206,14 @@
   "GC_S_HOST_LOGITS": 1,
   "GC_S_NORMALIZE": 2,
   "GC_W_BITMASK": 16,
+  "GC_W_EDITS": 128,
   "GC_W_FEATS": 4,
   "GC_W_GREEDY": 1,
+  "GC_W_LOGPROBS": 256,
+  "GC_W_POSITIONS": 1024,
   "GC_W_PREV_TOKEN": 32,
   "GC_W_REJECT": 64,
+  "GC_W_ROWS": 512,
   "GC_W_SAMPLE": 8,
   "GC_W_SPEC": 2
  },
@@ -253,6 +302,9 @@
     "seq"
    ]
   },
+  ".buckets[].host_bytes": {
+   "type": "integer"
+  },
   ".buckets[].id": {
    "type": "string"
   },
@@ -285,14 +337,98 @@
   ".buckets[].io.bounds.*.minimum": {
    "type": "number"
   },
+  ".buckets[].io.image": {
+   "required": [
+    "token",
+    "start",
+    "end"
+   ],
+   "type": "object"
+  },
+  ".buckets[].io.image.end": {
+   "type": "integer"
+  },
+  ".buckets[].io.image.start": {
+   "type": "integer"
+  },
+  ".buckets[].io.image.token": {
+   "type": "integer"
+  },
+  ".buckets[].io.in": {
+   "required": [
+    "patch",
+    "temporal_patch",
+    "merge",
+    "min_pixels",
+    "max_pixels",
+    "mean",
+    "std",
+    "resample"
+   ],
+   "type": "object"
+  },
+  ".buckets[].io.in.mean": {
+   "type": "array"
+  },
+  ".buckets[].io.in.mean[]": {
+   "type": "number"
+  },
+  ".buckets[].io.in.resample": {
+   "enum": [
+    "bicubic",
+    "bilinear"
+   ]
+  },
+  ".buckets[].io.in.std": {
+   "type": "array"
+  },
+  ".buckets[].io.in.std[]": {
+   "type": "number"
+  },
   ".buckets[].io.media": {
    "type": "string"
+  },
+  ".buckets[].io.out": {
+   "required": [
+    "dim",
+    "deepstack"
+   ],
+   "type": "object"
+  },
+  ".buckets[].io.out.deepstack": {
+   "type": "integer"
+  },
+  ".buckets[].io.out.dim": {
+   "type": "integer"
   },
   ".buckets[].io.params": {
    "type": "array"
   },
   ".buckets[].io.params[]": {
    "type": "string"
+  },
+  ".buckets[].io.positions": {
+   "required": [
+    "kind",
+    "sections",
+    "interleaved"
+   ],
+   "type": "object"
+  },
+  ".buckets[].io.positions.interleaved": {
+   "type": "boolean"
+  },
+  ".buckets[].io.positions.kind": {
+   "enum": [
+    "1d",
+    "mrope-thw"
+   ]
+  },
+  ".buckets[].io.positions.sections": {
+   "type": "array"
+  },
+  ".buckets[].io.positions.sections[]": {
+   "type": "integer"
   },
   ".buckets[].kind": {
    "type": "string"
@@ -319,11 +455,20 @@
   ".buckets[].kv_groups[].bytes_per_token": {
    "type": "integer"
   },
+  ".buckets[].kv_groups[].compress_ratio": {
+   "type": "integer"
+  },
   ".buckets[].kv_groups[].dtype": {
    "type": "string"
   },
   ".buckets[].kv_groups[].head_dim": {
    "type": "integer"
+  },
+  ".buckets[].kv_groups[].kind": {
+   "enum": [
+    "kv",
+    "index"
+   ]
   },
   ".buckets[].kv_groups[].kv_heads": {
    "type": "integer"

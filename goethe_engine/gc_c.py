@@ -31,16 +31,19 @@ S_HOST_LOGITS, S_FLAT = 1, 4
 KV_DTYPE = {0: "f16", 1: "fp8"}
 
 
-def declared(lo, bs, paged):
+def declared(lo, bs, paged, host=0):
     """The runtime's layout agrees with what its buckets declare, else refused: a KV dtype this engine knows (never read as another),
-    spec_caps.paged_kv, and kv_groups (the attention layer count; one group: its heads, head dim and element size). O(groups)."""
+    spec_caps.paged_kv, kv_groups (the attention layer count; one K + V group: its heads, head dim and element size), and host bytes
+    within the host the open buckets declare. O(groups)."""
     P.need(lo.kv_dtype in KV_DTYPE, f"the runtime's KV dtype {lo.kv_dtype} is not one this engine knows {KV_DTYPE} (refused)")
+    P.need(lo.host_bytes <= host, f"the runtime holds {lo.host_bytes} host bytes, its buckets declare {host} (refused)")
     for b in bs:
         sc, gs = b.get("spec_caps") or {}, b.get("kv_groups")
         P.need(sc.get("paged_kv", paged) == paged, f"bucket {b['id']} declares paged_kv {sc.get('paged_kv')}; its runtime's KV is "
                f"{'' if paged else 'not '}paged (refused)")
         if gs is None:
             continue
+        gs = [g for g in gs if P.kv_kind(g) == "kv"]   # an index group's layers are kv layers too
         n = sum(len(g["layers"]) for g in gs)
         P.need(n == lo.layers, f"bucket {b['id']}: kv_groups name {n} attention layers, its runtime has {lo.layers} (refused)")
         got, want = (lo.kv_heads, lo.head_dim, P.KV_BYTES[KV_DTYPE[lo.kv_dtype]]), [(g["kv_heads"], g["head_dim"], P.KV_BYTES.get(g["dtype"])) for g in gs]
@@ -67,7 +70,7 @@ class Layout(C.Structure):
         ("state_pages", C.c_uint32), ("pad1", C.c_uint32),
         ("embd_dim", C.c_uint32), ("embd_pool", C.c_uint32), ("enc_frames", C.c_uint32), ("enc_feat", C.c_uint32),
         ("n_graph_buckets", C.c_uint32), ("graph_buckets", C.c_uint32 * 16), ("pad2", C.c_uint32),
-        ("pos_dims", C.c_uint32), ("rows_dim", C.c_uint32), ("deepstack", C.c_uint32)]
+        ("pos_dims", C.c_uint32), ("rows_dim", C.c_uint32), ("deepstack", C.c_uint32), ("pad3", C.c_uint32), ("host_bytes", C.c_uint64)]
 
 
 class Work(C.Structure):
@@ -397,6 +400,10 @@ class GcBackend:
             pool_blocks, self.resident = got["fit"]
         else:   # weights, slots and the smallest pool must fit the device; no pool_blocks: the largest that fits
             pool_blocks, self.resident = P.fit(lad + ([pf] if pf else []), state_pages, free, pool_blocks, self.launch_ws + P.overhead(m, b["sku"]), b["id"], tokens=self.pool_tokens)
+        self.loaded = [x for x in m["buckets"] if x["id"] in ids]
+        hb, hf = P.host_need(self.loaded), P.host_free()
+        P.need(hf is None or hb <= hf, f"{b['id']}: needs {hb / 1e9:.2f} GB of host memory (tables kept off the device), "
+                                       f"{hf / 1e9 if hf else 0:.2f} GB available (refused)")
         libpath = br.lib
         self.L = bind(libpath)
         paths = ws + ([None] + dws if self.spec and dws else [])     # groups: the target's files, a NULL, a drafter's (the runtime finds tensors by name)
@@ -415,7 +422,7 @@ class GcBackend:
         self.paged = bool(lo.flags & L_PAGED)
         self.state_pages = lo.state_pages   # snapshot pages: ids num_blocks ..., only copy_blocks addresses them
         self.bounded = bool(lo.flags & L_BOUNDED)   # window ring or recurrent state in the sequence's slot: a prefix is not shareable by block
-        declared(lo, [x for x in m["buckets"] if x["id"] in ids and x["role"] == "target"], self.paged)
+        declared(lo, [x for x in self.loaded if x["role"] == "target"], self.paged, hb)
         restore = (b.get("spec_caps") or {}).get("state_restore") is True   # a pair whose pack declares snapshot restore keeps a prefix cache
         self.prefix_cache = (not self.spec or restore) and ((self.paged and not self.bounded) or self.state_pages > 0)
         self.vocab_size, self.max_seqs, self.max_len, self.feat_width = lo.vocab, lo.max_seqs, lo.max_ctx, lo.feat_width

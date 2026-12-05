@@ -3,11 +3,11 @@ kv_groups), refused when absent or inconsistent, honoured by params.check and ch
 image input, declared whole or refused."""
 import pytest
 
-from goethe_engine import gc_c, pack as P, params
+from goethe_engine import build as B, gc_c, pack as P, params
 from goethe_engine.errors import InvalidParameter
 from goethe_engine.gc_c import GcBackend
 from test_pack import minor_fields
-from toypack import toy_pack
+from toypack import INDEX1, toy_pack
 
 
 def caps(**kw):
@@ -200,3 +200,65 @@ def test_this_engine_refuses_a_pack_that_requires_image(tmp_path, key, mocklib):
     pack, _, _ = toy_pack(str(tmp_path), key, mocklib, abi="3.6.0", mutate=image_fields)
     with pytest.raises(P.PackError, match=r"requires \['image'\], which goethe-engine"):
         P.verify(pack, trusted=(key.kid,))
+
+
+def minor6(edit):
+    """The toy pack at minor 6 (host_bytes 0, every kv group's kind and compress_ratio), then edit applied to its target bucket."""
+    from test_pack import minor_fields
+    return lambda m: (minor_fields(m), edit(m["buckets"][0]))
+
+
+@pytest.mark.parametrize("edit,refused", [
+    (lambda b: None, None),
+    (lambda b: b["kv_groups"].append(dict(INDEX1)), None),                                   # an index cache beside the K + V group
+    (lambda b: b.update(host_bytes=1 << 30), None),
+    (drop("host_bytes"), "host_bytes, the host bytes its handle pins or maps"),
+    (lambda b: b.update(host_bytes=-1), "host_bytes, the host bytes its handle pins or maps"),
+    (lambda b: b["kv_groups"][0].pop("kind"), "writes kind"),
+    (lambda b: b["kv_groups"][0].pop("compress_ratio"), "writes kind"),
+    (lambda b: b["kv_groups"].append(dict(INDEX1, kind="a_later_kind")), "writes kind"),     # a kind changes the sizing: never guessed
+    (lambda b: b["kv_groups"].append(dict(INDEX1, compress_ratio=0)), "writes kind"),
+    (lambda b: b["kv_groups"].append(dict(INDEX1, layers=[1])), r"index groups' layers \[1\] must name attention layers"),
+    (lambda b: b["kv_groups"].extend([dict(INDEX1), dict(INDEX1)]), r"index groups' layers \[0, 0\]"),
+    (lambda b: b["kv_groups"].append(dict(INDEX1, bytes_per_token=4)), r"is not K of its 1 layers .* / compress_ratio 4, rounded up"),
+    (lambda b: b["kv_groups"].append(dict(INDEX1, compress_ratio=3, bytes_per_token=2)), None),   # 4 B / 3, rounded up
+])
+def test_minor_6_declares_host_bytes_and_each_kv_group_s_kind(tmp_path, key, mocklib, edit, refused):
+    """Minor 6: every bucket declares host_bytes (0 for none) and every kv group its kind (kv: K + V; index: K only, on kv layers, at
+    most once a layer) and compress_ratio, which bytes_per_token divides (rounded up); else refused naming the field."""
+    pack, _, _ = toy_pack(str(tmp_path), key, mocklib, abi="3.6.0", mutate=minor6(edit))
+    if refused is None:
+        P.verify(pack, trusted=(key.kid,))
+    else:
+        with pytest.raises(P.PackError, match=refused):
+            P.verify(pack, trusted=(key.kid,))
+
+
+def test_host_bytes_are_planned_checked_at_open_and_never_exceeded(tmp_path, key, mocklib, monkeypatch):
+    """pack plan reports a variant's host bytes; an open refuses when the host has less available, and a runtime that holds more than its
+    buckets declare is refused (the open pack check makes is the proof)."""
+    pack, w, _ = toy_pack(str(tmp_path), key, mocklib, abi="3.6.0", mutate=minor6(lambda b: b.update(host_bytes=4096)))
+    assert {v["id"]: v["host_bytes"] for v in P.plan(P.verify(pack, trusted=(key.kid,)))} == {"q4": 4096}
+    GcBackend(pack, w, sku="mock", trusted=(key.kid,)).close()
+    monkeypatch.setattr(P, "host_free", lambda: 4095)
+    with pytest.raises(P.PackError, match="needs 0.00 GB of host memory"):
+        GcBackend(pack, w, sku="mock", trusted=(key.kid,))
+    monkeypatch.setattr(P, "host_free", lambda: None)   # a platform that does not say: no check
+    monkeypatch.setenv("GCK_MOCK_HOST_BYTES", "4097")
+    with pytest.raises(P.PackError, match="the runtime holds 4097 host bytes, its buckets declare 4096"):
+        GcBackend(pack, w, sku="mock", trusted=(key.kid,))
+
+
+@pytest.mark.parametrize("index,declared,ok", [(False, False, True), (True, True, True), (True, False, False)])
+def test_pack_check_proves_the_kv_pool_is_priced_by_kv_groups(tmp_path, key, mocklib, monkeypatch, index, declared, ok):
+    """A runtime with an index cache beside its K + V cache passes pack check only when kv_groups declare it: the KV pool's bytes are at
+    most its tokens times the groups' bytes_per_token."""
+    if index:
+        monkeypatch.setenv("GCK_MOCK_INDEX", "1")
+    def fields(m):
+        minor6(lambda b: None)(m)
+        for b in m["buckets"]:
+            b["kv_groups"] += [dict(INDEX1)] if declared and b["role"] == "target" else []
+    pack, w, _ = toy_pack(str(tmp_path), key, mocklib, abi="3.6.0", mutate=fields)
+    bad = [f for f in B.check(pack, w, trusted=(key.kid,), sku="mock")["failures"] if "kv_groups price" in f]
+    assert not bad if ok else bad, bad
