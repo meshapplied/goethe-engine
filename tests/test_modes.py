@@ -88,6 +88,27 @@ def test_linear_stream_backend_config_is_checked():
         Engine(FakeSpec(), Config(max_num_seqs=1, prefix_cache=False, max_model_len=500))
 
 
+@pytest.mark.parametrize("backend", [FakeBackend, FakeTokens])
+def test_a_drafted_walk_stops_at_an_opened_gate_where_the_device_sampled_its_tokens(backend):
+    """A gated grammar opened mid-walk: the round's tokens after the closing one are kept only where the host sampled them under the
+    grammar (logits); device tokens (sampled without it) are dropped and the grammar holds from the next round."""
+    import numpy as np
+    from conftest import V
+
+    class Oracle:   # drafts the greedy continuation: every round accepts all spec_k
+        needs = dict(tree=False, taps=())
+
+        def propose(self, seqs, k):
+            return [fake_greedy(s.tokens, k) for s in seqs]
+
+    only5 = type("M", (), {"mask": lambda _: np.arange(V) == 5, "accept": lambda _, t: t == 5, "done": lambda _: False})
+    grammar = type("G", (), {"compile": lambda self, kind, spec: type("C", (), {"new_matcher": lambda _: only5()})()})()
+    p, free = prompt(6, 0), fake_greedy(prompt(6, 0), 12)
+    e = Engine(backend(64, 4), Config(spec_k=3), drafter=Oracle(), grammar=grammar)
+    e.add_request("a", p, P(max_tokens=12, grammar=("x", ""), grammar_after=free[3]))   # free[1:5] is one round: the gate opens inside it
+    assert free[3] not in free[:3] and toks(run(e))[("a", 0)] == free[:4] + [5] * 8
+
+
 def test_bad_token_reply_fails_the_step_not_the_engine():
     class Bad(FakeTokens):
         def step(self, work):

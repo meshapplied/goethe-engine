@@ -204,6 +204,33 @@ def test_prompt_logprobs_score_every_prompt_token_and_allowed_ids_bound_the_samp
     assert {t for o in run(eng) for t in o.token_ids} <= {3, 17, 30}
 
 
+def test_a_gated_grammar_starts_after_its_closing_token():
+    """grammar_after: tokens up to and including the closing one are sampled free, the grammar constrains every one after it; without
+    the gate it constrains from the first."""
+    import numpy as np
+    from conftest import V
+
+    class Only5:
+        def mask(self):
+            return np.arange(V) == 5
+
+        def accept(self, t):
+            return t == 5
+
+        def done(self):
+            return False
+
+    grammar = type("G", (), {"compile": lambda self, kind, spec: type("C", (), {"new_matcher": lambda _: Only5()})()})()
+    free = alone(prompt(6), P(max_tokens=6))[("r", 0)]
+    gate = next(t for t in free[1:] if t != 5)
+    k = free.index(gate) + 1
+    for after, want in ((gate, free[:k] + [5] * (6 - k)), (None, [5] * 6)):
+        eng, _ = make(blocks=64, bs=4)
+        eng.grammar = grammar
+        eng.add_request("a", prompt(6), P(max_tokens=6, grammar=("x", ""), grammar_after=after))
+        assert toks(run(eng))[("a", 0)] == want, after
+
+
 def test_max_num_seqs_defaults_to_the_backends_lanes():
     """Unset, max_num_seqs is what the backend serves (no engine cap): 100 lanes run 100 requests in one step."""
     be = FakeBackend(num_blocks=256)
