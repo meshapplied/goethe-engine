@@ -585,3 +585,13 @@ def test_a_client_that_resets_its_connection_is_not_an_error(capfd):
     httpd.shutdown()
     s.stop = True
     assert "Traceback" not in capfd.readouterr().err
+
+
+def test_a_template_refusal_names_its_parameter(srv, monkeypatch):
+    """A refused render names the parameter the tokenizer blames (reasoning_effort), else messages: never prompt on a chat request."""
+    from goethe_engine.errors import InvalidParameter
+    base, s = srv
+    for err, param in ((InvalidParameter("refused", "reasoning_effort"), "reasoning_effort"), (ValueError("refused"), "messages")):
+        monkeypatch.setattr(s.tok, "chat", lambda ms, err=err, **kw: (_ for _ in ()).throw(err))
+        st, r = call(base, "/v1/chat/completions", dict(messages=[{"role": "user", "content": "hi"}], reasoning_effort="medium"))
+        assert st == 400 and (r["error"]["code"], r["error"]["param"]) == ("invalid_parameter", param), r
