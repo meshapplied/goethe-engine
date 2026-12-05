@@ -316,6 +316,15 @@ def test_a_minor_6_runtime_is_checked_against_its_rows_not_the_kv_dtype(tmp_path
             GcBackend(pack, w, sku="mock", trusted=(key.kid,), B=2)
 
 
+def test_the_pool_price_takes_a_variants_largest_bucket_and_sums_its_roles():
+    """Two target buckets of one variant share a pool (the larger price); a drafter of the same variant has its own cache (summed)."""
+    from toypack import STATE1
+    t = dict(variant="v", role="target", state_groups=STATE1)
+    d = dict(variant="v", role="drafter", state_groups=[dict(INDEX1, ratio=1)])
+    assert P.pool_price([t, dict(t, state_groups=[dict(STATE1[0], bytes=8)]), d]) == (9, 0)
+    assert P.pool_price([t, dict(d, state_groups=[INDEX1])]) == (5, 1)   # a compressed row may round
+
+
 @pytest.mark.parametrize("draft,refused", [
     ([dict(INDEX1, name="draft_kv", ratio=1)], None),   # the drafter's paged K/V is priced with the target's, at open and in pack check
     ([], "paged device rows price"),                    # a drafter cache the rows leave out
@@ -348,6 +357,7 @@ def test_a_minor_6_pair_prices_its_drafters_paged_rows(tmp_path, key, mocklib, m
     ({"GCK_MOCK_INDEX": "1"}, rows(INDEX1, RING), None),                                      # each row's own chunk split runs and passes
     ({}, rows(INDEX1), "a paged row the runtime does not hold"),   # opens (the rows cover the pool), but holds 1 B a token less
     ({"GCK_MOCK_INDEX": "4"}, rows(INDEX1), None),                # 1 B per 4 tokens priced at 1 B a token (rounded up): not a missing row
+    ({"GCK_MOCK_INDEX": "4"}, row(0, format="fp4_e4m3_b16", bytes=5), None),   # 4.25 B a token priced at 5: an unsized format may round
     ({"GCK_MOCK_CHUNK_SKEW": "1"}, rows(RING), "across the ring of state group ngram_ids"),
     ({"GCK_MOCK_NBLK": "600"}, rows(dict(RING, rows=1024)), None),
     ({"GCK_MOCK_CHUNK_SKEW": "1", "GCK_MOCK_NBLK": "600"}, rows(dict(RING, rows=1024)), "in chunks of 1025, across the ring"),   # the prompt runs past a long ring

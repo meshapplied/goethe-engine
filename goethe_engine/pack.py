@@ -352,14 +352,17 @@ def state_bytes(b, residency):
 
 
 def pool_price(bs):
-    """(bytes a pool token, rows that may round) of the paged device rows of the open buckets bs, every role: per variant (its own
-    pool) its largest bucket's, summed. A row may round up to a whole byte a token when it compresses (ratio > 1) or its format is one
-    this engine does not size. The one price the open and pack check hold the runtime's kv_bytes to. O(rows)."""
+    """(bytes a pool token, rows that may round) of the paged device rows of the open buckets bs, every role: per (variant, role)
+    (a drafter sharing its target's variant has its own cache) its largest bucket's, summed. A row may round up to a whole byte a
+    token when it compresses (ratio > 1) or its format is one this engine does not size. The one price the open and pack check hold
+    the runtime's kv_bytes to. Not covered (the runtime may hold more than the price and be refused at open): an exact row whose
+    pages the runtime pads, and a ratio that does not divide block_size (a page holding a partial compressed row). O(rows)."""
     best = {}
     for b in bs:
         gs = [g for g in state_groups(b) if g["residency"] == "device" and g["addressing"] == "paged"]
-        best[b["variant"]] = max(best.get(b["variant"], (0, 0)),
-                                 (sum(g["bytes"] for g in gs), sum(g.get("ratio", 1) > 1 or g["format"] not in KV_BYTES for g in gs)))
+        v = (b["variant"], b["role"])
+        best[v] = max(best.get(v, (0, 0)),
+                      (sum(g["bytes"] for g in gs), sum(g.get("ratio", 1) > 1 or g["format"] not in KV_BYTES for g in gs)))
     return tuple(map(sum, zip(*best.values()))) if best else (0, 0)
 
 
