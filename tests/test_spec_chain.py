@@ -200,6 +200,56 @@ def test_can_chain_table():
     assert not e._can_chain(items, work, True)                       # the backend does not take a device position
     e._spec_chain = True
     assert e._can_chain(items, work, True)
+    e.inbox.append(("add", None))
+    assert e._can_chain(items, work, True)                           # an arrival while every slot is taken: admission cannot change the batch
+    e.inbox.append(("warm", None))
+    assert not e._can_chain(items, work, True)
+    e.inbox.pop()
+    e.cfg.max_num_seqs = 2
+    assert not e._can_chain(items, work, True)                       # a free slot: the arrival joins the next step
+
+
+def test_a_request_thread_appending_to_the_inbox_never_breaks_a_step():
+    """Request threads append to the inbox while the engine thread reads it: the engine reads a snapshot, never the deque as it changes."""
+    import sys
+    import threading
+    e, items, work = spec_round()
+    e.inbox.extend([("add", None)] * 2000)
+    stop, errs, was = threading.Event(), [], sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+
+    def arrive():
+        while not stop.is_set():
+            e.inbox.append(("add", None))
+            e.inbox.popleft()
+    t = threading.Thread(target=arrive)
+    t.start()
+    try:
+        for _ in range(300):
+            try:
+                e._can_chain(items, work, True)
+            except RuntimeError as x:
+                errs.append(x)
+    finally:
+        stop.set()
+        t.join()
+        sys.setswitchinterval(was)
+    assert not errs, errs[0]
+
+
+def test_rounds_keep_chaining_while_a_request_waits_for_a_slot():
+    """With every slot taken a new request waits without breaking the chain, then runs once the slot frees; both are exact."""
+    be = AsyncSpec()
+    e = engine(be)
+    e.add_request("a", [1, 2, 3], P(max_tokens=20))
+    while not any(w.prev_token for w, _ in be.begun):
+        e.step()
+    e.add_request("b", [1, 2, 4], P(max_tokens=8))
+    n, a = len(be.begun), e.live["a"][0].sid
+    got, why, _ = run_all(e, be, check=False)
+    assert why == dict(a="length", b="length")
+    assert got["b"] == fake_greedy([1, 2, 4], 8)
+    assert sum(w.prev_token and w.sid == a for w, _ in be.begun[n:]) >= 2   # a's rounds chained while b waited
 
 
 def test_chain_next_bounds_blocks_and_keeps_spec():
