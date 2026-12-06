@@ -54,7 +54,7 @@ def _decoder(backend, cfg, **kw):
     return Engine(backend, cfg, **kw)
 
 
-def _embedding(backend, cfg, **kw):
+def _embedding(backend, cfg):
     from .embed import EmbedRunner
     return EmbedRunner(backend, cfg)
 
@@ -64,7 +64,7 @@ def _seq2seq(backend, cfg, **kw):
     return Seq2SeqRunner(backend, cfg, **kw)
 
 
-def _media(backend, cfg, **kw):
+def _media(backend, cfg):
     from .media import MediaRunner
     return MediaRunner(backend, cfg)
 

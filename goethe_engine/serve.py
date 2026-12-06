@@ -279,7 +279,7 @@ def forced_calls(body):
     return dict(kind="json_schema", spec=json.dumps(s))
 
 
-def sampling(body, srv, plen, chat=False):
+def sampling(body, srv, chat=False):
     known_fields(body, "generate")
     for k in UNSUPPORTED:
         if body.get(k) not in (None, False):
@@ -544,7 +544,7 @@ class Handler(BaseHTTPRequestHandler):
             prompt = body.get("prompt")
             if not (isinstance(prompt, list) and prompt and all(isinstance(t, int) for t in prompt)):
                 raise ValueError("prompt must be the decoder's start token ids")
-            params = sampling(dict({k: v for k, v in body.items() if k != "frames"}, temperature=body.get("temperature", 0)), s, len(prompt))
+            params = sampling(dict({k: v for k, v in body.items() if k != "frames"}, temperature=body.get("temperature", 0)), s)
             rid = uuid.uuid4().hex
             q = s.pending[rid] = queue.Queue()
             s.engine.add_request(rid, prompt, params, frames=frames)
@@ -597,7 +597,7 @@ class Handler(BaseHTTPRequestHandler):
     def _complete(self, body, chat, fmt=None):
         s = self.srv
         prompt = self._prompt(body, chat)
-        params, stops = sampling(body, s, len(prompt), chat), parse_stop(body.get("stop"))
+        params, stops = sampling(body, s, chat), parse_stop(body.get("stop"))
         if params.grammar and chat and s.tok.turn and (t := Turn(s.tok, s.tok.turn, prompt)).kind is not None:
             params = replace(params, grammar_after=t.close)   # the prompt opened a reasoning block: the output is constrained after it
         stream = bool(body.get("stream"))

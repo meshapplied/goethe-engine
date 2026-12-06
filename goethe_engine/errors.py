@@ -24,7 +24,3 @@ class UnsupportedParameter(EngineError, ValueError):
 
 class InvalidParameter(EngineError, ValueError):
     code = "invalid_parameter"
-
-
-class NoContract(Refused):
-    code = "no_contract"
