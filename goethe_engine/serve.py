@@ -604,7 +604,7 @@ class Handler(BaseHTTPRequestHandler):
         rid, q = s.submit(prompt, params)
         last = time.perf_counter()
         w = (fmt or ChatOut)(self, body, chat, len(prompt))
-        chs, closed, engine_done, plp = {}, set(), set(), None
+        chs, closed, engine_done, plp, cached = {}, set(), set(), None, None
         try:
             if stream:
                 self._sse_start()
@@ -625,6 +625,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError(500, o.error or "engine error", "server_error")
                 if o.finished:
                     engine_done.add(o.index)
+                    if o.index == 0:
+                        cached = o.stats.get("cached_tokens")
                 plp = o.prompt_logprobs or plp
                 if o.token_ids:   # serve's latencies: the request's first token, then each later one (a delta's gap shared by its tokens)
                     now, k = time.perf_counter(), len(o.token_ids)
@@ -650,6 +652,8 @@ class Handler(BaseHTTPRequestHandler):
                 s.cancel(rid)   # a stop string ended the choices early: free the engine's work
             u = dict(prompt_tokens=len(prompt), completion_tokens=sum(c.ntok for c in chs.values()))
             u["total_tokens"] = u["prompt_tokens"] + u["completion_tokens"]
+            if cached is not None:   # prompt tokens served from the prefix cache; absent when a stop string ended choice 0 before the engine did
+                u["prompt_tokens_details"] = dict(cached_tokens=cached)
             if stream:
                 w.done(u)
                 self.wfile.write(b"0\r\n\r\n")
@@ -940,7 +944,9 @@ class ResponsesOut:
         r = dict(id=self.id, object="response", created_at=self.created, status=status, model=self.h.srv.name, output=self.items)
         if u is not None:
             r["usage"] = dict(input_tokens=u["prompt_tokens"], output_tokens=u["completion_tokens"], total_tokens=u["total_tokens"],
-                              input_tokens_details=dict(cached_tokens=0), output_tokens_details=dict(reasoning_tokens=0))
+                              output_tokens_details=dict(reasoning_tokens=0))
+            if "prompt_tokens_details" in u:
+                r["usage"]["input_tokens_details"] = u["prompt_tokens_details"]
         if finish == "length":
             r["status"], r["incomplete_details"] = "incomplete", dict(reason="max_output_tokens")
         return r

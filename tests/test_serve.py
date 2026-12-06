@@ -55,10 +55,24 @@ def test_completion_and_chat_shape(srv):
     base, _ = srv
     st, j = call(base, "/v1/completions", dict(prompt="hello", max_tokens=5, temperature=0))
     c = j["choices"][0]
-    assert st == 200 and j["object"] == "text_completion" and j["usage"] == dict(prompt_tokens=5, completion_tokens=5, total_tokens=10)
+    assert st == 200 and j["object"] == "text_completion" and dict(j["usage"], prompt_tokens_details=None) == dict(
+        prompt_tokens=5, completion_tokens=5, total_tokens=10, prompt_tokens_details=None)
     assert c["finish_reason"] == "length" and isinstance(c["text"], str)
     st, j = call(base, "/v1/chat/completions", dict(messages=[{"role": "user", "content": "hi"}], max_tokens=4, temperature=0))
     assert st == 200 and j["choices"][0]["message"]["role"] == "assistant" and j["usage"]["completion_tokens"] == 4
+
+
+def test_usage_reports_the_prompt_tokens_the_prefix_cache_served(srv):
+    base, _ = srv
+    body = dict(prompt="the cached-prefix usage prompt, long enough for whole blocks", max_tokens=2, temperature=0)
+    cached = lambda j: j["usage"]["prompt_tokens_details"]["cached_tokens"]
+    st, cold = call(base, "/v1/completions", body)
+    assert st == 200 and cached(cold) == 0, cold
+    st, warm = call(base, "/v1/completions", body)
+    assert st == 200 and 0 < cached(warm) < warm["usage"]["prompt_tokens"], warm
+    assert cached(sse(base, "/v1/completions", dict(body, stream_options={"include_usage": True}))[-1]) == cached(warm)
+    rb = dict(input=body["prompt"], max_output_tokens=2, temperature=0)
+    assert [call(base, "/v1/responses", rb)[1]["usage"]["input_tokens_details"]["cached_tokens"] > 0 for _ in range(2)] == [False, True]
 
 
 def test_greedy_is_deterministic_and_stream_equals_json(srv):
