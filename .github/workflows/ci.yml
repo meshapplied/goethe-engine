@@ -39,7 +39,7 @@ jobs:
           version: "0.12.19"
           enable-cache: true
           cache-dependency-glob: uv.lock
-      - run: uv sync --frozen --python ${{ matrix.python }} --extra test --extra serve --extra worker --extra grammar
+      - run: uv sync --frozen --python ${{ matrix.python }} --extra test --extra serve --extra grammar
       - run: uv run --no-sync pytest -x -q --timeout=60 -n auto
 
   import-clean:
