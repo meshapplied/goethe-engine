@@ -262,7 +262,7 @@ def _taps_ok(have, need):
     return f"needs target taps {miss}, backend exports {sorted(have) or 'none'}" if miss else None
 
 
-def check(caps, needs, spec_k=0, accept=()):
+def check(caps, needs, spec_k=0):
     """None if a policy with needs runs on a backend with caps, else the reason it cannot."""
     if needs.get("round"):
         return None if caps["round"] == needs["round"] else f"needs a device round ({needs['round']}), backend has " \
@@ -277,12 +277,7 @@ def check(caps, needs, spec_k=0, accept=()):
         return "needs tree verify, backend's recurrent state commits along a chain only"
     if caps["verify"] is not None and spec_k + 1 > caps["verify"]:
         return f"spec_k {spec_k} + anchor exceeds the backend's verify width {caps['verify']}"
-    r = _taps_ok(caps["taps"], tuple(needs.get("taps", ())))
-    if r:
-        return r
-    if "rejection" in accept and not caps["logits"]:
-        return "rejection acceptance needs target logits, backend returns device tokens only"
-    return None
+    return _taps_ok(caps["taps"], tuple(needs.get("taps", ())))
 
 
 def compatible(caps, spec_k=1):
