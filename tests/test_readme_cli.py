@@ -22,7 +22,6 @@ IDX, PK = index.parser(), pack.parser()
 # command -> (flag group, parser): the commands of one parser share its flag set
 GROUPS = {
     "serve": ("serve", serve.parser()),
-    "worker": ("worker", cli.worker_parser()),
     "turn": ("turn", cli.turn_parser()),
     "index verify": ("index", IDX),
     "index build": ("index", IDX),
@@ -81,11 +80,6 @@ def test_every_numerics_tier_is_documented_and_each_flag_value_is_real():
 def test_defaults_documented_match_the_parsers():
     ap = serve.parser()
     assert f"{ap.get_default('host')}:{ap.get_default('port')}" in sections()["serve"]
-    assert f"default {worker_default()}" in sections()["worker"]
-
-
-def worker_default():
-    return cli.worker_parser().get_default("device")
 
 
 def help_exit(argv):

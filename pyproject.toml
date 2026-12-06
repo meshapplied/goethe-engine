@@ -15,7 +15,6 @@ dependencies = ["numpy"]
 [project.optional-dependencies]
 ref = ["torch"]            # the CPU / torch reference backends and host drafters; gc-c packs run on numpy buffers
 serve = ["transformers", "jinja2>=3.1"]   # jinja2: chat templates (transformers leaves it optional)
-worker = ["protobuf>=4"]       # worker protocol v1 (spec/proto/worker.proto)
 grammar = ["xgrammar"]
 test = ["pytest", "pytest-timeout", "pytest-xdist", "jsonschema", "torch"]
 
