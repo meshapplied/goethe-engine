@@ -70,7 +70,7 @@ class Engine:
         if self.caps["recurrent"] and cfg.prefix_cache and not pages:
             raise ValueError("backend has recurrent state: a prefix-cache hit would skip the rows that build it")
         if drafter is not None:
-            r = check(self.caps, getattr(drafter, "needs", {}), cfg.spec_k, cfg.prefix_cache)
+            r = check(self.caps, getattr(drafter, "needs", {}), cfg.spec_k)
             if r:
                 raise ValueError(f"speculative policy refused: {r}")
         need = tuple(getattr(drafter, "needs", {}).get("taps", ())) if drafter is not None else ()

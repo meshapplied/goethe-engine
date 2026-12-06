@@ -240,7 +240,7 @@ def test_min_tokens_holds_the_end_back_and_a_stop_string_can_stay(srv):
         c = j["choices"][0]
         assert st == 200 and (c["finish_reason"], j["usage"]["completion_tokens"]) == (why, n) and text in (None, c["text"]), (body, j)
         assert body.get("min_tokens") is None or len(c["text"]) == 3
-    assert serve.sampling(dict(prompt="x", priority=-2), s, 1).priority == -2
+    assert serve.sampling(dict(prompt="x", priority=-2), s).priority == -2
     assert call(base, "/v1/completions", dict(prompt="x", include_stop_str_in_output="yes"))[1]["error"]["param"] == "include_stop_str_in_output"
     e, _, _ = serve.build(serve.parser().parse_args(["--ref", "--max-num-batched-tokens", "64"]))
     assert e.cfg.max_num_batched_tokens == 64

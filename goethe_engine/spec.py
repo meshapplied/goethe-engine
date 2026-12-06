@@ -262,7 +262,7 @@ def _taps_ok(have, need):
     return f"needs target taps {miss}, backend exports {sorted(have) or 'none'}" if miss else None
 
 
-def check(caps, needs, spec_k=0, prefix_cache=False, accept=()):
+def check(caps, needs, spec_k=0, accept=()):
     """None if a policy with needs runs on a backend with caps, else the reason it cannot."""
     if needs.get("round"):
         return None if caps["round"] == needs["round"] else f"needs a device round ({needs['round']}), backend has " \

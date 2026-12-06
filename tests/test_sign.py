@@ -34,6 +34,18 @@ def test_refusals(key, tmp_path):
         sign.verify(b"data", json.dumps(j).encode(), (key.kid,))
 
 
+def test_a_second_trusted_key_also_verifies_and_an_untrusted_third_does_not(key, tmp_path):
+    (tmp_path / "other").mkdir()
+    (tmp_path / "outsider").mkdir()
+    other = Key(str(tmp_path / "other"))
+    outsider = Key(str(tmp_path / "outsider"))
+    trusted = (key.kid, other.kid)
+    assert sign.verify(b"data", key.sign(b"data"), trusted) == key.kid
+    assert sign.verify(b"data", other.sign(b"data"), trusted) == other.kid
+    with pytest.raises(sign.SignatureError, match="allow-list"):
+        sign.verify(b"data", outsider.sign(b"data"), trusted)
+
+
 def test_non_p256_key_refused(tmp_path):
     import subprocess
     k, pub = str(tmp_path / "r.pem"), str(tmp_path / "rp.pem")
