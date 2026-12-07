@@ -96,6 +96,13 @@ def test_templates_are_named_by_contract_and_suffix_and_never_twice(tmp_path, mo
     P.validate(m, m["abi"])
     assert m["spec"][0]["target"] == "target.mock.K2.8.256"
     assert {b["id"]: b.get("step_us") for b in m["buckets"]}["target.mock.K2.8.256"] == 1.0
+    for k, ok in (("auto", True), ("x", False), ("1.5", False), ("8", False)):   # ar K: auto (the runtime picks per round) or 1 .. width - 1
+        m["spec"][0]["policy"]["K"] = k
+        if ok:
+            P.validate(m, m["abi"])
+        else:
+            with pytest.raises(P.PackError, match="K is auto or an integer"):
+                P.validate(m, m["abi"])
     spec["buckets"].append(dict(spec["buckets"][0]))
     json.dump(spec, open(sp, "w"))
     with pytest.raises(P.PackError, match="named twice"):
