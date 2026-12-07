@@ -205,8 +205,9 @@ def validate(m, loader_abi=ABI):
         need(all(isinstance(pol.get(k), str) for k in POLICIES[pol["kind"]]),
              f"spec {s}: policy {pol['kind']} needs string fields {POLICIES[pol['kind']]}")
         vw = max((t.get("spec_caps") or {}).get("verify_widths") or [t["ncol"]])
-        need(pol["kind"] not in ("ar", "mtp") or 1 <= int(pol.get("K", 0)) < vw,
-             f"spec {s}: {pol['kind']} K outside 1 .. {vw - 1}")
+        k = pol.get("K", "")                           # ar K "auto": the runtime picks each round's drafts within the widths
+        need(pol["kind"] not in ("ar", "mtp") or (pol["kind"] == "ar" and k == "auto") or (k.isdigit() and 1 <= int(k) < vw),
+             f"spec {s}: {pol['kind']} K is {'auto or ' * (pol['kind'] == 'ar')}an integer 1 .. {vw - 1}")
     return m
 
 
