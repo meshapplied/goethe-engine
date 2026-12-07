@@ -103,6 +103,8 @@ DECODE = (16, 3)   # decode cell: tokens per request after its first, runs per s
 DECODE_BY = ((0.7, 8), (1.0, 8), (0.0, 2048))   # the decode cell's other classes, timed as it is: (temperature, prompt tokens), a long
                                                 # one cut to the pool
 HIT = 8          # tokens per request of the prefix-hit proof: B = 8 of them fit beside their shared prefix in a small pool at once
+TOL = (8, 20)    # the tolerance batch proof: greedy tokens per lane, top log-probabilities per token (the most a request may ask)
+TOL_KL = 0.1     # nats: the most a lane's mean KL from its sequence alone may be (tol_kl); set from measured runs
 
 
 def chi2_sf(x, k):
@@ -130,6 +132,42 @@ def chi2_two_sample(a, b):
             e = n * (ca[k] + cb[k]) / (na + nb)
             x += (o - e) ** 2 / e
     return chi2_sf(x, len(set(ca) | set(cb)) - 1)
+
+
+def tol_kl(a, b):
+    """KL(a || b) of two top-n log-probability maps {token: log-probability} over the tokens both list plus one bin for the rest: a lower
+    bound of the full KL (merging tokens never raises it); infinite when either side's most likely token is not in the other's list
+    (no near tie). O(n)."""
+    if max(a, key=a.get) not in b or max(b, key=b.get) not in a:
+        return math.inf
+    both = a.keys() & b.keys()
+    po, qo = 1 - sum(math.exp(a[x]) for x in both), 1 - sum(math.exp(b[x]) for x in both)
+    rest = po * (math.log(po) - math.log(max(qo, 1e-300))) if po > 1e-9 else 0.0
+    return sum(math.exp(a[x]) * (a[x] - b[x]) for x in both) + rest
+
+
+def tol_scored(mo, prompts):
+    """TOL[0] greedy tokens of each prompt, all admitted at once on mo: per prompt [(token, {token: log-probability})]. O(prompts x TOL)."""
+    r, out = mo.runner, {}
+    for i, p in enumerate(prompts):
+        r.add_request(i, list(p), replace(mo.sampling(max_tokens=TOL[0], temperature=0.0), logprobs=TOL[1]))
+    while r.has_work():
+        for o in r.step():
+            if o.finish_reason == "error":
+                raise RuntimeError(f"request {o.rid}: {o.error or 'error'}")
+            out.setdefault(o.rid, []).extend((t, dict(top)) for t, (_, top) in zip(o.token_ids, o.logprobs or []))
+    return [out.get(i, []) for i in range(len(prompts))]
+
+
+def tol_lane(alone, got):
+    """The mean tol_kl of a lane against its sequence alone (tol_scored runs) over each step whose context both share: up to and
+    including the first token that differs. O(TOL)."""
+    kl = []
+    for (a, la), (g, lg) in zip(alone, got):
+        kl.append(tol_kl(la, lg))
+        if a != g:
+            break
+    return sum(kl) / len(kl) if kl else math.inf
 
 
 def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS, cells=False):
@@ -263,7 +301,7 @@ EDIT_TOL = 1e-3   # logprobs on a device (float32 log-softmax) against the host'
 
 
 def _check(model, drafter, n, draws, cells):
-    pairs, targets, failures, arch, chi2, ttft, decode, prefix, spec = [], [], [], None, {}, {}, {}, {}, {}
+    pairs, targets, failures, arch, chi2, ttft, decode, prefix, spec, tol = [], [], [], None, {}, {}, {}, {}, {}, {}
     done = set()   # (target bucket id, spec entry name) of every pair whose rounds ran
     proof, chunked, by = {}, {}, {}   # bucket id -> {invariant_over value: passed}; -> (prompt, {split: its continuation}); -> bucket
     def runs(mo, prompt, seeds=SEEDS, accept=None):
@@ -571,7 +609,9 @@ def _check(model, drafter, n, draws, cells):
                 want, paired = P.wanted(numerics, single=False), {s["target"] for s in m.get("spec", [])}
                 wide = [x for x in m["buckets"] if x["role"] == "target" and x.get("batch") and x["sku"] == b["sku"] and x["id"] not in paired and want(x)]
                 # each sequence of every batch below alone (item i of batch_items is the same for every width)
-                base = batch_items(mo.backend.vocab_size, max([P.lanes(x) for x in wide], default=0)) if numerics == "invariant" else []
+                base = batch_items(mo.backend.vocab_size, max([P.lanes(x) for x in wide], default=0))
+                tol_ref = {tuple(p): tol_scored(mo, [p])[0] for p, _ in base} if numerics == "tolerance" else {}
+                base = base if numerics == "invariant" else []
                 for p_i, s_i in base + [it for r in spec_runs for it in r[2] or []]:
                     if (tuple(p_i), s_i) not in ref_batch:
                         ref_batch[(tuple(p_i), s_i)] = mo.generate([p_i], n, temperature=1.0, seed=s_i)[0]
@@ -619,6 +659,18 @@ def _check(model, drafter, n, draws, cells):
                         elif got != alone:
                             i = [g == r for g, r in zip(got, alone)].index(False)
                             failures.append(f"{t['id']}: a sequence sampled in a batch of {len(items)} differs from it alone (item {i}, seed {items[i][1]}): not batch invariant")
+                    elif numerics == "tolerance" and P.lanes(t) > 1 and ref is not None:   # each lane's tokens and distributions as it alone's
+                        items = [p for p, _ in batch_items(mo.backend.vocab_size, P.lanes(t))]
+                        try:
+                            kl = [tol_lane(tol_ref[tuple(p)], g) for p, g in zip(items, tol_scored(mo, items))]
+                        except RuntimeError as e:
+                            failures.append(f"{t['id']}: a batch of {len(items)} greedy requests fails: {e}")
+                        else:
+                            i = max(range(len(kl)), key=kl.__getitem__)
+                            tol[t["id"]] = kl[i]
+                            if not kl[i] <= TOL_KL:
+                                failures.append(f"{t['id']}: in a batch of {len(items)}, lane {i}'s next-token distributions are {kl[i]:.3g} nats "
+                                                f"from it alone (mean KL, at most {TOL_KL}): a lane computes on state that is not its own")
                     if cells and mo.backend.max_seqs >= P.lanes(t) > 1:   # task: batched pairs get no TTFT cell yet (no mock runtime serves one)
                         try:
                             one, both = gain(mo, P.lanes(t))
@@ -733,7 +785,7 @@ def _check(model, drafter, n, draws, cells):
     P.need(pairs or drafter is None, "this device serves none of the pack's speculative pairs: nothing to check")
     return dict(arch=arch, pairs=pairs, targets=targets, failures=list(dict.fromkeys(failures)), proved={k: sorted(x for x, ok in v.items() if ok) for k, v in sorted(proof.items())}, cells=cells,
                 **({"chi2": chi2} if chi2 else {}), **({"ttft": ttft} if ttft else {}), **({"decode": decode} if decode else {}),
-                **({"prefix": prefix} if prefix else {}), **({"spec": spec} if spec else {}))
+                **({"prefix": prefix} if prefix else {}), **({"spec": spec} if spec else {}), **({"tol": tol} if tol else {}))
 
 
 def build(spec_path, out, key=None, cuda=None, store=None):

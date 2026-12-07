@@ -1,6 +1,7 @@
 """index build: one entry per (arch, target variant) whose model is that variant's source and files, the paired drafter under model.with;
 the written index verifies and matches; a pack without per-variant sources is refused."""
 import json
+import math
 import os
 import shutil
 
@@ -327,6 +328,32 @@ def test_pack_check_proves_a_pack_without_pairs_and_index_build_lists_it_only_wh
         assert [(e["arch"], e["tier"], e["ttft"], e["decode"], e["prefix"]) for e in es] == [
             ("sm_120a", "base", r["ttft"]["target.mock.K1.8.256"], r["decode"]["target.mock.K1.8.256"], r["prefix"]["target.mock.K1.8.256"])], "the widest cells"
         I.validate_entry(es[0], 0)
+
+
+@pytest.mark.parametrize("a,b,kl", [({1: 0.6, 2: 0.3}, {1: 0.6, 2: 0.3}, 0.0),
+                                     ({1: 0.5}, {1: 0.25}, 0.5 * math.log(4 / 3)),   # the token and the rest bin
+                                     ({1: 0.5, 2: 0.49}, {1: 0.49, 2: 0.5}, 0.01 * math.log(50 / 49)),   # a near tie flips
+                                     ({1: 0.9, 2: 0.05}, {3: 0.9, 2: 0.05}, math.inf)])   # a top token the other does not list
+def test_tol_kl_is_the_kl_of_the_tokens_both_list_and_the_rest(a, b, kl):
+    lg = lambda d: {k: math.log(v) for k, v in d.items()}
+    assert B.tol_kl(lg(a), lg(b)) == pytest.approx(kl, abs=1e-12)
+
+
+@pytest.mark.parametrize("env,fails", [({}, False), ({"GCK_MOCK_BATCH_NOISE": "1"}, False), ({"GCK_MOCK_ROW0": "1"}, True)])
+def test_pack_check_proves_each_lane_of_a_tolerance_batch_reads_its_own_state(tmp_path, key, mocklib, monkeypatch, env, fails):
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    sp = spec_dir(str(tmp_path / "s"), mocklib)
+    spec = json.load(open(sp))
+    for b in spec["buckets"]:
+        b["determinism"] = "tolerance"
+    json.dump(spec, open(sp, "w"))
+    pack = str(tmp_path / "toy.gcpack")
+    B.build(sp, pack, key.priv, cuda="12.8")
+    r = B.check(pack, str(tmp_path / "s" / "w.gguf"), trusted=(key.kid,), sku="mock")
+    assert r["targets"] == ["target.mock.K1.2.256", "target.mock.K1.8.256"] and sorted(r["tol"]) == r["targets"], r
+    assert bool(r["failures"]) == fails and all("a lane computes on state that is not its own" in f for f in r["failures"]), r
+    assert all((x > B.TOL_KL) == fails for x in r["tol"].values()) and (fails or "GCK_MOCK_BATCH_NOISE" not in env or max(r["tol"].values()) > 0), r
 
 
 def test_pack_check_of_a_paired_pack_needs_its_drafter(tmp_path, key, mocklib):
