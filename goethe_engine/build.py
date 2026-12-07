@@ -104,7 +104,8 @@ DECODE_BY = ((0.7, 8), (1.0, 8), (0.0, 2048))   # the decode cell's other classe
                                                 # one cut to the pool
 HIT = 8          # tokens per request of the prefix-hit proof: B = 8 of them fit beside their shared prefix in a small pool at once
 TOL = (8, 20)    # the tolerance batch proof: greedy tokens per lane, top log-probabilities per token (the most a request may ask)
-TOL_KL = 0.1     # nats: the most a lane's mean KL from its sequence alone may be (tol_kl); set from measured runs
+TOL_KL = 0.1     # nats: the most a lane's mean KL from its sequence alone may be (tol_kl): measured on one 8-lane tolerance bucket,
+                 # correct lanes 0.049 at most, lanes that read another row's state up to 0.834 (5 of 7 above 0.1); 2x the correct maximum
 
 
 def chi2_sf(x, k):
