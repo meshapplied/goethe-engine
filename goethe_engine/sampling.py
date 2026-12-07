@@ -32,6 +32,7 @@ class SamplingParams:
     allowed_token_ids: tuple = ()  # the only ids it may sample (empty: every id)
     min_tokens: int = 0  # output tokens before the end token or a stop_token_ids id may be sampled
     min_stop: tuple = ()  # set by the engine (add_request): the ids min_tokens holds back
+    checkpoint: int | None = None  # where a snapshot prefix cache keeps the prompt's state instead of before its last token (chat: the last message's start)
 
     @cached_property
     def host_only(self):

@@ -127,6 +127,8 @@ class Engine:
             raise InvalidParameter("allowed_token_ids names a token outside the vocabulary", "allowed_token_ids")
         if params.min_tokens and params.allowed_token_ids and set(params.allowed_token_ids) <= set(params.min_stop):
             raise InvalidParameter("every allowed_token_ids id ends the output, which min_tokens holds back: allow another id", "allowed_token_ids")
+        if params.checkpoint is not None and not 0 < params.checkpoint < len(prompt) - 1:
+            raise ValueError("checkpoint must be inside the prompt, before its last token")
         if params.n > self.cfg.max_num_seqs:
             raise ValueError("n exceeds max_num_seqs")
         limit = min(params.max_tokens, self.cfg.max_model_len - len(prompt))

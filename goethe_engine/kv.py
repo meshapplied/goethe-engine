@@ -334,9 +334,9 @@ class KVManager:
 
     def commit(self, seq):
         """Index the full blocks of the computed rows; adopt the tree's block where another sequence indexed it first.
-        A page pack snapshots at the last prompt token (every prompt step ends there) and returns the copies to run."""
+        A page pack snapshots a prompt at its checkpoint, else at its last token (a prompt step ends there), and returns the copies to run."""
         if self.snaps or self.bsnaps:
-            return self.snapshot(seq) if seq.computed == seq.nprompt - 1 else []
+            return self.snapshot(seq) if seq.computed == (seq.params.checkpoint or seq.nprompt - 1) else []
         if not self.cache:
             return []
         nf = seq.computed // self.bs

@@ -95,12 +95,12 @@ PLP_BYTES = 64 << 20   # host bytes of prompt_logprobs rows (float32 x vocab) on
 
 
 def chunk(s, need, snaps=False, vocab=1 << 30):
-    """Tokens of the next chunk: a page pack's prompt stops before its last token, where the state is snapshotted; a prompt still scored for
-    prompt_logprobs takes at most PLP_BYTES of rows."""
+    """Tokens of the next chunk: a page pack's prompt stops where its state is snapshotted (its checkpoint, else before its last token); a
+    prompt still scored for prompt_logprobs takes at most PLP_BYTES of rows."""
     if s.plp is not None and len(s.plp) < s.nprompt - 1:
         need = min(need, max(1, PLP_BYTES // (4 * vocab)))
-    if snaps and s.computed < s.nprompt - 1 < s.computed + need:
-        return s.nprompt - 1 - s.computed
+    if snaps and s.computed < (p := s.params.checkpoint or s.nprompt - 1) < s.computed + need:
+        return p - s.computed
     return need - 1 if need > 1 and s.nout and strict(s) else need
 
 

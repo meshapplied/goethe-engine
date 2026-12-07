@@ -140,6 +140,10 @@ class ByteTokenizer:
             raise ValueError("the byte tokenizer has no chat template for tools or template options")
         return self.encode("".join(f"<|{m['role']}|>{m['content']}\n" for m in messages) + "<|assistant|>")
 
+    def last_start(self, messages, prompt, **kw):
+        """Where chat(messages)'s last message starts, else None. O(len(prompt))."""
+        return len(self.chat(messages[:-1])) - len("<|assistant|>") if len(messages) > 1 else None
+
     def decode(self, ids):
         return bytes(i for i in ids if i < 256).decode(errors="replace")
 
@@ -221,6 +225,21 @@ class HFTokenizer:
             return list(r["input_ids"] if hasattr(r, "keys") else r)   # transformers 5 returns a mapping
         return [i for s in re.split(f"(\ue000{nonce}[0-9]+\ue000)", r)   # O(len(prompt))
                 for i in (self.plain.encode(data[s], add_special_tokens=False).ids if s in data else self.encode(s))]
+
+    def last_start(self, messages, prompt, tools=None, **kw):
+        """Where prompt (chat(messages)) starts its last message, when the earlier messages render as its prefix, else None: the point a
+        next turn that changes only that message (a reminder, a budget line) still shares. O(len(prompt)) text, the last message encoded."""
+        from jinja2 import TemplateError
+        if len(messages) < 2:
+            return None
+        ms = template_messages(messages, self.turn)
+        try:
+            head, whole = (self.t.apply_chat_template(m, tools=tools, add_generation_prompt=g, tokenize=False, **kw) for m, g in ((ms[:-1], False), (ms, True)))
+        except TemplateError:
+            return None
+        tail = self.encode(whole[len(head):]) if whole.startswith(head) else []
+        k = len(prompt) - len(tail)
+        return k if tail and 0 < k < len(prompt) - 1 and prompt[k:] == tail else None
 
     def decode(self, ids):
         return self.t.decode(ids, skip_special_tokens=True)

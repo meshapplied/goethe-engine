@@ -565,6 +565,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # --- completions
     def _prompt(self, body, chat):
+        """(prompt ids, checkpoint: where a chat prompt's last message starts when the client may replace it next turn, else None)."""
         tok = self.srv.tok
         try:
             if chat:
@@ -575,7 +576,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not tok.tool_history and any(m.get("tool_calls") for m in ms):
                     raise ApiError(400, "earlier tool calls are not supported: this model's chat template leaves them out of the prompt",
                                    code="unsupported_parameter", param="messages")
-                return tok.chat(ms, **chat_options(body, tok))
+                kw = chat_options(body, tok)
+                ids = tok.chat(ms, **kw)
+                return ids, None if ms[-1]["role"] == "tool" else tok.last_start(ms, ids, **kw)   # a tool result stays in the next turn
             k = next((k for k in CHAT_ONLY if body.get(k) is not None), None)
             if k:
                 raise ApiError(400, f"{k} is a chat parameter: use /v1/chat/completions", code="unsupported_parameter", param=k)
@@ -583,11 +586,11 @@ class Handler(BaseHTTPRequestHandler):
             if isinstance(p, list) and len(p) == 1 and isinstance(p[0], str):
                 p = p[0]
             if isinstance(p, str):
-                return tok.encode(p)
+                return tok.encode(p), None
             if isinstance(p, list) and p and all(isinstance(t, int) and not isinstance(t, bool) for t in p):
                 if not all(0 <= t < tok.vocab_size for t in p):
                     raise ApiError(400, f"prompt token ids are 0 .. {tok.vocab_size - 1}", code="invalid_parameter", param="prompt")
-                return p
+                return p, None
         except (KeyError, AttributeError, TypeError) as e:
             raise ApiError(400, f"bad request: {e}", code="invalid_request")
         except ValueError as e:
@@ -596,8 +599,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _complete(self, body, chat, fmt=None):
         s = self.srv
-        prompt = self._prompt(body, chat)
-        params, stops = sampling(body, s, chat), parse_stop(body.get("stop"))
+        prompt, mark = self._prompt(body, chat)
+        params, stops = replace(sampling(body, s, chat), checkpoint=mark), parse_stop(body.get("stop"))
         if params.grammar and chat and s.tok.turn and (t := Turn(s.tok, s.tok.turn, prompt)).kind is not None:
             params = replace(params, grammar_after=t.close)   # the prompt opened a reasoning block: the output is constrained after it
         stream = bool(body.get("stream"))
@@ -682,7 +685,7 @@ class Handler(BaseHTTPRequestHandler):
         """POST /tokenize (a prompt, or chat messages through the template: the ids the model reads) and /detokenize (ids: their text)."""
         s = self.srv
         if enc:
-            ids = self._prompt(body, "messages" in body)
+            ids = self._prompt(body, "messages" in body)[0]
             return self._json(200, dict(tokens=ids, count=len(ids), max_model_len=s.ctx))
         ids = body.get("tokens")
         if not (isinstance(ids, list) and all(isinstance(t, int) and not isinstance(t, bool) and 0 <= t < s.tok.vocab_size for t in ids)):
@@ -693,7 +696,7 @@ class Handler(BaseHTTPRequestHandler):
         """POST /v1/messages (Anthropic Messages) and /v1/messages/count_tokens: the request as a chat request, the answer in Anthropic's shape."""
         chat = converted(from_anthropic, body)
         if self.path.split("?")[0].endswith("/count_tokens"):
-            return self._json(200, dict(input_tokens=len(self._prompt(chat, True))))
+            return self._json(200, dict(input_tokens=len(self._prompt(chat, True)[0])))
         self._complete(chat, True, MessagesOut)
 
     def _responses(self, body):
