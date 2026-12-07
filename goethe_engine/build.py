@@ -174,7 +174,8 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
     """{arch, pairs, targets, failures, proved, cells} on this device, each a claim the pack makes proved by running it. Any pack (drafter None: one
     without pairs): its target alone runs on a runtime that serves at least each batch bucket's lanes (max_seqs), and at invariant numerics
     a concurrent seeded batch of a bucket's lanes samples what each sequence alone samples and a prompt continues the same whole and
-    chunked; targets lists the target buckets so checked. Every speculative pair of the device's SKU at each numerics (the one the loader
+    chunked; at tolerance numerics each lane of a greedy batch of a bucket's lanes stays within TOL_KL of its sequence alone (tol_lane;
+    tol records per bucket the worst lane's mean KL); targets lists the target buckets so checked. Every speculative pair of the device's SKU at each numerics (the one the loader
     picks, then each other spec entry opened by its target bucket and name, since a client's loader may pick any; entries sharing a
     target, e.g. one per draft count, are each proved, a failure naming its entry) runs on a runtime that serves
     exactly its target's lanes (max_seqs), samples at temperature 1 what its target alone samples, seed by seed, and the seeds differ (and

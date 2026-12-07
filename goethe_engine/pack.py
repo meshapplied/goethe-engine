@@ -1447,7 +1447,8 @@ build reads a pack SPEC (JSON, data only; goethe_engine/build.py) and writes the
 {"manifest_sha256", "out", "variants", "buckets"}.
 check runs the signed pack's target alone with --weights TARGET (and every speculative pair this device serves, each opened by its target
 bucket, with --weights TARGET DRAFTER) and records in PACK.check.json, per arch, the targets and pairs it checked and their failures: the runtime serves at least each
-batch bucket's lanes, at invariant numerics a batch samples what each sequence alone samples and a prefill in 16-token chunks, split
+batch bucket's lanes, at invariant numerics a batch samples what each sequence alone samples, at tolerance numerics each lane of a
+greedy batch stays within build.TOL_KL nats mean KL of its sequence alone (tol {bucket: the worst lane's}), and a prefill in 16-token chunks, split
 before its last token and split at its last block boundary continues as a whole one, and on a handle with a prefix cache a request
 that hits a cached prefix continues as it cold (greedy and each seed, at B=1 and B = min(8, lanes)) (and, with --cells only, measured and never a failure, B new prompts in one step against B single prefills: ttft {bucket: {lanes, gain, serial_ms, batch_ms}},
 and B requests decoding together against one, on that bucket's handle and on a pair's with lanes B > 1: decode {bucket: {lanes, gain,
