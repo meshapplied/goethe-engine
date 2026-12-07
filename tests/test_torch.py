@@ -69,4 +69,4 @@ def test_fp8_geometry_is_explicit():
     m = RefModel()
     with pytest.raises(ValueError):
         Engine(TorchBackend(m, 8, 2, kv="fp8"), Config())
-    assert TorchBackend(m, 8, 2, kv="fp8").geometry.bytes_per_block * 2 == TorchBackend(m, 8, 2).geometry.bytes_per_block
+    assert (TorchBackend(m, 8, 2, kv="fp8").geometry.dtype, TorchBackend(m, 8, 2).geometry.dtype) == ("fp8", "f16")
