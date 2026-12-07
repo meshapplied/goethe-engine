@@ -592,6 +592,8 @@ def test_anthropic_messages_answer_in_their_own_shape_streamed_or_not(srv):
     assert "".join(d["delta"]["text"] for k, d in evs if k == "content_block_delta") == j["content"][0]["text"]
     st, n = call(base, "/v1/messages/count_tokens", body)
     assert st == 200 and n["input_tokens"] == evs[0][1]["message"]["usage"]["input_tokens"] > 0
+    u = evs[-2][1]["usage"]   # the second request found the first one's prompt in the prefix cache
+    assert u["cache_read_input_tokens"] > 0 and u["input_tokens"] + u["cache_read_input_tokens"] == n["input_tokens"], u
 
 
 def test_responses_answer_in_their_own_shape_streamed_or_not(srv):

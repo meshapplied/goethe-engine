@@ -883,7 +883,7 @@ class MessagesOut:
     STOP = {"stop": "end_turn", "length": "max_tokens", "tool_calls": "tool_use"}
 
     def __init__(self, h, body, chat, plen):
-        self.h, self.plen, self.id, self.open, self.n = h, plen, "msg_" + uuid.uuid4().hex[:24], None, 0
+        self.h, self.plen, self.id, self.open, self.n, self.last = h, plen, "msg_" + uuid.uuid4().hex[:24], None, 0, None
 
     def ev(self, kind, **kw):
         self.h._sse(dict(type=kind, **kw), event=kind)
@@ -914,9 +914,10 @@ class MessagesOut:
 
     def finish(self, i, c):
         self.close()
-        self.ev("message_delta", delta=dict(stop_reason=self.STOP[c.finish], stop_sequence=None), usage=dict(output_tokens=c.ntok))
+        self.last = c
 
     def done(self, u):
+        self.ev("message_delta", delta=dict(stop_reason=self.STOP[self.last.finish], stop_sequence=None), usage=usage_of(u))
         self.ev("message_stop")
 
     def error(self, e):
@@ -927,7 +928,16 @@ class MessagesOut:
         blocks = ([dict(type="thinking", thinking=c.reasoning, signature="")] if c.reasoning else []) + ([dict(type="text", text=c.text)] if c.text else [])
         blocks += [dict(type="tool_use", id=t["id"], name=t["function"]["name"], input=json.loads(t["function"]["arguments"] or "{}")) for t in c.calls]
         return dict(id=self.id, type="message", role="assistant", model=self.h.srv.name, content=blocks, stop_reason=self.STOP[c.finish],
-                    stop_sequence=None, usage=dict(input_tokens=u["prompt_tokens"], output_tokens=u["completion_tokens"]))
+                    stop_sequence=None, usage=usage_of(u))
+
+
+def usage_of(u):
+    """Anthropic's usage: input_tokens leaves out the prompt tokens served from the prefix cache, which cache_read_input_tokens counts."""
+    cached = u.get("prompt_tokens_details", {}).get("cached_tokens")
+    out = dict(input_tokens=u["prompt_tokens"] - (cached or 0), output_tokens=u["completion_tokens"])
+    if cached is not None:
+        out["cache_read_input_tokens"] = cached
+    return out
 
 
 class ResponsesOut:
