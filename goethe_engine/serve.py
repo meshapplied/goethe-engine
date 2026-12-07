@@ -279,7 +279,7 @@ def forced_calls(body):
     return dict(kind="json_schema", spec=json.dumps(s))
 
 
-def sampling(body, srv, plen, chat=False):
+def sampling(body, srv, chat=False):
     known_fields(body, "generate")
     for k in UNSUPPORTED:
         if body.get(k) not in (None, False):
@@ -544,7 +544,7 @@ class Handler(BaseHTTPRequestHandler):
             prompt = body.get("prompt")
             if not (isinstance(prompt, list) and prompt and all(isinstance(t, int) for t in prompt)):
                 raise ValueError("prompt must be the decoder's start token ids")
-            params = sampling(dict({k: v for k, v in body.items() if k != "frames"}, temperature=body.get("temperature", 0)), s, len(prompt))
+            params = sampling(dict({k: v for k, v in body.items() if k != "frames"}, temperature=body.get("temperature", 0)), s)
             rid = uuid.uuid4().hex
             q = s.pending[rid] = queue.Queue()
             s.engine.add_request(rid, prompt, params, frames=frames)
@@ -565,6 +565,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # --- completions
     def _prompt(self, body, chat):
+        """(prompt ids, checkpoint: where a chat prompt's last message starts when the client may replace it next turn, else None)."""
         tok = self.srv.tok
         try:
             if chat:
@@ -575,7 +576,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not tok.tool_history and any(m.get("tool_calls") for m in ms):
                     raise ApiError(400, "earlier tool calls are not supported: this model's chat template leaves them out of the prompt",
                                    code="unsupported_parameter", param="messages")
-                return tok.chat(ms, **chat_options(body, tok))
+                kw = chat_options(body, tok)
+                ids = tok.chat(ms, **kw)
+                return ids, None if ms[-1]["role"] == "tool" else tok.last_start(ms, ids, **kw)   # a tool result stays in the next turn
             k = next((k for k in CHAT_ONLY if body.get(k) is not None), None)
             if k:
                 raise ApiError(400, f"{k} is a chat parameter: use /v1/chat/completions", code="unsupported_parameter", param=k)
@@ -583,11 +586,11 @@ class Handler(BaseHTTPRequestHandler):
             if isinstance(p, list) and len(p) == 1 and isinstance(p[0], str):
                 p = p[0]
             if isinstance(p, str):
-                return tok.encode(p)
+                return tok.encode(p), None
             if isinstance(p, list) and p and all(isinstance(t, int) and not isinstance(t, bool) for t in p):
                 if not all(0 <= t < tok.vocab_size for t in p):
                     raise ApiError(400, f"prompt token ids are 0 .. {tok.vocab_size - 1}", code="invalid_parameter", param="prompt")
-                return p
+                return p, None
         except (KeyError, AttributeError, TypeError) as e:
             raise ApiError(400, f"bad request: {e}", code="invalid_request")
         except ValueError as e:
@@ -596,15 +599,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def _complete(self, body, chat, fmt=None):
         s = self.srv
-        prompt = self._prompt(body, chat)
-        params, stops = sampling(body, s, len(prompt), chat), parse_stop(body.get("stop"))
+        prompt, mark = self._prompt(body, chat)
+        params, stops = replace(sampling(body, s, chat), checkpoint=mark), parse_stop(body.get("stop"))
         if params.grammar and chat and s.tok.turn and (t := Turn(s.tok, s.tok.turn, prompt)).kind is not None:
             params = replace(params, grammar_after=t.close)   # the prompt opened a reasoning block: the output is constrained after it
         stream = bool(body.get("stream"))
         rid, q = s.submit(prompt, params)
         last = time.perf_counter()
         w = (fmt or ChatOut)(self, body, chat, len(prompt))
-        chs, closed, engine_done, plp = {}, set(), set(), None
+        chs, closed, engine_done, plp, cached = {}, set(), set(), None, None
         try:
             if stream:
                 self._sse_start()
@@ -625,6 +628,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError(500, o.error or "engine error", "server_error")
                 if o.finished:
                     engine_done.add(o.index)
+                    if o.index == 0:
+                        cached = o.stats.get("cached_tokens")
                 plp = o.prompt_logprobs or plp
                 if o.token_ids:   # serve's latencies: the request's first token, then each later one (a delta's gap shared by its tokens)
                     now, k = time.perf_counter(), len(o.token_ids)
@@ -650,6 +655,8 @@ class Handler(BaseHTTPRequestHandler):
                 s.cancel(rid)   # a stop string ended the choices early: free the engine's work
             u = dict(prompt_tokens=len(prompt), completion_tokens=sum(c.ntok for c in chs.values()))
             u["total_tokens"] = u["prompt_tokens"] + u["completion_tokens"]
+            if cached is not None:   # prompt tokens served from the prefix cache; absent when a stop string ended choice 0 before the engine did
+                u["prompt_tokens_details"] = dict(cached_tokens=cached)
             if stream:
                 w.done(u)
                 self.wfile.write(b"0\r\n\r\n")
@@ -678,7 +685,7 @@ class Handler(BaseHTTPRequestHandler):
         """POST /tokenize (a prompt, or chat messages through the template: the ids the model reads) and /detokenize (ids: their text)."""
         s = self.srv
         if enc:
-            ids = self._prompt(body, "messages" in body)
+            ids = self._prompt(body, "messages" in body)[0]
             return self._json(200, dict(tokens=ids, count=len(ids), max_model_len=s.ctx))
         ids = body.get("tokens")
         if not (isinstance(ids, list) and all(isinstance(t, int) and not isinstance(t, bool) and 0 <= t < s.tok.vocab_size for t in ids)):
@@ -689,7 +696,7 @@ class Handler(BaseHTTPRequestHandler):
         """POST /v1/messages (Anthropic Messages) and /v1/messages/count_tokens: the request as a chat request, the answer in Anthropic's shape."""
         chat = converted(from_anthropic, body)
         if self.path.split("?")[0].endswith("/count_tokens"):
-            return self._json(200, dict(input_tokens=len(self._prompt(chat, True))))
+            return self._json(200, dict(input_tokens=len(self._prompt(chat, True)[0])))
         self._complete(chat, True, MessagesOut)
 
     def _responses(self, body):
@@ -879,7 +886,7 @@ class MessagesOut:
     STOP = {"stop": "end_turn", "length": "max_tokens", "tool_calls": "tool_use"}
 
     def __init__(self, h, body, chat, plen):
-        self.h, self.plen, self.id, self.open, self.n = h, plen, "msg_" + uuid.uuid4().hex[:24], None, 0
+        self.h, self.plen, self.id, self.open, self.n, self.last = h, plen, "msg_" + uuid.uuid4().hex[:24], None, 0, None
 
     def ev(self, kind, **kw):
         self.h._sse(dict(type=kind, **kw), event=kind)
@@ -910,9 +917,10 @@ class MessagesOut:
 
     def finish(self, i, c):
         self.close()
-        self.ev("message_delta", delta=dict(stop_reason=self.STOP[c.finish], stop_sequence=None), usage=dict(output_tokens=c.ntok))
+        self.last = c
 
     def done(self, u):
+        self.ev("message_delta", delta=dict(stop_reason=self.STOP[self.last.finish], stop_sequence=None), usage=usage_of(u))
         self.ev("message_stop")
 
     def error(self, e):
@@ -923,7 +931,16 @@ class MessagesOut:
         blocks = ([dict(type="thinking", thinking=c.reasoning, signature="")] if c.reasoning else []) + ([dict(type="text", text=c.text)] if c.text else [])
         blocks += [dict(type="tool_use", id=t["id"], name=t["function"]["name"], input=json.loads(t["function"]["arguments"] or "{}")) for t in c.calls]
         return dict(id=self.id, type="message", role="assistant", model=self.h.srv.name, content=blocks, stop_reason=self.STOP[c.finish],
-                    stop_sequence=None, usage=dict(input_tokens=u["prompt_tokens"], output_tokens=u["completion_tokens"]))
+                    stop_sequence=None, usage=usage_of(u))
+
+
+def usage_of(u):
+    """Anthropic's usage: input_tokens leaves out the prompt tokens served from the prefix cache, which cache_read_input_tokens counts."""
+    cached = u.get("prompt_tokens_details", {}).get("cached_tokens")
+    out = dict(input_tokens=u["prompt_tokens"] - (cached or 0), output_tokens=u["completion_tokens"])
+    if cached is not None:
+        out["cache_read_input_tokens"] = cached
+    return out
 
 
 class ResponsesOut:
@@ -940,7 +957,9 @@ class ResponsesOut:
         r = dict(id=self.id, object="response", created_at=self.created, status=status, model=self.h.srv.name, output=self.items)
         if u is not None:
             r["usage"] = dict(input_tokens=u["prompt_tokens"], output_tokens=u["completion_tokens"], total_tokens=u["total_tokens"],
-                              input_tokens_details=dict(cached_tokens=0), output_tokens_details=dict(reasoning_tokens=0))
+                              output_tokens_details=dict(reasoning_tokens=0))
+            if "prompt_tokens_details" in u:
+                r["usage"]["input_tokens_details"] = u["prompt_tokens_details"]
         if finish == "length":
             r["status"], r["incomplete_details"] = "incomplete", dict(reason="max_output_tokens")
         return r

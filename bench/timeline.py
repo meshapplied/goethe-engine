@@ -23,16 +23,19 @@ PHASES = ("lib", "marshal", "sched", "post", "gap")
 
 
 class Nop:
-    """A CPU backend that returns zero logits after device_us of sleep (a stand-in device): the engine's own cost, alone."""
+    """A CPU backend that returns zero logits (or, sampling on the device, token 1 per wanted row) after device_us of sleep (a stand-in
+    device): the engine's own cost, alone."""
     caps = {}
 
-    def __init__(self, ctx, vocab=1024, bs=16, seqs=8, device_us=0):
+    def __init__(self, ctx, vocab=1024, bs=16, seqs=8, device_us=0, device_sample=False):
         self.geometry, self.vocab_size, self.max_len, self.max_seqs = KVGeometry(bs, seqs * (ctx // bs + 2), 1, 1, 1), vocab, ctx, seqs
-        self.device_us = device_us
+        self.device_us, self.device_sample = device_us, device_sample
 
     def step(self, work):
         if self.device_us:
             time.sleep(self.device_us * 1e-6)
+        if self.device_sample:
+            return [[1] * w.want for w in work]
         return np.zeros((sum(w.want for w in work), self.vocab_size), np.float32)
 
     def release(self, sid):
@@ -108,7 +111,8 @@ def summary(rows):
 
 def engine(args):
     if args.nop:
-        be = Nop(args.prompt + args.tokens + 64, seqs=args.batch, device_us=args.device_us)
+        be = Nop(args.prompt + args.tokens + 64, vocab=args.vocab, seqs=args.batch, device_us=args.device_us,
+                 device_sample=args.device_sample)
         return Engine(be, Config(max_model_len=be.max_len, max_num_seqs=args.batch)), be.vocab_size
     from goethe_engine import api
     mo = api.Model(args.pack, args.weights[0] if len(args.weights) == 1 else args.weights, B=args.batch, device=args.device,
@@ -125,19 +129,23 @@ def main(argv=None):
     ap.add_argument("--device", type=int, default=0)
     ap.add_argument("--numerics", default="invariant")
     ap.add_argument("--device-us", type=int, default=0, help="--nop: a stand-in device time per step")
+    ap.add_argument("--device-sample", action="store_true", help="--nop: the device samples every row (no logits come back)")
     ap.add_argument("--batch", type=int, default=4, help="requests, all admitted at once")
     ap.add_argument("--prompt", type=int, default=512, help="prompt tokens per request")
-    ap.add_argument("--tokens", type=int, default=64, help="greedy tokens per request")
+    ap.add_argument("--tokens", type=int, default=64, help="tokens per request")
+    ap.add_argument("--vocab", type=int, default=1024, help="--nop: logits per row (the host sampler's width)")
+    ap.add_argument("--temperature", type=float, default=0.0, help="0: greedy; above 0: sampled, seed = request index")
     ap.add_argument("--rows", action="store_true", help="one JSON line per step before the summary")
     args = ap.parse_args(argv)
     eng, vocab = engine(args)
     for i in range(args.batch):   # distinct prompts (no prefix hits), ids inside the vocabulary
-        eng.add_request(i, [1 + (i * 7919 + j * 131) % (vocab - 2) for j in range(args.prompt)], SamplingParams(max_tokens=args.tokens, temperature=0.0))
+        sp = SamplingParams(max_tokens=args.tokens, temperature=args.temperature, seed=i if args.temperature else None)
+        eng.add_request(i, [1 + (i * 7919 + j * 131) % (vocab - 2) for j in range(args.prompt)], sp)
     rows = timeline(eng)
     if args.rows:
         for r in rows:
             print(json.dumps(r))
-    print(json.dumps(dict(workload=dict(batch=args.batch, prompt=args.prompt, tokens=args.tokens,
+    print(json.dumps(dict(workload=dict(batch=args.batch, prompt=args.prompt, tokens=args.tokens, vocab=vocab, temperature=args.temperature,
                                         backend="nop" if args.nop else args.pack, device_us=args.device_us if args.nop else None),
                           **summary(rows))))
     return rows

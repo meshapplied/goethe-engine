@@ -55,10 +55,24 @@ def test_completion_and_chat_shape(srv):
     base, _ = srv
     st, j = call(base, "/v1/completions", dict(prompt="hello", max_tokens=5, temperature=0))
     c = j["choices"][0]
-    assert st == 200 and j["object"] == "text_completion" and j["usage"] == dict(prompt_tokens=5, completion_tokens=5, total_tokens=10)
+    assert st == 200 and j["object"] == "text_completion" and dict(j["usage"], prompt_tokens_details=None) == dict(
+        prompt_tokens=5, completion_tokens=5, total_tokens=10, prompt_tokens_details=None)
     assert c["finish_reason"] == "length" and isinstance(c["text"], str)
     st, j = call(base, "/v1/chat/completions", dict(messages=[{"role": "user", "content": "hi"}], max_tokens=4, temperature=0))
     assert st == 200 and j["choices"][0]["message"]["role"] == "assistant" and j["usage"]["completion_tokens"] == 4
+
+
+def test_usage_reports_the_prompt_tokens_the_prefix_cache_served(srv):
+    base, _ = srv
+    body = dict(prompt="the cached-prefix usage prompt, long enough for whole blocks", max_tokens=2, temperature=0)
+    cached = lambda j: j["usage"]["prompt_tokens_details"]["cached_tokens"]
+    st, cold = call(base, "/v1/completions", body)
+    assert st == 200 and cached(cold) == 0, cold
+    st, warm = call(base, "/v1/completions", body)
+    assert st == 200 and 0 < cached(warm) < warm["usage"]["prompt_tokens"], warm
+    assert cached(sse(base, "/v1/completions", dict(body, stream_options={"include_usage": True}))[-1]) == cached(warm)
+    rb = dict(input=body["prompt"], max_output_tokens=2, temperature=0)
+    assert [call(base, "/v1/responses", rb)[1]["usage"]["input_tokens_details"]["cached_tokens"] > 0 for _ in range(2)] == [False, True]
 
 
 def test_greedy_is_deterministic_and_stream_equals_json(srv):
@@ -240,7 +254,7 @@ def test_min_tokens_holds_the_end_back_and_a_stop_string_can_stay(srv):
         c = j["choices"][0]
         assert st == 200 and (c["finish_reason"], j["usage"]["completion_tokens"]) == (why, n) and text in (None, c["text"]), (body, j)
         assert body.get("min_tokens") is None or len(c["text"]) == 3
-    assert serve.sampling(dict(prompt="x", priority=-2), s, 1).priority == -2
+    assert serve.sampling(dict(prompt="x", priority=-2), s).priority == -2
     assert call(base, "/v1/completions", dict(prompt="x", include_stop_str_in_output="yes"))[1]["error"]["param"] == "include_stop_str_in_output"
     e, _, _ = serve.build(serve.parser().parse_args(["--ref", "--max-num-batched-tokens", "64"]))
     assert e.cfg.max_num_batched_tokens == 64
@@ -578,6 +592,8 @@ def test_anthropic_messages_answer_in_their_own_shape_streamed_or_not(srv):
     assert "".join(d["delta"]["text"] for k, d in evs if k == "content_block_delta") == j["content"][0]["text"]
     st, n = call(base, "/v1/messages/count_tokens", body)
     assert st == 200 and n["input_tokens"] == evs[0][1]["message"]["usage"]["input_tokens"] > 0
+    u = evs[-2][1]["usage"]   # the second request found the first one's prompt in the prefix cache
+    assert u["cache_read_input_tokens"] > 0 and u["input_tokens"] + u["cache_read_input_tokens"] == n["input_tokens"], u
 
 
 def test_responses_answer_in_their_own_shape_streamed_or_not(srv):
@@ -787,3 +803,16 @@ def test_a_template_refusal_names_its_parameter(srv, monkeypatch):
         monkeypatch.setattr(s.tok, "chat", lambda ms, err=err, **kw: (_ for _ in ()).throw(err))
         st, r = call(base, "/v1/chat/completions", dict(messages=[{"role": "user", "content": "hi"}], reasoning_effort="medium"))
         assert st == 400 and (r["error"]["code"], r["error"]["param"]) == ("invalid_parameter", param), r
+
+
+def test_a_chat_prompt_is_checkpointed_where_a_replaceable_last_message_starts(srv, monkeypatch):
+    """A chat request ending in a user or system message (a reminder the next turn may replace) carries a checkpoint where that message
+    starts; one ending in a tool result (the next turn keeps it) carries none: its prompt is kept before its last token."""
+    base, s = srv
+    got, add = [], s.engine.add_request
+    monkeypatch.setattr(s.engine, "add_request", lambda rid, p, params, **kw: (got.append(params.checkpoint), add(rid, p, params, **kw))[1])
+    head = [dict(role="user", content="hi"), dict(role="assistant", content="yo")]
+    for last in ("user", "system", "tool"):
+        assert call(base, "/v1/chat/completions", dict(messages=head + [dict(role=last, content="now")], max_tokens=1))[0] == 200
+    k = len(s.tok.chat(head)) - len("<|assistant|>")
+    assert got == [k, k, None]

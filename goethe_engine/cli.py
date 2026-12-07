@@ -1,9 +1,8 @@
-"""goethe-engine: serve | worker | turn | index verify|build | pack match|verify|show|need|runs|plan|build|sign|check."""
+"""goethe-engine: serve | turn | index verify|build | pack match|verify|show|need|runs|plan|build|sign|check."""
 import sys
 
 USAGE = """usage: goethe-engine serve [--host H --port P --context-length N --max-running-requests N --max-num-batched-tokens N
                             --served-model-name S --api-key K --pack FILE.gcpack [--overlay O]... --weights PATH... [--tokenizer DIR] [--device N]]
-       goethe-engine worker --socket PATH [--device N]          (worker protocol v1, spec/proto/worker.proto)
        goethe-engine turn DIR                                   (what a model's turn holds: {"reasoning", "tools"})
        goethe-engine index verify --index F --sig F [--last-serial N]
        goethe-engine index build --pack F [--pack F]... --serial N --expires T --key PEM --out DIR [--index F --sig F] [--tier T] [--min-engine V]
@@ -12,14 +11,6 @@ USAGE = """usage: goethe-engine serve [--host H --port P --context-length N --ma
        goethe-engine pack verify FILE [--sig F] [--overlay O]... [--arch sm_XX] [--partial --model-dir DIR] | pack show FILE [--sig F]
        goethe-engine pack runs FILE [--sig F]     (does the visible device run this pack: one JSON line; exit 0 yes, 3 no, 1 error)
        goethe-engine --version | --help"""
-
-
-def worker_parser():
-    import argparse
-    ap = argparse.ArgumentParser(prog="goethe-engine worker")
-    ap.add_argument("--socket", required=True)
-    ap.add_argument("--device", type=int, default=0)
-    return ap
 
 
 def turn_parser():
@@ -55,11 +46,6 @@ def main(argv=None):
         except (OSError, ValueError) as e:
             print(f"goethe-engine: turn: {e}", file=sys.stderr)
             return 1
-        return 0
-    if a[:1] == ["worker"]:
-        from . import worker
-        w = worker_parser().parse_args(a[1:])
-        worker.serve(w.socket, w.device)
         return 0
     if a[:2] in (["index", "verify"], ["index", "build"]) or a[:2] == ["pack", "match"]:
         from . import index

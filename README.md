@@ -15,7 +15,7 @@ To install it on its own, take the wheel from the [latest release](https://githu
 
     pip install goethe_engine-<version>-py3-none-any.whl
 
-Add `[serve]` for tokenizers and chat templates, `[ref]` for the CPU reference model, `[worker]` for the worker protocol.
+Add `[serve]` for tokenizers and chat templates, `[ref]` for the CPU reference model.
 
 ## Run
 
@@ -24,7 +24,7 @@ Add `[serve]` for tokenizers and chat templates, `[ref]` for the CPU reference m
 The server listens on 127.0.0.1:30000 and speaks `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`,
 `/v1/audio/transcriptions`, `/v1/models`, `/tokenize`, `/detokenize` and `/metrics` (Prometheus text), plus Anthropic's `/v1/messages` (and `/v1/messages/count_tokens`) and OpenAI's
 `/v1/responses` (stateless), which are chat requests in another shape, so Claude Code and Codex can use a model directly. To try the API without a GPU, run `goethe-engine serve --ref`.
-The other commands (checking a pack or a pack index, the worker) are in the CLI reference below.
+The other commands (checking a pack or a pack index) are in the CLI reference below.
 
 ## Safe by default
 
@@ -40,7 +40,6 @@ ABI and the GPU before it loads anything, and refuses the pack if any check fail
 | Command | Purpose | Exit |
 |---|---|---|
 | `serve` | OpenAI-compatible server for a pack and its weights | 0, 1, 2 |
-| `worker` | worker protocol v1 over a unix socket | 0, 2 |
 | `turn` | what a model's turn holds (reasoning, tool calls), by its turn format | 0, 1, 2 |
 | `index verify` | check a signed pack index | 0, 1, 2 |
 | `index build` | write and sign a pack index from signed packs | 0, 1, 2 |
@@ -70,14 +69,6 @@ Exit 1: pack or flag refused, or `--pack`/`--weights` missing without `--ref`.
 - `--ref`, `--ref-type decoder|embedding|encoder-decoder`
 
     goethe-engine serve --pack model.gcpack --weights model.gguf --numerics invariant
-
-### `worker`
-
-Worker protocol v1 (`goethe_engine/spec/proto/worker.proto`). Needs `[worker]`.
-
-- `--socket PATH` (required), `--device N` (default 0)
-
-    goethe-engine worker --socket /tmp/ge.sock
 
 ### `turn`
 
@@ -277,7 +268,7 @@ a check fails.
 
 ## Docs
 
-- `goethe_engine/spec/`: the pack manifest schema, request parameters, error codes and the worker protocol
+- `goethe_engine/spec/`: the pack manifest schema, request parameters and error codes
 - `abi/gc.h`: the C interface a pack's runtime implements
 - `goethe_engine.pack.write`: the one way to make a pack: it validates the manifest, takes exactly the blobs its buckets name, pins their sizes and frames pack 3 or 4 (sign with `pack.sign_pack`)
 - `SPEC.md`: how speculative decoding works

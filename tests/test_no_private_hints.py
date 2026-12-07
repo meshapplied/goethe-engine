@@ -33,7 +33,7 @@ def test_no_string_in_the_package_hints_at_a_private_tool():
 
 
 def test_help_text_has_no_hints(capsys):
-    for argv in ([], ["serve"], ["worker"], ["index", "verify"], ["pack"]):
+    for argv in ([], ["serve"], ["index", "verify"], ["pack"]):
         try:
             cli.main(argv + ["--help"])
         except SystemExit:

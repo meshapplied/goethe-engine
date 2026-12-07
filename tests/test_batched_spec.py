@@ -173,6 +173,11 @@ def test_pair_selection_fit_and_flat_pack_for_batched_spec(tmp_path, key, mockli
     be1 = GcBackend(out, w_path, drafter_weights=d_path, sku="mock", trusted=(key.kid,), B=1)
     assert be1.spec and be1.bucket["id"] == "target.mock.K1.4v.256"
     be1.close()
+    bn = GcBackend(out, w_path, drafter_weights=d_path, sku="mock", trusted=(key.kid,), B=1, spec="batched")   # a named entry, as pack check opens it
+    assert (bn.spec_name, bn.bucket["id"]) == ("batched", "target.mock.K1.4b4v.256")
+    bn.close()
+    with pytest.raises(P.PackError, match="no pair nope opens"):
+        GcBackend(out, w_path, drafter_weights=d_path, sku="mock", trusted=(key.kid,), B=1, spec="nope")
 
     be4 = GcBackend(out, w_path, drafter_weights=d_path, sku="mock", trusted=(key.kid,), B=4)
     assert be4.spec and be4.bucket["id"] == "target.mock.K1.4b4v.256"
@@ -260,6 +265,45 @@ def test_pack_check_verifies_batched_spec_pass_and_fail(monkeypatch):
         monkeypatch.setattr(api_mod, "Model", make_fake_model(corrupt_batch=False, corrupt_greedy=at))
         r = B.check("toy.gcpack", "w", "d", n=8)
         assert any(want in f for f in r["failures"]) and not any("seeded sample differs" in f or "batched sample" in f for f in r["failures"]), r
+
+
+def test_pack_check_proves_every_spec_entry_of_a_target(monkeypatch):
+    # two entries on one target (one per draft count): the loader opens the first, pack check opens the second by its name and refuses it
+    t = dict(id="target.mock.K1.4v.256", role="target", contract="K1", sku="mock", ncol=4, batch=False, maxctx=256,
+             determinism="batch_invariant", act="a8", kv="f16", requires=dict(arch="sm_120a"), spec_caps=dict(state_restore=False))
+    d = dict(t, id="drafter.mock.K1.1.256", role="drafter", ncol=1, spec_caps=dict())
+    m = dict(buckets=[t, d], runtime=dict(kind="gc-c", version=1),
+             spec=[dict(name=n, target=t["id"], drafter=d["id"], policy=dict(kind="ar", K=k)) for n, k in (("ar:3", "3"), ("ar:5", "5"))])
+    opened = []
+
+    class FakeModel:
+        def __init__(self, pack, weights, *, drafter=None, B=1, numerics="invariant", spec=None, **kw):
+            if numerics == "tolerance":
+                raise P.PackError("no tolerance")
+            name = (spec or "ar:3") if drafter else None
+            opened.append(name)
+            be = FakeBatchedSpecBackend(max_seqs=1, spec_width=4 if drafter else 0, corrupt_greedy=1 if name == "ar:5" else 0)
+            be.spec, be.spec_name, be.bucket, be.m = drafter is not None, name, t, m
+            self.backend, self.runner = be, Engine(be, cfg=Config(max_model_len=256, prefix_cache=False), eos_ids=set())
+
+        def sampling(self, **kw):
+            return SamplingParams(**kw)
+
+        def generate(self, prompts, max_tokens=64, **kw):
+            return [self.runner.generate([(p, self.sampling(max_tokens=max_tokens, **kw))])[0][0] for p in prompts]
+
+        def with_config(self, config):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+    import goethe_engine.api as api_mod
+    monkeypatch.setattr(api_mod, "Model", FakeModel)
+    r = B.check("toy.gcpack", "w", "d", n=8)
+    assert "ar:5" in opened and r["pairs"] == [t["id"]], (opened, r)
+    assert any(f.startswith(f"{t['id']} (ar:5): greedy (T=0) output differs") for f in r["failures"]), r
+    assert not any("(ar:3)" in f for f in r["failures"]), r
 
 
 def test_pack_fit_batched_spec_counts_target_slots_and_combined_kv():

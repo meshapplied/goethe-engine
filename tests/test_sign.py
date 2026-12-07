@@ -34,6 +34,16 @@ def test_refusals(key, tmp_path):
         sign.verify(b"data", json.dumps(j).encode(), (key.kid,))
 
 
+def test_the_pinned_list_takes_a_second_key_for_a_rotation_and_still_refuses_any_other(key, tmp_path, monkeypatch):
+    (tmp_path / "next").mkdir()
+    (tmp_path / "outsider").mkdir()
+    nxt, outsider = Key(str(tmp_path / "next")), Key(str(tmp_path / "outsider"))
+    monkeypatch.setattr(sign, "TRUSTED_KEY_IDS", (key.kid, nxt.kid))   # the product default, as a release listing both ids pins it
+    assert [sign.verify(b"data", k.sign(b"data")) for k in (key, nxt)] == [key.kid, nxt.kid]
+    with pytest.raises(sign.SignatureError, match="allow-list"):
+        sign.verify(b"data", outsider.sign(b"data"))
+
+
 def test_non_p256_key_refused(tmp_path):
     import subprocess
     k, pub = str(tmp_path / "r.pem"), str(tmp_path / "rp.pem")
