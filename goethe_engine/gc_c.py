@@ -273,9 +273,9 @@ class GcBackend:
     def __init__(self, pack, weights, *, B=None, ctx=None, contract=None, sku=None, pool_blocks=None, pool_tokens=None,
                  drafter_weights=None, policy=None, trusted=None, device=-1, state_pages=4,
                  numerics="invariant", act="auto", kv="auto", store=None, plen=None, price=None, allow_broken=False, bucket=None,
-                 seqs=None, index=None, cells=True):
+                 seqs=None, index=None, cells=True, spec=None):
         """bucket: open exactly this manifest bucket id (verification: a batch bucket with its ladder, a stream bucket alone, a prefill
-        bucket beside the narrowest batch ladder of its contract; with drafter weights, the pair whose target it is) instead of selecting. store: the pack 4 blob store (P.open_store). plen: the prompt length the handle serves (picks among priced prefill buckets). state_pages: snapshot pages a page pack (no paged KV) or a bounded paged pack gets for its prefix cache.
+        bucket beside the narrowest batch ladder of its contract; with drafter weights, the pair whose target it is) instead of selecting; spec: with drafter weights, open the spec entry of that name (pack check proves each). store: the pack 4 blob store (P.open_store). plen: the prompt length the handle serves (picks among priced prefill buckets). state_pages: snapshot pages a page pack (no paged KV) or a bounded paged pack gets for its prefix cache.
         seqs: the concurrency the caller pins (its max_num_seqs; None: the pair's lanes). pool_tokens: the KV pool pinned in tokens (serve
         --kv-pool-tokens) instead of the largest that fits; refused where it does not fit (pack.fit). index: a directory with a signed pack index
         (index.json, index.sig). A pair's spec cell (pack check's record beside the pack, else the index entry of this manifest and arch)
@@ -290,7 +290,7 @@ class GcBackend:
         try:
             while True:
                 self._open(weights, B, ctx, contract, sku, pool_blocks, drafter_weights, policy, device, state_pages, (numerics, act, kv), plen,
-                           price, allow_broken, bucket, seqs)
+                           price, allow_broken, bucket, seqs, spec)
                 if self.spec:
                     self._warm_round()
                     break
@@ -340,7 +340,7 @@ class GcBackend:
                       if e["manifest_sha256"] == self.stage.manifest_sha256 and e["arch"] == t["requires"]["arch"]), None)
         return c
 
-    def _open(self, weights, B, ctx, contract, sku, pool_blocks, drafter_weights, policy, device, state_pages, req, plen=None, price=None, allow_broken=False, bucket=None, seqs=None):
+    def _open(self, weights, B, ctx, contract, sku, pool_blocks, drafter_weights, policy, device, state_pages, req, plen=None, price=None, allow_broken=False, bucket=None, seqs=None, spec=None):
         lim = P.ctx_limit(self.stage.manifest, ctx)       # a model limit refuses a longer context before anything loads
         self.device = device
         self.spec = drafter_weights is not None
@@ -356,7 +356,7 @@ class GcBackend:
                 # the pack's strategies in preference order (lanes == 1 first for B == 1, else narrowest fitting; manifest order on ties)
                 why = []
                 pre = getattr(want, "prefer", None)
-                pairs = sorted((p for p in P.spec_pairs(m, sku=sku, dev=dev, contract=contract, ctx=ctx, want=want) if bucket in (None, p[0]["id"])),
+                pairs = sorted((p for p in P.spec_pairs(m, sku=sku, dev=dev, contract=contract, ctx=ctx, want=want) if bucket in (None, p[0]["id"]) and spec in (None, p[3])),
                                key=lambda p: (bool(pre and p[0].get("determinism") != pre), P.lanes(p[0])))
                 for t, d, pol, name in pairs:
                     try:
@@ -380,7 +380,7 @@ class GcBackend:
                     got.update(ids=[t["id"], d["id"]], pol=pol, lad=[t], pf=None, fit=(pb, res), cell=cell)
                     return t, [t, d], t
                 else:
-                    P.need(bucket is None, f"no pair of target {bucket} opens: " + ("; ".join(why) or "the pack has none for this device"))
+                    P.need(bucket is None and spec is None, f"no pair {spec or f'of target {bucket}'} opens: " + ("; ".join(why) or "the pack has none for this device"))
                     self.spec, self.spec_note = False, "speculative decoding off: " + ("; ".join(why) or "the pack has no pair for this device")
             if bucket is not None:
                 lad, pf = forced(m, dev, bucket)
