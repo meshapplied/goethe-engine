@@ -305,3 +305,25 @@ def test_async_chaining_with_snapshots(kind):
     e_eos.add_request("d", p4, P(max_tokens=5))
     assert toks(run(e_eos))[("d", 0)] == ref_fn(p4, 5)
     e_eos.kv.check([])
+
+
+@pytest.mark.parametrize("bounded", [False, True])
+def test_a_turn_that_replaces_its_last_message_resumes_from_the_checkpoint_as_cold(bounded):
+    """A prompt's state is snapshotted at its checkpoint (inside a block) instead of before its last token; the next turn, which keeps the
+    prompt only up to there, resumes from it and continues as it alone without the cache. Without the checkpoint it shares nothing; one
+    past the prompt is refused."""
+    from conftest import FakeBounded
+    new = lambda: FakeBounded(96, 4, seqs=2, spare=4) if bounded else FakePages(seqs=2, spare=4, max_len=120)
+    t1, c = prompt(30), 23
+    t2 = t1[:c] + [4, 5, 6]
+    for mark, hit in ((c, c), (None, 0)):
+        e = Engine(new(), Config(max_model_len=100, max_num_seqs=2))
+        e.add_request("t1", t1, P(max_tokens=6, checkpoint=mark))
+        run(e)
+        e.add_request("t2", t2, P(max_tokens=6))
+        out = run(e)
+        assert [o for o in out if o.finished][0].stats["cached_tokens"] == hit
+        assert toks(out)[("t2", 0)] == go(new(), [(t2, P(max_tokens=6))], prefix_cache=False)[1][(0, 0)]
+        e.check()
+    with pytest.raises(ValueError, match="checkpoint"):
+        e.add_request("x", t1, P(checkpoint=len(t1) - 1))

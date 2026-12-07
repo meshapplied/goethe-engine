@@ -803,3 +803,16 @@ def test_a_template_refusal_names_its_parameter(srv, monkeypatch):
         monkeypatch.setattr(s.tok, "chat", lambda ms, err=err, **kw: (_ for _ in ()).throw(err))
         st, r = call(base, "/v1/chat/completions", dict(messages=[{"role": "user", "content": "hi"}], reasoning_effort="medium"))
         assert st == 400 and (r["error"]["code"], r["error"]["param"]) == ("invalid_parameter", param), r
+
+
+def test_a_chat_prompt_is_checkpointed_where_a_replaceable_last_message_starts(srv, monkeypatch):
+    """A chat request ending in a user or system message (a reminder the next turn may replace) carries a checkpoint where that message
+    starts; one ending in a tool result (the next turn keeps it) carries none: its prompt is kept before its last token."""
+    base, s = srv
+    got, add = [], s.engine.add_request
+    monkeypatch.setattr(s.engine, "add_request", lambda rid, p, params, **kw: (got.append(params.checkpoint), add(rid, p, params, **kw))[1])
+    head = [dict(role="user", content="hi"), dict(role="assistant", content="yo")]
+    for last in ("user", "system", "tool"):
+        assert call(base, "/v1/chat/completions", dict(messages=head + [dict(role=last, content="now")], max_tokens=1))[0] == 200
+    k = len(s.tok.chat(head)) - len("<|assistant|>")
+    assert got == [k, k, None]

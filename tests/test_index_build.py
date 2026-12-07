@@ -491,3 +491,28 @@ def test_pack_check_proves_a_prefix_hit_continues_as_cold(tmp_path, key, mocklib
     r = B.check(pack, w, trusted=(key.kid,), sku="mock")
     hit = {f"target.mock.K1.{n}.256: a request that hits a cached prefix continues unlike it cold (B={b}, greedy)" for n in (2, 8) for b in (1, n)}
     assert hit <= set(r["failures"]) and not any("16-token chunks" in f or "split" in f for f in r["failures"]), r
+
+
+@pytest.mark.parametrize("env,same", [({}, True), ({"GCK_MOCK_RESTORE_SKEW": "1"}, False)])
+def test_a_turn_resumed_from_a_checkpoint_on_a_toy_pack_continues_as_cold(tmp_path, key, mocklib, monkeypatch, env, same):
+    """The restore proof at a checkpoint (pack check's turn, one message replaced): turn 1 keeps its state where its last message starts,
+    another conversation runs on the slot, turn 2 (turn 1 up to there, a new last message) resumes there and samples, greedy and seeded,
+    what a cold run samples; a runtime that restores the state wrong differs."""
+    from goethe_engine import Config, Engine, SamplingParams as SP
+    from goethe_engine.gc_c import GcBackend
+    for k, v in dict(env, GCK_MOCK_SPEC="sample", GCK_MOCK_SPEC_STATE="1").items():
+        monkeypatch.setenv(k, v)
+    p, w, dw = toy_pack(str(tmp_path), key, mocklib, spec=True, mutate=lambda m: m["buckets"][0]["spec_caps"].update(state_restore=True))
+    be = GcBackend(p, w, drafter_weights=dw, sku="mock", trusted=(key.kid,))
+    try:
+        t1, c = [1 + i * 7 % 50 for i in range(40)], 29
+        t2, ps = t1[:c] + [3, 1, 4, 1, 5], [SP(max_tokens=8)] + [SP(max_tokens=8, temperature=0.7, seed=s) for s in (1, 2)]
+        warm, cold = (Engine(be, Config(max_model_len=120, prefix_cache=pc)) for pc in (True, False))
+        warm.generate([(t1, SP(max_tokens=8, checkpoint=c))])
+        warm.generate([([5] * 30, SP(max_tokens=8))])
+        got = [warm.generate([(t2, ps[0])])[0]]
+        assert warm.metrics()["prefix_hit_tokens"] == c
+        got += [warm.generate([(t2, sp)])[0] for sp in ps[1:]]
+        assert (got == [cold.generate([(t2, sp)])[0] for sp in ps]) == same
+    finally:
+        be.close()
