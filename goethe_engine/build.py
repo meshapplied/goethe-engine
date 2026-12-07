@@ -138,7 +138,7 @@ def tol_kl(a, b):
     """KL(a || b) of two top-n log-probability maps {token: log-probability} over the tokens both list plus one bin for the rest: a lower
     bound of the full KL (merging tokens never raises it); infinite when either side's most likely token is not in the other's list
     (no near tie). O(n)."""
-    if max(a, key=a.get) not in b or max(b, key=b.get) not in a:
+    if not a or not b or max(a, key=a.get) not in b or max(b, key=b.get) not in a:
         return math.inf
     both = a.keys() & b.keys()
     po, qo = 1 - sum(math.exp(a[x]) for x in both), 1 - sum(math.exp(b[x]) for x in both)

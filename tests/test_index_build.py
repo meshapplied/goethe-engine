@@ -333,7 +333,8 @@ def test_pack_check_proves_a_pack_without_pairs_and_index_build_lists_it_only_wh
 @pytest.mark.parametrize("a,b,kl", [({1: 0.6, 2: 0.3}, {1: 0.6, 2: 0.3}, 0.0),
                                      ({1: 0.5}, {1: 0.25}, 0.5 * math.log(4 / 3)),   # the token and the rest bin
                                      ({1: 0.5, 2: 0.49}, {1: 0.49, 2: 0.5}, 0.01 * math.log(50 / 49)),   # a near tie flips
-                                     ({1: 0.9, 2: 0.05}, {3: 0.9, 2: 0.05}, math.inf)])   # a top token the other does not list
+                                     ({1: 0.9, 2: 0.05}, {3: 0.9, 2: 0.05}, math.inf),   # a top token the other does not list
+                                     ({1: 0.9}, {}, math.inf)])
 def test_tol_kl_is_the_kl_of_the_tokens_both_list_and_the_rest(a, b, kl):
     lg = lambda d: {k: math.log(v) for k, v in d.items()}
     assert B.tol_kl(lg(a), lg(b)) == pytest.approx(kl, abs=1e-12)
