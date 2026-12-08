@@ -225,7 +225,9 @@ as a cold one, greedy and with each seed, and that the turn hit a snapshot at al
 bucket's declarations are claims too: every `invariant_over` value is proved on a handle of that bucket (`batch` by the batch check,
 `chunk` by the chunk and split checks, `restore` by the restored turn, for a target alone through its prefix cache, `chained_rounds` by
 the seed check), and `spec_caps.max_beam` above 1, `checkpoints` `block`, or `checkpoints` `turn` without a restore proof fail. Every check above always runs; the cells below run only with `--cells`
-(default `--no-cells`, so the proofs fit one session and the cells are measured in their own). With `--cells`, for
+(default `--no-cells`, so the proofs fit one session and the cells are measured in their own). Beside a passing record of this pack by
+this engine on the device's arch, `--cells` runs only the cells, on the handles that record checked, and adds them to it; beside a failing
+one it refuses; with none it runs the proofs too. Each stage's wall seconds (an open, a cell) go to stderr. With `--cells`, for
 each target bucket alone with `lanes` B > 1 it measures, and never fails on, a TTFT cell: B new prompts admitted in one step against
 B single prefills, recorded as `ttft` per bucket (`lanes`, `serial_ms`, `batch_ms` and `gain`, their ratio); for those and each pair
 bucket with `lanes` B > 1, a decode cell: the greedy decode tokens/s of B requests together against one request's on the same handle,
@@ -249,7 +251,8 @@ lists a paired target (from minor 5 any target) only on arches with a passing re
 Prints `{"pairs", "targets", "failures", "proved", "cells"}` (`proved`: per bucket the `invariant_over` values whose proof passed); exit 1 when
 a check fails.
 
-- `FILE`, `--weights TARGET DRAFTER` (required; `--weights TARGET` for a pack without speculative pairs), `--sku S`, `--cells`
+- `FILE`, `--weights TARGET DRAFTER` (required; `--weights TARGET` for a pack without speculative pairs, or one whose TARGET folder
+  holds the files the pack's drafter names, such as an MTP drafter shipped in its checkpoint), `--sku S`, `--cells`
   or `--no-cells` (default)
 
     goethe-engine pack check model.gcpack --weights ./model ./model/mtp.safetensors --cells
