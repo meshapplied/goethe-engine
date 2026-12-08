@@ -132,7 +132,18 @@ def chi2_two_sample(a, b):
     return chi2_sf(x, len(set(ca) | set(cb)) - 1)
 
 
-def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS, cells=False):
+@contextmanager
+def stage(name):
+    """pack check's wall seconds of one stage on stderr (an open, a handle's proofs, a cell): a check stopped at its cap names where its
+    time went, and the next is sized from these. O(1)."""
+    t = time.perf_counter()
+    try:
+        yield
+    finally:
+        print(f"goethe-engine: pack check stage {name}: {time.perf_counter() - t:.1f} s", file=sys.stderr, flush=True)
+
+
+def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS, cells=False, proofs=None):
     """{arch, pairs, targets, failures, proved, cells} on this device, each a claim the pack makes proved by running it. Any pack (drafter None: one
     without pairs): its target alone runs on a runtime that serves at least each batch bucket's lanes (max_seqs), and at invariant numerics
     a concurrent seeded batch of a bucket's lanes samples what each sequence alone samples and a prompt continues the same whole and
@@ -169,11 +180,12 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
     that bucket (batch: the batch above; chunk: a prefill in 16-token chunks, split before its last token and split at its last block boundary each continues as the target alone's whole one; restore: the
     restored-turn proof, for a target alone through its prefix cache; chained_rounds: the pair's seed check), and a declared max_beam
     above 1, checkpoints block, or checkpoints turn without a restore proof fails (no engine path exercises them); proved lists per
-    bucket the values whose proof passed. O(pairs x (seeds x n + draws) + lanes x (n + TTFT_REPS)) steps. An encoder-decoder pack:
-    _check_transcribe."""
-    from .registry import pack_type
+    bucket the values whose proof passed. proofs: this device's passing record of this pack and engine (pack check without cells): only
+    the cells run, on the handles it checked, and the result is that record with them. O(pairs x (seeds x n + draws) + lanes x (n +
+    TTFT_REPS)) steps. An encoder-decoder pack: _check_transcribe."""
+    from .registry import _manifest, pack_type
     with handles(pack, weights, trusted, sku) as model:
-        return _check_transcribe(model, n) if pack_type(pack) == "encoder-decoder" else _check(model, drafter, n, draws, cells)
+        return _check_transcribe(model, n) if pack_type(pack) == "encoder-decoder" else _check(model, drafter, n, draws, cells, proofs and dict(proofs, m=_manifest(pack)))
 
 
 @contextmanager
@@ -192,8 +204,9 @@ def handles(pack, weights, trusted, sku):
         if not held or held[0][0] != (d, numerics, B, bucket, spec):
             drop()
             opens.append(("pair" if d else "alone", numerics, B) + ((bucket,) if bucket else ()) + ((spec,) if spec else ()))
-            held.append(((d, numerics, B, bucket, spec), Model(pack, weights, drafter=d, B=B, numerics=numerics, trusted=trusted, sku=sku, cells=False,
-                                                               **({"bucket": bucket} if bucket else {}), **({"spec": spec} if spec else {}))))   # a recorded cell never steers a proof
+            with stage(f"open {opens[-1]}"):
+                held.append(((d, numerics, B, bucket, spec), Model(pack, weights, drafter=d, B=B, numerics=numerics, trusted=trusted, sku=sku, cells=False,
+                                                                   **({"bucket": bucket} if bucket else {}), **({"spec": spec} if spec else {}))))   # a recorded cell never steers a proof
         mo = held[0][1].with_config(cfg or None)
         try:
             yield mo
@@ -262,7 +275,7 @@ EDITS = (dict(logit_bias=((5, 3.0),), repetition_penalty=1.3, logprobs=3),   # t
 EDIT_TOL = 1e-3   # logprobs on a device (float32 log-softmax) against the host's float64 ones
 
 
-def _check(model, drafter, n, draws, cells):
+def _check(model, drafter, n, draws, cells, old=None):
     pairs, targets, failures, arch, chi2, ttft, decode, prefix, spec = [], [], [], None, {}, {}, {}, {}, {}
     done = set()   # (target bucket id, spec entry name) of every pair whose rounds ran
     proof, chunked, by = {}, {}, {}   # bucket id -> {invariant_over value: passed}; -> (prompt, {split: its continuation}); -> bucket
@@ -420,18 +433,43 @@ def _check(model, drafter, n, draws, cells):
     def rounds(mo, bid, lanes):   # a pair handle that serves exact acceptance: its decode without rounds, greedy and each seed, compared
         off = mo.with_config(dict(spec_off=frozenset(range(1, lanes + 1))))   # with the target alone's below; with cells its spec cell
         try:   # too: greedy decode tok/s at each batch size b (powers of two up to lanes, and lanes) with its rounds and without them
-            plain[bid] = runs(off, list(range(1, 9)), (None,) + SEEDS)
+            if not old:   # old: its proof passed in the record the cells join
+                plain[bid] = runs(off, list(range(1, 9)), (None,) + SEEDS)
             if not cells:
                 return
             bs, on = sorted({1 << i for i in range(lanes.bit_length()) if 1 << i < lanes} | {lanes}), mo.with_config(dict(spec_off=frozenset()))
-            r = [(rate(on, k), rate(off, k)) for k in bs]
+            with stage(f"spec cell {bid}"):
+                r = [(rate(on, k), rate(off, k)) for k in bs]
         except RuntimeError as e:
             failures.append(f"{bid}: a decode with or without speculative rounds fails: {e}")
             return
         spec[bid] = dict(b=bs, on_tok_s=[round(x, 1) for x, _ in r], off_tok_s=[round(y, 1) for _, y in r])
         if lanes > 1:   # the decode cell of the pair: its rounds at B = lanes against one
-            decode[bid] = dict(lanes=lanes, gain=round(r[-1][0] / r[0][0], 3), one_tok_s=round(r[0][0], 1), batch_tok_s=round(r[-1][0], 1),
-                               by=classes(on, bid, lanes))
+            with stage(f"decode classes {bid}"):
+                decode[bid] = dict(lanes=lanes, gain=round(r[-1][0] / r[0][0], 3), one_tok_s=round(r[0][0], 1), batch_tok_s=round(r[-1][0], 1),
+                                   by=classes(on, bid, lanes))
+    def pair_cells(mo, b, accepts):   # a pair handle's spec (exact acceptance: and its decode without rounds proved), decode and shared-prefix cells
+        if mo.backend.max_seqs == P.lanes(b):
+            if "exact" in accepts:
+                rounds(mo, b["id"], P.lanes(b))
+            elif P.lanes(b) > 1:
+                with stage(f"decode cell {b['id']}"):
+                    cell(mo, b["id"], P.lanes(b))
+            if P.lanes(b) > 1:
+                with stage(f"prefix cell {b['id']}"):
+                    share(mo, b["id"], P.lanes(b))
+    def alone_cells(mo, t):   # a target alone's TTFT, decode and shared-prefix cells (task: batched pairs get no TTFT cell yet, no mock runtime serves one)
+        if not cells or not mo.backend.max_seqs >= P.lanes(t) > 1:
+            return
+        with stage(f"cells {t['id']}"):
+            try:
+                one, both = gain(mo, P.lanes(t))
+            except RuntimeError as e:
+                failures.append(f"{t['id']}: a TTFT request fails: {e}")
+            else:
+                ttft[t["id"]] = dict(lanes=P.lanes(t), gain=round(one / both, 3), serial_ms=round(one * 1e3, 3), batch_ms=round(both * 1e3, 3))
+            cell(mo, t["id"], P.lanes(t))
+            share(mo, t["id"], P.lanes(t))
     def prompt(mo, k):   # k varied ids inside the vocabulary and the handle's room for n more tokens
         return [1 + (i * 131 + 7) % (mo.backend.vocab_size - 2) for i in range(min(k, (mo.backend.max_len - 2 * n) // 2))]
     def chunk_prompt(mo):   # 600 tokens, or past the longest ring so its split at rows + 1 wraps. O(buckets x groups)
@@ -476,6 +514,8 @@ def _check(model, drafter, n, draws, cells):
         if not ok:
             failures.append(f"{bid}: a turn restored from its snapshot continues unlike a cold one (state_restore)"
                             + (f": {warm[1]}" if isinstance(warm[1], Exception) else ""))
+    if old:   # the buckets the record checked, from the manifest (a target-only pack opens no pair handle to name them)
+        by.update((x["id"], x) for x in old["m"]["buckets"])
     for numerics in ("invariant", "tolerance"):
         if numerics == "tolerance" and by and all(P.wanted("tolerance", single=s)(x) == P.wanted("invariant", single=s)(x) for x in by.values() for s in (False, True)):
             break   # tolerance admits exactly the buckets invariant does: its handles would repeat the invariant pass
@@ -500,9 +540,13 @@ def _check(model, drafter, n, draws, cells):
                         continue
                     seen = b["id"] in pairs or any(r[0] == b["id"] for r in spec_runs)   # its handle's own proofs ran under another entry
                     done.add((b["id"], name))
-                    memory(mo, b["id"])
                     # every acceptance rule a request may pick on this handle (its default first) is proved on this one handle
                     accepts = getattr(mo.backend, "accepts", None) or ((b.get("spec_caps") or {}).get("default_accept") or "exact",)
+                    if old:   # its cells once per target bucket, as the proofs ran
+                        if b["id"] in old["pairs"] and not any(x[0] == b["id"] and x != (b["id"], name) for x in done):
+                            pair_cells(mo, b, accepts)
+                        continue
+                    memory(mo, b["id"])
                     nb, bitems = min(P.lanes(b), 4), None
                     if mo.backend.max_seqs != P.lanes(b):   # the engine schedules max_seqs sequences: exactly the lanes the manifest claims
                         failures.append(f"{b['id']}: the manifest's lanes is {P.lanes(b)}, the runtime serves max_seqs={mo.backend.max_seqs}")
@@ -543,13 +587,7 @@ def _check(model, drafter, n, draws, cells):
                         continue
                     if numerics == "invariant" and "chunk" in b.get("invariant_over", ()):
                         chunk(mo, b["id"], chunk_prompt(mo))
-                    if mo.backend.max_seqs == P.lanes(b):
-                        if "exact" in accepts:
-                            rounds(mo, b["id"], P.lanes(b))
-                        elif P.lanes(b) > 1:
-                            cell(mo, b["id"], P.lanes(b))
-                        if P.lanes(b) > 1:
-                            share(mo, b["id"], P.lanes(b))
+                    pair_cells(mo, b, accepts)
                     if numerics == "invariant":
                         hit(mo, b["id"], P.lanes(b))
                     # exact only where prefill is chunk invariant
@@ -559,6 +597,16 @@ def _check(model, drafter, n, draws, cells):
             except P.PackError:
                 if pair is None:
                     break                    # the pack serves nothing at these numerics on this device; a forced pair that does not open stays unchecked
+        if old:   # each batch width of the target alone the record checked, one handle at a time
+            want, paired = P.wanted(numerics, single=False), {s["target"] for s in old["m"].get("spec", [])}
+            for w in sorted({by[t]["ncol"] for t in old["targets"] if t in by and t not in paired and by[t].get("batch") and want(by[t])}):
+                try:
+                    with model(None, numerics, B=w) as mo:
+                        if mo.backend.ladder[-1]["id"] in old["targets"]:
+                            alone_cells(mo, mo.backend.ladder[-1])
+                except P.PackError:
+                    continue
+            continue
         wide = []
         try:
             with model(None, numerics) as mo:
@@ -619,15 +667,7 @@ def _check(model, drafter, n, draws, cells):
                         elif got != alone:
                             i = [g == r for g, r in zip(got, alone)].index(False)
                             failures.append(f"{t['id']}: a sequence sampled in a batch of {len(items)} differs from it alone (item {i}, seed {items[i][1]}): not batch invariant")
-                    if cells and mo.backend.max_seqs >= P.lanes(t) > 1:   # task: batched pairs get no TTFT cell yet (no mock runtime serves one)
-                        try:
-                            one, both = gain(mo, P.lanes(t))
-                        except RuntimeError as e:
-                            failures.append(f"{t['id']}: a TTFT request fails: {e}")
-                        else:
-                            ttft[t["id"]] = dict(lanes=P.lanes(t), gain=round(one / both, 3), serial_ms=round(one * 1e3, 3), batch_ms=round(both * 1e3, 3))
-                        cell(mo, t["id"], P.lanes(t))
-                        share(mo, t["id"], P.lanes(t))
+                    alone_cells(mo, t)
                     if numerics == "invariant" and ref is not None:
                         if "chunk" in t.get("invariant_over", ()):
                             chunk(mo, t["id"], long)
@@ -714,6 +754,10 @@ def _check(model, drafter, n, draws, cells):
                 elif bgot != bref:
                     bad_i = [g == r for g, r in zip(bgot, bref)].index(False)
                     failures.append(f"{t}: batched sample differs from target alone (B={len(bitems)}, item {bad_i}, seed {bitems[bad_i][1]})")
+    if old:   # the record with this run's cells in place of its own
+        got = dict(ttft=ttft, decode=decode, prefix=prefix, spec=spec)
+        return dict({k: v for k, v in old.items() if k not in got and k not in ("m", "engine")}, arch=arch, failures=list(dict.fromkeys(old["failures"] + failures)),
+                    cells=True, **{k: v for k, v in got.items() if v})
     for bid in dict.fromkeys(targets + pairs):   # every declared capability of a checked bucket has a proof that ran here
         b, got = by[bid], proof.get(bid, {})
         sc = b.get("spec_caps") or {}

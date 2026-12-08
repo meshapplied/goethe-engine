@@ -1340,6 +1340,14 @@ def branch(m, model_files, *, sku=None, numerics="invariant", act="auto", kv="au
     return v, bs
 
 
+def drafter_in(m, target):
+    """The files the pack's drafter variants name, in the TARGET checkpoint folder (an MTP drafter ships inside its target's
+    checkpoint); None when TARGET is no folder, its drafter variants name different files, or one is not there. O(variants)."""
+    fs = {tuple(m["model"]["weights"][i]["file"] for i in m["variants"][b["variant"]]["weights"]) for b in m["buckets"] if b["role"] == "drafter"}
+    out = [os.path.join(target, f) for f in next(iter(fs))] if len(fs) == 1 and os.path.isdir(target) else []
+    return out if out and all(os.path.isfile(f) for f in out) else None
+
+
 def drafter_branch(m, sets, taken, skus, *, numerics="invariant", act="auto", kv="auto"):
     """(drafter files, buckets) of the drafter variant a file set without the target's files (taken) has, for skus; ([], []) when the
     pack has no drafter or the folder holds none. O(sets) header reads."""
@@ -1468,8 +1476,8 @@ plan reads a PREFIX file and prints {"manifest_sha256", "variants": [{id, role, 
 what each variant downloads and whether the visible device runs it (runs null without a visible device); no weights needed.
 """)
     ap.add_argument("cmd", choices=("verify", "show", "need", "runs", "plan", "build", "sign", "check"))
-    ap.add_argument("--weights", nargs="+", help="check: the target model, then its drafter (a pack with speculative pairs)")
-    ap.add_argument("--cells", action=argparse.BooleanOptionalAction, default=False, help="check: also measure the cells (ttft, decode, prefix, spec); default --no-cells: the proofs only")
+    ap.add_argument("--weights", nargs="+", help="check: the target model, then its drafter (a pack with speculative pairs; omitted: the files the pack's drafter names in the target's folder)")
+    ap.add_argument("--cells", action=argparse.BooleanOptionalAction, default=False, help="check: also measure the cells (ttft, decode, prefix, spec); beside this engine's passing record of the pack: the cells only; default --no-cells: the proofs only")
     ap.add_argument("file")
     ap.add_argument("--sig")
     ap.add_argument("--store", help="pack 4 blob store directory (default $GOETHE_BLOB_STORE)")
@@ -1519,11 +1527,21 @@ def main(a):
             from .build import check
             with open(o.file, "rb") as f:
                 raw = read_container_v(f, os.path.getsize(o.file))[3]
-            need(o.weights and len(o.weights) == 1 + bool(json.loads(raw).get("spec")),
-                 "check takes --weights TARGET DRAFTER for a pack with speculative pairs, else --weights TARGET")
-            r, rec = check(o.file, o.weights[0], o.weights[1] if len(o.weights) > 1 else None, sku=o.sku, cells=o.cells), checks(o.file, hashlib.sha256(raw).hexdigest())
             from . import __version__
-            arch = r.pop("arch")
+            m, w = json.loads(raw), o.weights or []
+            d = w[1] if len(w) == 2 else drafter_in(m, w[0]) if len(w) == 1 and m.get("spec") else None
+            need(len(w) in (1, 2) and bool(d) == bool(m.get("spec")), "check takes --weights TARGET DRAFTER for a pack with speculative pairs "
+                 "(TARGET alone where its folder holds the files the pack's drafter names), else --weights TARGET")
+            rec, old, arch = checks(o.file, hashlib.sha256(raw).hexdigest()), None, None
+            if o.cells and rec:   # cells beside this device's passing proofs of this pack by this engine: they alone run
+                sk = o.sku or pick_sku(m, device())
+                arch = next(b["requires"]["arch"] for b in m["buckets"] if b["sku"] == sk)
+                old = rec.get(arch) if (rec.get(arch) or {}).get("engine") == __version__ else None
+                bad = old["failures"] if old else []
+                need(not bad, f"--cells: this engine's pack check of this pack failed on {arch} ({bad[:1]}): a failing pack gets no cells; "
+                     "fix it and run pack check again")
+            r = check(o.file, w[0], d, sku=o.sku, cells=o.cells, proofs=old)
+            arch = r.pop("arch") or arch
             rec[arch] = dict(r, engine=__version__)
             _atomic(o.file + ".check.json", [(json.dumps(dict(manifest_sha256=hashlib.sha256(raw).hexdigest(), arches=rec), indent=1, sort_keys=True) + "\n").encode()])
             print(json.dumps(r))
