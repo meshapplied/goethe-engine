@@ -615,11 +615,13 @@ def record(pack, arch_rec):
 
 PAIR = "target.mock.K1.4v.256"
 MID = dict(b=[1, 2, 4], on_tok_s=[300.0, 400.0, 600.0], off_tok_s=[200.0, 500.0, 500.0])   # rounds slower only at 2 sequences
+ONE = dict(b=[1, 2, 4], on_tok_s=[300.0, 400.0, 500.0], off_tok_s=[200.0, 500.0, 700.0])   # rounds faster only at 1 sequence
 
 
 @pytest.mark.parametrize("rec,off,note", [
     (None, set(), None),
     (dict(failures=[], spec={PAIR: MID}), {2}, "speculative rounds off at [2] active sequences"),   # at 4 lanes the pair wins: it opens
+    (dict(failures=[], spec={PAIR: ONE}), {2, 3, 4}, "speculative rounds off at [2, 3, 4]"),   # it wins at 1 alone: one handle, rounds at 1
     (dict(failures=["x"], spec={PAIR: CELL}), set(), None),                          # a failed record steers nothing
     (dict(failures=[], spec={"target.mock.K1.8v.256": CELL}), set(), None),         # another pair's cell
     (dict(failures=[], spec={PAIR: dict(CELL, b=[4, 2, 1])}), set(), "is ignored"),
@@ -771,6 +773,7 @@ def test_pack_check_cells_refuse_a_failing_record_and_a_pair_without_its_drafter
 
 
 WIDE = dict(b=[1, 2, 4, 8], on_tok_s=[300.0, 500.0, 600.0, 640.0], off_tok_s=[150.0, 290.0, 560.0, 670.0])   # the pair wins to 4, not at 8
+SLOW = dict(WIDE, on_tok_s=[100.0] * 4)                                                  # the pair slower at every size
 
 
 def signed_index(d, key, pack, cell, expires="2099-01-01T00:00:00Z"):
@@ -791,25 +794,26 @@ def signed_index(d, key, pack, cell, expires="2099-01-01T00:00:00Z"):
 
 @pytest.mark.parametrize("rec,ix,seqs,kw,alone,note", [
     (None, None, 8, {}, False, None),                                             # no cell: the pair, rounds at every size (as before)
-    (WIDE, None, 8, {}, True, "measured it faster without rounds at 8 sequences; its target alone"),
-    (WIDE, None, None, {}, True, "at 8 sequences"),                               # no pin: the pair's lanes
+    (SLOW, None, 8, {}, True, "measured it faster without rounds at every count up to 8 sequences; its target alone"),
+    (SLOW, None, None, {}, True, "up to 8 sequences"),                            # no pin: the pair's lanes
+    (WIDE, None, 8, {}, False, "speculative rounds off at [5, 6, 7, 8]"),         # it wins up to 4: the pair, its rounds per step
     (WIDE, None, 4, {}, False, "speculative rounds off at [5, 6, 7, 8]"),         # at 4 the pair wins; per step its rounds stop above 4
     (WIDE, None, 8, {"cells": False}, False, None),                               # pack check's own handles read no cell
-    (None, WIDE, 8, {}, True, "at 8 sequences"),                                  # no record: the signed index entry's cell
+    (None, SLOW, 8, {}, True, "up to 8 sequences"),                               # no record: the signed index entry's cell
     (None, "expired", 8, {}, False, "is ignored: index expired"),
     (None, "unsigned", 8, {}, False, "is ignored"),
-    (dict(WIDE, off_tok_s=[1.0] * 4), WIDE, 8, {}, False, None),                  # a record's cell before the index's
+    (dict(WIDE, off_tok_s=[1.0] * 4), SLOW, 8, {}, False, None),                  # a record's cell before the index's
 ])
 def test_a_pair_opens_its_target_alone_where_its_spec_cell_measured_the_pair_slower(tmp_path, key, mocklib, monkeypatch, capfd, rec, ix, seqs, kw, alone, note):
     """Through the C ABI (the mock libgck): an 8-lane pair beside its target alone's 2- and 8-column ladder. At open the engine reads
     the pair's spec cell (a passing pack check record beside the pack, else the signed index entry of its manifest and arch) and opens
-    the target alone instead where the cell measured the pair slower at the concurrency served (the caller's max_num_seqs pin, else the
+    the target alone instead where the cell measured the pair slower at every size up to the concurrency served (the caller's max_num_seqs pin, else the
     pair's lanes). Either way the outputs equal the target alone's, greedy and seeded."""
     from goethe_engine.api import Model
     pack, w, dw = lane_pair(tmp_path, key, mocklib, monkeypatch, n=8)
     if rec is not None:
         record(pack, dict(failures=[], spec={PAIR: rec}))
-    d = None if ix is None else signed_index(str(tmp_path / "ix"), key, pack, WIDE, **({"expires": "2020-01-01T00:00:00Z"} if ix == "expired" else {}))
+    d = None if ix is None else signed_index(str(tmp_path / "ix"), key, pack, SLOW, **({"expires": "2020-01-01T00:00:00Z"} if ix == "expired" else {}))
     if ix == "unsigned":
         os.remove(os.path.join(d, "index.sig"))
     ps = [[1 + (i * 7 + j) % 40 for j in range(6 + i)] for i in range(8)]
@@ -829,7 +833,7 @@ def test_a_target_alone_chosen_at_open_narrows_its_ladder_when_the_widest_cannot
     narrower ladder opens (once), never the pair again."""
     from goethe_engine.api import Model
     pack, w, dw = lane_pair(tmp_path, key, mocklib, monkeypatch, n=8)
-    record(pack, dict(failures=[], spec={PAIR: WIDE}))
+    record(pack, dict(failures=[], spec={PAIR: SLOW}))
     monkeypatch.setenv("GCK_MOCK_LAUNCH_MAX", "4")
     with Model(pack, w, drafter=dw, B=1, sku="mock", trusted=(key.kid,), config=dict(max_num_seqs=8)) as mo:
         assert (mo.backend.spec, mo.backend.bucket["id"]) == (False, "target.mock.K1.2.256")

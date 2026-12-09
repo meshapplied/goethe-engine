@@ -241,9 +241,10 @@ decode tokens/s at each batch size b (powers of two up to `lanes`, and `lanes`) 
 same handle, recorded as `spec` per bucket (`b`, `on_tok_s`, `off_tok_s`). For each such pair, with or without `--cells`, it proves that the
 decode without rounds equals its target alone's (greedy and each seed). A record says `cells` true or false; one without cells
 carries no `ttft`, `decode`, `prefix` or `spec`. A pair's cell comes from a passing record, else from the signed index entry of its manifest and
-arch (the index `serve` is given). At open, where the cell measured the pair slower without rounds at the concurrency served (the
-caller's pin of running requests, else the pair's lanes; each size by the smallest measured b at or above it), the engine opens its target alone
-instead; an opened pair runs no round in a step whose number of active sequences the cell measured faster without them. Every path
+arch (the index `serve` is given). At open, where the cell measured the pair slower than without rounds at every size up to the
+concurrency served (the caller's pin of running requests, else the pair's lanes; each size by the smallest measured b at or above it), the engine
+opens its target alone instead; otherwise it opens the pair, which runs no round in a step whose number of active sequences the cell measured
+faster without them. Every path
 gives the same tokens. `index build` carries each pair's cell in its entry as `spec` (`{bucket: {b, on_tok_s, off_tok_s}}`). An encoder-decoder pack is checked
 for its transcription instead: a request sampled on the device, greedy and at temperature 1 with each seed, must equal the engine's host
 sampler over the same logits; a passing record lists its buckets as `sampled`, and `serve` takes a transcription `temperature` (and
