@@ -1462,7 +1462,7 @@ and B requests decoding together against one, on that bucket's handle and on a p
 one_tok_s, batch_tok_s}}, and where that handle keeps a prefix cache B prompts behind one cached prefix against the same prompts without
 it: prefix {bucket: {lanes, gain, cold_ms, hit_ms, shared}}; and on each pair that serves exact acceptance the decode tokens/s at each batch
 size b with its rounds and without: spec {bucket: {b, on_tok_s, off_tok_s}}; the decode without rounds is proved equal to its target alone's
-with or without --cells; the record says cells true or false, and one without cells carries none of ttft, decode, prefix, spec; the engine opens a pair's target alone at a concurrency its cell measured faster without rounds, and an opened pair runs no round at the
+with or without --cells; the record says cells true or false, and one without cells carries none of ttft, decode, prefix, spec; --cells beside a passing record writes it after each handle's cells and --cell-buckets limits them to those target buckets, keeping the other cells it has; the engine opens a pair's target alone at a concurrency its cell measured faster without rounds, and an opened pair runs no round at the
 batch sizes it measured faster without); an encoder-decoder pack instead
 proves a transcription sampled on the device equal to the host sampler's (greedy and each seed), sampled [bucket] in a passing record,
 the buckets serve takes a transcription temperature on;
@@ -1478,6 +1478,7 @@ what each variant downloads and whether the visible device runs it (runs null wi
     ap.add_argument("cmd", choices=("verify", "show", "need", "runs", "plan", "build", "sign", "check"))
     ap.add_argument("--weights", nargs="+", help="check: the target model, then its drafter (a pack with speculative pairs; omitted: the files the pack's drafter names in the target's folder)")
     ap.add_argument("--cells", action=argparse.BooleanOptionalAction, default=False, help="check: also measure the cells (ttft, decode, prefix, spec); beside this engine's passing record of the pack: the cells only; default --no-cells: the proofs only")
+    ap.add_argument("--cell-buckets", nargs="+", help="check --cells beside a passing record: only these target buckets' cells run (a pair's: its target's id); the record keeps the other cells it has")
     ap.add_argument("file")
     ap.add_argument("--sig")
     ap.add_argument("--store", help="pack 4 blob store directory (default $GOETHE_BLOB_STORE)")
@@ -1540,10 +1541,14 @@ def main(a):
                 bad = old["failures"] if old else []
                 need(not bad, f"--cells: this engine's pack check of this pack failed on {arch} ({bad[:1]}): a failing pack gets no cells; "
                      "fix it and run pack check again")
-            r = check(o.file, w[0], d, sku=o.sku, cells=o.cells, proofs=old)
-            arch = r.pop("arch") or arch
-            rec[arch] = dict(r, engine=__version__)
-            _atomic(o.file + ".check.json", [(json.dumps(dict(manifest_sha256=hashlib.sha256(raw).hexdigest(), arches=rec), indent=1, sort_keys=True) + "\n").encode()])
+            need(not o.cell_buckets or old, "--cell-buckets: with --cells beside this engine's passing record of the pack (the cells only)")
+            def put(r):   # r as its arch's record in PACK.check.json; the cells only: after each handle too (a stopped check keeps them)
+                r = dict(r)
+                a = r.pop("arch") or arch
+                rec[a] = dict(r, engine=__version__)
+                _atomic(o.file + ".check.json", [(json.dumps(dict(manifest_sha256=hashlib.sha256(raw).hexdigest(), arches=rec), indent=1, sort_keys=True) + "\n").encode()])
+                return r
+            r = put(check(o.file, w[0], d, sku=o.sku, cells=o.cells, proofs=old, only=o.cell_buckets, save=put))
             print(json.dumps(r))
             sys.exit(1 if r["failures"] else 0)
         if o.cmd == "sign":

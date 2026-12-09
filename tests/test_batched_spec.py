@@ -592,14 +592,16 @@ def test_rounds_off_follows_the_measured_spec_cell(cell, n, off):
         assert rounds_off(cell, n) == off
 
 
-def lane_pair(tmp_path, key, mocklib, monkeypatch, sub="p", n=4):
-    """A toy pair of n lanes on the mock (sampling on the device) beside its target alone's 2-column ladder (to n columns)."""
+def lane_pair(tmp_path, key, mocklib, monkeypatch, sub="p", n=4, entries=1):
+    """A toy pair of n lanes on the mock (sampling on the device) beside its target alone's 2-column ladder (to n columns); entries: its
+    spec entries, all of one target."""
     from toypack import toy_pack
     monkeypatch.setenv("GCK_MOCK_SPEC", "sample")
     monkeypatch.setenv("GCK_MOCK_SPEC_LANES", str(n))
     def lanes(m):
         m["buckets"] += [dict(m["buckets"][0], id=f"target.mock.K1.{k}.256", ncol=k, batch=True, io=None) for k in sorted({2, n})]
         m["buckets"][0].update(lanes=n)
+        m["spec"] += [dict(m["spec"][0], name=f"e{i}") for i in range(1, entries)]
     return toy_pack(str(tmp_path / sub), key, mocklib, spec=True, mutate=lanes)
 
 
@@ -709,6 +711,42 @@ def test_pack_check_records_a_pairs_spec_cell_and_proves_its_decode_without_roun
         assert {k: r2[k] for k in ("pairs", "targets", "proved", "failures")} == {k: r[k] for k in ("pairs", "targets", "proved", "failures")}, r2
         assert r2["spec"][PAIR]["b"] == [1, 2, 4] and set(r2["ttft"]) == set(r["ttft"]), r2   # the pair's and the target alone's cells, measured again
         assert "goethe-engine: pack check stage spec cell " + PAIR in capfd.readouterr().err   # each stage's wall on stderr
+
+
+def test_pack_check_cells_keep_each_finished_cell_and_run_the_buckets_asked(tmp_path, key, mocklib, monkeypatch, capfd):
+    """--cells beside a passing record writes the record after each handle's cells, so a check stopped after the pair's keeps its spec
+    cell; --cell-buckets runs only those target buckets' cells (no pair cell: its target is not asked) and keeps the cells the record
+    has; without --cells it is refused; a target's second spec entry opens no handle for cells its first ran."""
+    from goethe_engine import sign
+    monkeypatch.setenv("GCK_MOCK_DECODE_US", "5000")
+    pack, w, dw = lane_pair(tmp_path, key, mocklib, monkeypatch, entries=2)
+    monkeypatch.setattr(sign, "TRUSTED_KEY_IDS", (key.kid,))
+    with pytest.raises(SystemExit):
+        P.main(["check", pack, "--weights", w, dw, "--sku", "mock"])
+    with pytest.raises(SystemExit) as no:
+        P.main(["check", pack, "--weights", w, dw, "--sku", "mock", "--cell-buckets", PAIR])
+    assert "--cell-buckets" in str(no.value.code), no.value.code
+    put = P._atomic
+    def stop(path, parts):   # the job's cap, reached once the pair's cells are written
+        put(path, parts)
+        if "spec" in json.load(open(path))["arches"]["sm_120a"]:
+            raise KeyboardInterrupt
+    monkeypatch.setattr(P, "_atomic", stop)
+    with pytest.raises(KeyboardInterrupt):
+        P.main(["check", pack, "--weights", w, dw, "--sku", "mock", "--cells"])
+    r = json.load(open(pack + ".check.json"))["arches"]["sm_120a"]
+    assert r["cells"] is True and PAIR in r["spec"] and "ttft" not in r and not r["failures"], r
+    monkeypatch.setattr(P, "_atomic", put)
+    capfd.readouterr()
+    with pytest.raises(SystemExit) as done:
+        P.main(["check", pack, "--weights", w, dw, "--sku", "mock", "--cells", "--cell-buckets", "target.mock.K1.4.256"])
+    r2 = json.load(open(pack + ".check.json"))["arches"]["sm_120a"]
+    assert done.value.code == 0 and r2["spec"] == r["spec"] and set(r2["ttft"]) == {"target.mock.K1.4.256"}, r2
+    assert "stage spec cell" not in capfd.readouterr().err
+    with pytest.raises(SystemExit):
+        P.main(["check", pack, "--weights", w, dw, "--sku", "mock", "--cells"])
+    e = capfd.readouterr().err   # the pair once, then its target alone's two widths
+    assert "opened the pack 3 times" in e and e.count("stage spec cell") == 1, e
 
 
 def test_pack_check_cells_refuse_a_failing_record_and_a_pair_without_its_drafter(tmp_path, key, mocklib, monkeypatch):
