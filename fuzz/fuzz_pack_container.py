@@ -4,7 +4,7 @@ codecs) over attacker-controlled bytes, with no signature involved -- read_conta
 the one place a pack file's own bytes are parsed before any trust decision, and
 check_manifest/blob_entry/_section are the structural checks right after it.
 
-Run: /tmp/fuzzvenv/bin/python fuzz/fuzz_pack_container.py fuzz/corpus_pack -max_total_time=600
+Run: python fuzz/fuzz_pack_container.py fuzz/corpus_pack -max_total_time=600
 """
 import io
 import os

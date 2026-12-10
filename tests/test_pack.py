@@ -333,7 +333,7 @@ def test_overlong_component_refused_before_the_filesystem_sees_it(tmp_path, key,
     assert P.safe_rel("a" * 255) and not P.safe_rel("a" * 256), "the cap is exactly MAX_NAME bytes per component"
 
 
-@pytest.mark.parametrize("name", ["../x", "/abs/x", "a/../b", "a//b", "./a", "a/./b", "a\\b", "", "a\0b"])
+@pytest.mark.parametrize("name", ["../x", "/abs/x", "a/../b", "a//b", "./a", "a/./b", "a\\b", "", "a\0b", "a\ud800b"])
 def test_traversal_names_refused(tmp_path, key, mocklib, name):
     def bad(m):
         for b in m["buckets"]:

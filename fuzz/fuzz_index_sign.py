@@ -4,7 +4,7 @@ detached-signature envelope parser (sign.verify), over attacker-controlled bytes
 fixed trusted key so the signature-envelope parsing itself (JSON shape, base64, key id
 format) is exercised without ever needing a real matching private key.
 
-Run: /tmp/fuzzvenv/bin/python fuzz/fuzz_index_sign.py fuzz/corpus_index fuzz/corpus_sign -max_total_time=600
+Run: python fuzz/fuzz_index_sign.py fuzz/corpus_index fuzz/corpus_sign -max_total_time=600
 """
 import os
 import sys

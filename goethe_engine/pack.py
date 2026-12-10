@@ -104,10 +104,11 @@ MAX_NAME = 255   # bytes: the common filesystem cap on one path component (ext4,
 
 
 def safe_rel(rel):
-    """A file name inside a bucket: relative, no empty, dot or dotdot component, no backslash or NUL, no component over
-    MAX_NAME bytes (refused here instead of surfacing as an OS-level ENAMETOOLONG when the blob is later materialized)."""
+    """A file name inside a bucket: relative, no empty, dot or dotdot component, no backslash, NUL or lone surrogate, no component
+    over MAX_NAME bytes (refused here instead of surfacing as an OS-level ENAMETOOLONG when the blob is later materialized)."""
     return (isinstance(rel, str) and rel and not rel.startswith("/") and "\\" not in rel and "\0" not in rel
-            and all(c not in ("", ".", "..") and len(c.encode("utf-8", "surrogateescape")) <= MAX_NAME for c in rel.split("/")))
+            and not any("\ud800" <= ch <= "\udfff" for ch in rel)
+            and all(c not in ("", ".", "..") and len(c.encode()) <= MAX_NAME for c in rel.split("/")))
 
 
 def validate(m, loader_abi=ABI):

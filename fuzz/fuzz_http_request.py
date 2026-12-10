@@ -5,7 +5,7 @@ serve.parse_stop, and the OpenAI-Responses / Anthropic-Messages request translat
 serve.from_responses / serve.from_anthropic), against a real --ref server object so
 params.check runs against a real bucket instead of a stub.
 
-Run: /tmp/fuzzvenv/bin/python fuzz/fuzz_http_request.py
+Run: python fuzz/fuzz_http_request.py
 """
 import json
 import os
