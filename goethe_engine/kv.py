@@ -3,6 +3,8 @@
 A page pack's block is a whole sequence page (KV rows, window ring, recurrent state): the same allocator, with StateCache
 as its prefix cache."""
 import heapq
+from collections import OrderedDict, deque
+from operator import eq
 
 
 class BlockPool:
@@ -89,13 +91,15 @@ class RadixCache:
     def insert(self, tokens, blocks, start=0):
         """Index blocks for tokens[:len(blocks) * bs]; pages below start are known to be in the tree already.
 
-        Returns the tree's block for every page from start on (a block already indexed wins over the caller's)."""
+        Returns the tree's block for every page from start on (a block already indexed wins over the caller's).
+        O(path nodes + new pages) traversal at fixed block size, plus heap updates."""
         n, cur, i, canon = len(blocks), self.root, 0, []
+        page = self._page
         self.tick += 1
         while i < n:
-            child = cur.children.get(self._page(tokens, i))
+            child = cur.children.get(page(tokens, i))
             if child is None:
-                new = Node([self._page(tokens, j) for j in range(i, n)], list(blocks[i:]), cur)
+                new = Node([page(tokens, j) for j in range(i, n)], list(blocks[i:]), cur)
                 for b in new.blocks:
                     self.pool.incref(b)
                 new.last = self.tick
@@ -103,15 +107,23 @@ class RadixCache:
                 self._leaf(new)
                 canon += blocks[max(i, start):]
                 break
-            k = 0
-            while k < len(child.pages) and i + k < n and (i + k < start or child.pages[k] == self._page(tokens, i + k)):
-                k += 1
-            if k < len(child.pages):
-                self._split(child, k)
-            canon += child.blocks[max(0, start - i):]
+            size = len(child.pages)
+            end = i + size
+            if end > start or end > n:
+                limit = min(size, n - i)
+                known = max(0, start - i)
+                k = min(known, limit)
+                while k < limit and child.pages[k] == page(tokens, i + k):
+                    k += 1
+                if k < size:
+                    self._split(child, k)
+                if k > known:
+                    canon += child.blocks[known:]
+                end = i + k
             child.last = self.tick
-            self._leaf(child)
-            cur, i = child, i + k
+            if not child.children:
+                self._leaf(child)
+            cur, i = child, end
         return canon
 
     def evict(self, n):
@@ -147,94 +159,156 @@ class RadixCache:
         return out
 
 
-class StateCache:
-    """Prefix cache of a page pack. A page's recurrent state and window ring are valid at one position only, so a snapshot
-    is a whole-page copy into a spare page, keyed by the exact tokens it followed, and a hit copies it back: no partial
-    sharing. Spare pages are ids first .. first + n - 1; the least recently used snapshot is evicted for a new one."""
+class _SnapshotNode:
+    __slots__ = ("edge", "parent", "children", "entry")
+
+    def __init__(self, edge, parent):
+        self.edge, self.parent, self.children, self.entry = edge, parent, {}, None
+
+
+class _SnapshotCache:
+    """Exact-position snapshots: compressed token edges share prefixes, and the LRU contains only nodes with snapshots."""
 
     def __init__(self, first, n):
-        self.first, self.n, self.free, self.keys, self.tick = first, n, list(range(first + n - 1, first - 1, -1)), {}, 0
-        self.ver = 0   # bumped when the set of snapshots changes
+        self.first, self.n, self.free = first, n, list(range(first + n - 1, first - 1, -1))
+        self.root, self.keys, self.ver = _SnapshotNode(deque(), None), OrderedDict(), 0
+
+    def _walk(self, tokens, end):
+        """Return the last full edge, the next partial edge if any, and the best snapshot. O(tokens compared), O(1) space."""
+        node = best = self.root
+        i = pos = 0
+        child = None
+        scan = iter(tokens)
+        while i < end:
+            child = node.children.get(tokens[i])
+            if child is None:
+                break
+            j = i + len(child.edge)
+            if j > end or not all(map(eq, child.edge, scan)):
+                break
+            node, i, child = child, j, None
+            if node.entry is not None:
+                best, pos = node, i
+        return node, i, child, best, pos
 
     def match(self, tokens, touch=True):
-        """(page, pos) of the longest snapshot that is a prefix of tokens[:-1] (its step gives the next token), else (None, 0)."""
-        self.tick += touch
-        for pos in sorted({len(k) for k in self.keys}, reverse=True):
-            e = self.keys.get(tuple(tokens[:pos])) if pos < len(tokens) else None
-            if e:
-                if touch:
-                    e[1] = self.tick
-                return e[0], pos
-        return None, 0
+        """(entry, pos) of the longest snapshot of tokens[:-1]; leave the last token for the next step."""
+        end = len(tokens) - 1
+        if end < 0:
+            return None, 0
+        _, _, _, best, pos = self._walk(tokens, end)
+        if best.entry is not None and touch:
+            self.keys.move_to_end(best)
+        return best.entry, pos
+
+    def _put(self, tokens, blocks=None):
+        """Insert in O(len(tokens)); mark the new entry before eviction so pruning cannot remove its node."""
+        if self.n <= 0:
+            return None
+        end = len(tokens)
+        node, i, child, _, _ = self._walk(tokens, end)
+        if i == end and node.entry is not None:
+            self.keys.move_to_end(node)
+            return None
+        entry = [None, list(blocks) if blocks is not None else ()]
+        if child is not None:
+            j = i
+            for tok in child.edge:
+                if j == end or tokens[j] != tok:
+                    break
+                j += 1
+            mid = _SnapshotNode(deque(child.edge.popleft() for _ in range(j - i)), node)
+            node.children[mid.edge[0]] = mid
+            mid.children[child.edge[0]], child.parent = child, mid
+            node, i = mid, j
+        if i < end:
+            leaf = _SnapshotNode(deque(tokens[i:] if i else tokens), node)
+            node.children[leaf.edge[0]] = leaf
+            node = leaf
+        node.entry = entry
+        if not self.free:
+            self._reclaim()
+        entry[0] = self.free.pop()
+        self.keys[node] = entry
+        self.ver += 1
+        return entry
+
+    def _evict(self):
+        """Pop the LRU in O(1), then drop a dead leaf and merge at most one unary edge, moving the shorter edge."""
+        node, entry = self.keys.popitem(last=False)
+        node.entry = None
+        if node.parent is not None and not node.children:
+            parent = node.parent
+            del parent.children[node.edge[0]]
+            node = parent
+        if node.parent is not None and node.entry is None and len(node.children) == 1:
+            child, = node.children.values()
+            if len(node.edge) < len(child.edge):
+                child.edge.extendleft(reversed(node.edge))
+            else:
+                node.edge.extend(child.edge)
+                child.edge = node.edge
+            child.parent = node.parent
+            child.parent.children[child.edge[0]] = child
+        return entry
+
+    def _reclaim(self):
+        self.free.append(self._evict()[0])
+
+    def check(self):
+        """Check radix shape, tree/LRU membership and exact slot ownership. O(n log n) time, O(n) space."""
+        tree, stack = {}, [self.root]
+        assert self.root.parent is None and not self.root.edge, "invalid snapshot root"
+        while stack:
+            node = stack.pop()
+            if node.entry is not None:
+                tree[node] = node.entry
+            else:
+                assert node is self.root or len(node.children) > 1, "uncompressed snapshot edge"
+            for tok, child in node.children.items():
+                assert child.parent is node and child.edge and child.edge[0] == tok, "invalid snapshot edge"
+                stack.append(child)
+        assert tree == self.keys, "snapshot tree and LRU differ"
+        assert sorted(self.free + [e[0] for e in tree.values()]) == list(range(self.first, self.first + self.n)), \
+            "snapshot slot leaked or twice owned"
+
+
+class StateCache(_SnapshotCache):
+    """Whole-page snapshots in spare pages first .. first + n - 1, copied back on an exact-position hit."""
+
+    def match(self, tokens, touch=True):
+        entry, pos = super().match(tokens, touch)
+        return entry[0] if entry is not None else None, pos
 
     def put(self, tokens):
-        """The spare page to copy the page that followed tokens into, or None if cached already or there is no spare page."""
-        key = tuple(tokens)
-        self.tick += 1
-        if key in self.keys:
-            self.keys[key][1] = self.tick
-            return None
-        if not self.free and self.keys:
-            self.free.append(self.keys.pop(min(self.keys, key=lambda k: self.keys[k][1]))[0])
-        if not self.free:
-            return None
-        self.ver += 1
-        self.keys[key] = [self.free.pop(), self.tick]
-        return self.keys[key][0]
-
-    def check(self):
-        used = [e[0] for e in self.keys.values()]
-        assert sorted(self.free + used) == list(range(self.first, self.first + self.n)), "snapshot page leaked or twice owned"
+        """The spare page to save the state that followed tokens into, or None if cached already or there is no slot."""
+        entry = self._put(tokens)
+        return entry[0] if entry is not None else None
 
 
-class BoundedCache:
-    """Prefix cache of a paged pack whose sequences also hold bounded state (window ring, recurrent state). That state is exact
-    at one position, so an entry is the exact tokens it followed, the KV blocks that cover them (held by the entry) and a
-    snapshot slot holding the bounded state; a hit shares the blocks and restores the snapshot. Snapshot slots are 0 .. n - 1."""
+class BoundedCache(_SnapshotCache):
+    """Bounded-state snapshots in slots 0 .. n - 1; a hit also shares the KV blocks held by the snapshot."""
 
     def __init__(self, pool, n):
-        self.pool, self.n, self.free, self.keys, self.tick = pool, n, list(range(n - 1, -1, -1)), {}, 0
-        self.ver = 0   # bumped when the set of entries changes
-
-    def match(self, tokens, touch=True):
-        """(entry, pos) of the longest entry that is a prefix of tokens[:-1], else (None, 0)."""
-        self.tick += touch
-        for pos in sorted({len(k) for k in self.keys}, reverse=True):
-            e = self.keys.get(tuple(tokens[:pos])) if pos < len(tokens) else None
-            if e:
-                if touch:
-                    e[2] = self.tick
-                return e, pos
-        return None, 0
+        super().__init__(0, n)
+        self.pool = pool
 
     def evict_one(self):
-        k = min(self.keys, key=lambda k: self.keys[k][2])
-        snap, blocks, _ = self.keys.pop(k)
+        snap, blocks = self._evict()
         self.ver += 1
-        for b in blocks:
-            self.pool.decref(b)
+        self.pool.decref(*blocks)
         self.free.append(snap)
 
-    def put(self, tokens, blocks):
-        """The snapshot slot to save the state that followed tokens into, or None if cached already / no slot."""
-        key = tuple(tokens)
-        self.tick += 1
-        if key in self.keys:
-            self.keys[key][2] = self.tick
-            return None
-        if not self.free and self.keys:
-            self.evict_one()
-        if not self.free:
-            return None
-        for b in blocks:
-            self.pool.incref(b)
-        snap = self.free.pop()
-        self.ver += 1
-        self.keys[key] = [snap, list(blocks), self.tick]
-        return snap
+    _reclaim = evict_one
 
-    def check(self):
-        assert sorted(self.free + [e[0] for e in self.keys.values()]) == list(range(self.n)), "snapshot slot leaked or twice owned"
+    def put(self, tokens, blocks):
+        """The snapshot slot to save the state that followed tokens into, or None if cached already or there is no slot."""
+        entry = self._put(tokens, blocks)
+        if entry is None:
+            return None
+        for b in entry[1]:
+            self.pool.incref(b)
+        return entry[0]
 
 
 class KVManager:
@@ -256,7 +330,7 @@ class KVManager:
 
     def probe(self, seq):
         """hit(seq.tokens), kept on the sequence until a snapshot cache's set or the sequence's tokens change: a waiting request is ordered
-        every step, and a snapshot match is O(snapshots x tokens) (a radix's match is O(tokens / bs) and is not kept)."""
+        every step, and a snapshot match scans tokens along the matching path."""
         c = self.bsnaps or self.snaps
         if c is None:
             return self.hit(seq.tokens)

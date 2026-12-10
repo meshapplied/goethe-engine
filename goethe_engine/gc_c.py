@@ -31,15 +31,20 @@ S_HOST_LOGITS, S_FLAT = 1, 4
 KV_DTYPE = {0: "f16", 1: "fp8", 2: "fp4_e4m3_b16"}
 
 
-def declared(lo, loaded, paged, host=0, minor=0):
+def declared(lo, loaded, paged, host=0, minor=0, abi_minor=None):
     """The runtime's layout agrees with what its open buckets declare, else refused: the targets' spec_caps.paged_kv and the K + V rows
     of their state (kv_groups, or state_groups' attn rows: the attention layer count, the heads and head dim), and host bytes within
-    the host the open buckets declare. Before minor 6 a KV dtype this engine knows (never read as another) and one row's element size;
-    from minor 6 the rows' formats are the pack's and gc.h's dtype is not read: the paged device rows of every open bucket (drafters
-    too, pack.pool_price) cover kv_bytes; from minor 7 a bucket's kv label is the dtype the runtime reports. O(rows)."""
+    the host the open buckets declare (with host > 0, the library must speak gc.h 1.6+ and cover gc_layout.host_bytes). Before minor 6
+    a KV dtype this engine knows (never read as another) and one row's element size; from minor 6 the rows' formats are the pack's and
+    gc.h's dtype is not read: the paged device rows of every open bucket (drafters too, pack.pool_price) cover kv_bytes; from minor 7 a
+    bucket's kv label is the dtype the runtime reports. O(rows)."""
     bs = [b for b in loaded if b["role"] == "target"]
     six = any("state_groups" in b for b in bs)
     P.need(six or lo.kv_dtype in KV_DTYPE, f"the runtime's KV dtype {lo.kv_dtype} is not one this engine knows {KV_DTYPE} (refused)")
+    if host:
+        P.need((abi_minor is None or abi_minor >= 6) and lo.size >= _HOST_END,
+               f"its buckets declare {host} host bytes, its runtime (gc.h 1.{abi_minor if abi_minor is not None else '?'}, "
+               f"layout {lo.size} B) cannot report host_bytes (needs gc.h 1.6+, refused)")
     P.need(lo.host_bytes <= host, f"the runtime holds {lo.host_bytes} host bytes, its buckets declare {host} (refused)")
     for b in bs:
         sc = b.get("spec_caps") or {}
@@ -90,6 +95,9 @@ class Layout(C.Structure):
         ("embd_dim", C.c_uint32), ("embd_pool", C.c_uint32), ("enc_frames", C.c_uint32), ("enc_feat", C.c_uint32),
         ("n_graph_buckets", C.c_uint32), ("graph_buckets", C.c_uint32 * 16), ("pad2", C.c_uint32),
         ("pos_dims", C.c_uint32), ("rows_dim", C.c_uint32), ("deepstack", C.c_uint32), ("pad3", C.c_uint32), ("host_bytes", C.c_uint64)]
+
+
+_HOST_END = Layout.host_bytes.offset + Layout.host_bytes.size
 
 
 class Work(C.Structure):
@@ -347,7 +355,7 @@ class GcBackend:
         self.spec_name, self.spec_note = None, None
         ws = [weights] if isinstance(weights, str) else list(weights)
         dws = None if drafter_weights is None else [drafter_weights] if isinstance(drafter_weights, str) else list(drafter_weights)
-        free, got = P.device_free(device), {}
+        free, hf, got = P.device_free(device), P.host_free(), {}
 
         def pick(m, dev):
             nonlocal B
@@ -361,7 +369,7 @@ class GcBackend:
                 for t, d, pol, name in pairs:
                     try:
                         P.need(B <= P.lanes(t), f"the pair serves {P.lanes(t)} stream(s), {B} lanes asked")
-                        pb, res = P.fit([t, d], state_pages, free, pool_blocks, self.launch_ws + P.overhead(m, t["sku"]), t["id"], tokens=self.pool_tokens)
+                        pb, res = P.fit([t, d], state_pages, free, pool_blocks, self.launch_ws + P.overhead(m, t["sku"]), t["id"], tokens=self.pool_tokens, host_free=hf)
                     except P.PackError as e:
                         why.append(f"{name}: {e}")
                         continue
@@ -384,7 +392,7 @@ class GcBackend:
                     self.spec, self.spec_note = False, "speculative decoding off: " + ("; ".join(why) or "the pack has no pair for this device")
             if bucket is not None:
                 lad, pf = forced(m, dev, bucket)
-                P.fit(lad + ([pf] if pf else []), state_pages, free, pool_blocks, self.launch_ws + P.overhead(m, lad[0]["sku"]), lad[0]["id"], tokens=self.pool_tokens)
+                P.fit(lad + ([pf] if pf else []), state_pages, free, pool_blocks, self.launch_ws + P.overhead(m, lad[0]["sku"]), lad[0]["id"], tokens=self.pool_tokens, host_free=hf)
                 load = lad + ([pf] if pf else [])
                 got.update(ids=[x["id"] for x in load], pol=None, lad=lad, pf=pf)
                 return (pf or lad[-1]), load, lad[-1]
@@ -398,9 +406,9 @@ class GcBackend:
                 if w == 1:
                     b = P.with_prefill(m, b, sku=sku, dev=dev, contract=contract, ctx=cx, want=want)
                 return b, P.ladder(m, b), P.prefill(m, b, plen)   # prefill: a prompt chunk of W tokens a launch (ignored on a paged pack)
-            # the requested batch, then the narrower batch buckets: the widest whose weights, slots, pool and scratch fit is opened
+            # the requested batch, then the narrower batch buckets: the widest whose weights, slots, pool, scratch and host rows fit is opened
             widths = [B] + sorted({x["ncol"] for x in m["buckets"] if x["batch"] and x["role"] == "target" and 1 < x["ncol"] < B}, reverse=True)
-            b, lad, pf = P.open_fit(at, m, ctx, lambda bl: P.fit(bl, state_pages, free, pool_blocks, self.launch_ws + P.overhead(m, bl[0]["sku"]), bl[0]["id"], tokens=self.pool_tokens), widths)
+            b, lad, pf = P.open_fit(at, m, ctx, lambda bl: P.fit(bl, state_pages, free, pool_blocks, self.launch_ws + P.overhead(m, bl[0]["sku"]), bl[0]["id"], tokens=self.pool_tokens, host_free=hf), widths)
             load = lad + ([pf] if pf else [])
             got.update(ids=[x["id"] for x in load], pol=None, lad=lad, pf=pf)
             return b, load, lad[-1]
@@ -418,11 +426,9 @@ class GcBackend:
         if self.spec:
             pool_blocks, self.resident = got["fit"]
         else:   # weights, slots and the smallest pool must fit the device; no pool_blocks: the largest that fits
-            pool_blocks, self.resident = P.fit(lad + ([pf] if pf else []), state_pages, free, pool_blocks, self.launch_ws + P.overhead(m, b["sku"]), b["id"], tokens=self.pool_tokens)
+            pool_blocks, self.resident = P.fit(lad + ([pf] if pf else []), state_pages, free, pool_blocks, self.launch_ws + P.overhead(m, b["sku"]), b["id"], tokens=self.pool_tokens, host_free=hf)
         self.loaded = [x for x in m["buckets"] if x["id"] in ids]
-        hb, hf = P.host_need(self.loaded), P.host_free()
-        P.need(hf is None or hb <= hf, f"{b['id']}: needs {hb / 1e9:.2f} GB of host memory (tables kept off the device), "
-                                       f"{hf / 1e9 if hf else 0:.2f} GB available (refused)")
+        hb = P.host_fit(self.loaded, hf, b["id"])
         libpath = br.lib
         self.L = bind(libpath)
         paths = ws + ([None] + dws if self.spec and dws else [])     # groups: the target's files, a NULL, a drafter's (the runtime finds tensors by name)
@@ -441,7 +447,8 @@ class GcBackend:
         self.paged = bool(lo.flags & L_PAGED)
         self.state_pages = lo.state_pages   # snapshot pages: ids num_blocks ..., only copy_blocks addresses them
         self.bounded = bool(lo.flags & L_BOUNDED)   # window ring or recurrent state in the sequence's slot: a prefix is not shareable by block
-        declared(lo, self.loaded, self.paged, hb, P.semver(m["abi"])[1])
+        declared(lo, self.loaded, self.paged, hb, P.semver(m["abi"])[1], self.L.gc_abi_version() & 0xFFFF)
+        self.host_bytes = lo.host_bytes
         restore = (b.get("spec_caps") or {}).get("state_restore") is True   # a pair whose pack declares snapshot restore keeps a prefix cache
         self.prefix_cache = (not self.spec or restore) and ((self.paged and not self.bounded) or self.state_pages > 0)
         self.vocab_size, self.max_seqs, self.max_len, self.feat_width = lo.vocab, lo.max_seqs, lo.max_ctx, lo.feat_width

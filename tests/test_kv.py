@@ -1,6 +1,6 @@
 import pytest
 
-from goethe_engine.kv import KVManager
+from goethe_engine.kv import BlockPool, BoundedCache, KVManager, StateCache
 from goethe_engine.scheduler import Sequence
 from goethe_engine.sampling import SamplingParams
 
@@ -106,6 +106,26 @@ def test_commit_adopts_existing_block_of_a_concurrent_twin():
     kv.check([a, b])
 
 
+def test_commit_extends_a_cached_prefix_at_full_blocks_only():
+    kv = KVManager(16, 2)
+    a = seq([1, 2, 3, 4, 5, 6])
+    kv.reserve(a, 6)
+    a.computed = 6
+    kv.commit(a)
+    b = seq([1, 2, 3, 4, 7, 8, 9, 10, 11], 2)
+    kv.attach(b)
+    assert b.computed == 4 and b.blocks == a.blocks[:2]
+    for pos, blocks in [(5, 2), (6, 3), (7, 3), (8, 4)]:
+        old, ver = b.blocks[:], b.blocks_ver
+        assert kv.reserve(b, pos) == []
+        assert b.blocks[:len(old)] == old and b.blocks_ver == ver + (pos % 2)
+        b.computed = pos
+        kv.commit(b)
+        assert kv.match(b.tokens) == b.blocks[:blocks]
+        assert kv.match(a.tokens + [0]) == a.blocks
+        kv.check([a, b])
+
+
 def test_double_free_is_caught():
     kv = KVManager(2, 2)
     with pytest.raises(AssertionError):
@@ -144,3 +164,111 @@ def test_a_waiting_requests_snapshot_hit_is_kept_until_the_snapshots_or_its_toke
         change()
         calls.clear()
         assert (kv.probe(s), len(calls)) == (hit, matched) and hit == kv.hit(s.tokens), i
+
+
+@pytest.fixture(params=[False, True], ids=["page", "bounded"])
+def snapshots(request):
+    bounded = request.param
+    c = BoundedCache(BlockPool(0), 4) if bounded else StateCache(10, 4)
+
+    def put(tokens):
+        return c.put(tokens, []) if bounded else c.put(tokens)
+
+    def match(tokens, touch=False):
+        entry, pos = c.match(tokens, touch)
+        return (entry[0] if bounded and entry is not None else entry), pos
+
+    return c, put, match
+
+
+def test_snapshot_radix_splits_and_matches_only_through_the_penultimate_token(snapshots):
+    class ScalarTokens(list):
+        def __getitem__(self, i):
+            assert not isinstance(i, slice), "match copied a token prefix"
+            return super().__getitem__(i)
+
+    c, put, match = snapshots
+    deep, short, fork, mid = (put(key) for key in ([1, 2, 3, 4, 5], [1, 2], [1, 2, 3, 7], [1, 2, 3, 4]))
+    for query, want in (
+        ([1, 2, 3, 4, 5, 6], (deep, 5)),
+        ([1, 2, 3, 4, 5], (mid, 4)),
+        ([1, 2, 3, 4], (short, 2)),
+        ([1, 2, 3, 7, 8], (fork, 4)),
+        ([1, 2, 3, 8, 8], (short, 2)),
+        ([1, 2], (None, 0)),
+        ([], (None, 0)),
+    ):
+        assert match(ScalarTokens(query)) == want
+    c.check()
+
+
+def test_snapshot_radix_lru_prunes_leaves_and_compacts_unary_edges(snapshots):
+    c, put, match = snapshots
+    mid, deep, fork, other = (put(key) for key in ([1, 2], [1, 2, 3, 4], [1, 7], [8]))
+    assert match([1, 2, 9], touch=False) == (mid, 2)
+    assert put([9]) == mid
+    assert match([1, 2, 9]) == (None, 0)
+    assert match([1, 2, 3, 4, 0], touch=True) == (deep, 4)
+    c.check()
+
+    ver = c.ver
+    assert put([1, 7]) is None and c.ver == ver
+    assert put([10]) == other
+    assert put([11]) == mid
+    assert put([12]) == deep
+    assert match([1, 2, 3, 4, 0]) == (None, 0)
+    assert match([1, 7, 0]) == (fork, 2)
+    assert list(c.root.children[1].edge) == [1, 7]
+    c.check()
+
+
+def test_snapshot_radix_handles_empty_keys_and_no_slots():
+    c = StateCache(10, 1)
+    assert c.put([]) == 10 and c.match([]) == (None, 0) and c.match([1]) == (10, 0)
+    assert c.put([1, 2]) == 10 and c.match([1]) == (None, 0)
+    assert c.put([1]) == 10 and c.match([1, 2]) == (10, 1)
+    c.check()
+    empty = StateCache(10, 0)
+    assert empty.put([1]) is None and empty.ver == 0
+    empty.check()
+
+
+def test_bounded_snapshot_eviction_releases_only_its_refs():
+    pool = BlockPool(2)
+    shared, old = pool.take(2)
+    c = BoundedCache(pool, 2)
+    assert c.put([1], [shared, old]) == 0
+    assert c.put([1, 2], [shared]) == 1
+    assert c.put([1], [shared]) is None and pool.ref == [3, 2] and c.ver == 2
+    c.match([1, 2, 3])  # make the longer entry newer again
+    pool.decref(old)
+    c.evict_one()
+    assert pool.ref == [2, 0] and pool.free == [old]
+    assert c.free == [0] and c.ver == 3
+    entry, pos = c.match([1, 2, 3], False)
+    assert (entry[0], entry[1], pos) == (1, [shared], 2)
+    c.check()
+
+
+@pytest.mark.parametrize(("damage", "message"), [
+    ("slot", "slot leaked or twice owned"),
+    ("index", "tree and LRU differ"),
+    ("edge", "invalid snapshot edge"),
+    ("dead", "uncompressed snapshot edge"),
+])
+def test_snapshot_check_rejects_broken_radix_and_slots(damage, message):
+    c = BoundedCache(BlockPool(0), 2)
+    slot = c.put([1, 2], [])
+    leaf = c.root.children[1]
+    if damage == "slot":
+        c.free[0] = slot
+    elif damage == "index":
+        del c.keys[leaf]
+    elif damage == "edge":
+        leaf.parent = None
+    else:
+        del c.keys[leaf]
+        leaf.entry = None
+        c.free.append(slot)
+    with pytest.raises(AssertionError, match=message):
+        c.check()

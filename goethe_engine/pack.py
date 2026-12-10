@@ -87,6 +87,10 @@ class PackError(Refused):
     """Any mismatch between a pack, its blobs, the weights and the device: the pack is not loaded."""
 
 
+class _HostFitError(PackError):
+    """Host memory refusal inside fit: a PackError (code refused) kept distinct from device OutOfMemory in open_fit."""
+
+
 def semver(s):
     m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", s or "")
     if not m:
@@ -99,10 +103,16 @@ def need(c, msg):
         raise PackError(msg)
 
 
+MAX_NAME = 255   # bytes: the common filesystem cap on one path component (ext4, xfs, apfs); checked explicitly so an
+                 # oversized name is a clear pack-format refusal instead of an uncaught OSError from the filesystem
+
+
 def safe_rel(rel):
-    """A file name inside a bucket: relative, no empty, dot or dotdot component, no backslash or NUL."""
+    """A file name inside a bucket: relative, no empty, dot or dotdot component, no backslash, NUL or lone surrogate, no component
+    over MAX_NAME bytes (refused here instead of surfacing as an OS-level ENAMETOOLONG when the blob is later materialized)."""
     return (isinstance(rel, str) and rel and not rel.startswith("/") and "\\" not in rel and "\0" not in rel
-            and all(c not in ("", ".", "..") for c in rel.split("/")))
+            and not any("\ud800" <= ch <= "\udfff" for ch in rel)
+            and all(c not in ("", ".", "..") and len(c.encode()) <= MAX_NAME for c in rel.split("/")))
 
 
 def validate(m, loader_abi=ABI):
@@ -114,6 +124,7 @@ def validate(m, loader_abi=ABI):
     need(pv[0] == la[0], f"pack abi {m['abi']} is major {pv[0]}; this loader ({loader_abi}) reads major {la[0]} (refused)")
     for k in ("compiler", "model", "arch", "cuda", "runtime", "contracts", "buckets"):
         need(k in m, f"manifest lacks {k}")
+    need(isinstance(m["model"], dict), "manifest model is not an object")
     ws = m["model"].get("weights")
     need(isinstance(ws, list) and ws and all(isinstance(w, dict) and isinstance(w.get("file"), str) for w in ws),
          "model.weights: the list of weight files the gates ran on")
@@ -137,6 +148,7 @@ def validate(m, loader_abi=ABI):
         need(isinstance(v.get("weights"), list) and v["weights"] and all(isinstance(i, int) and 0 <= i < len(ws) for i in v["weights"]),
              f"variant {vid}: weights indices")
         src = v.get("source")
+        need(v.get("desc") is None or isinstance(v["desc"], dict), f"variant {vid}: desc is not an object")
         need(pv[1] < 2 or isinstance((v.get("desc") or {}).get("quant"), str) and v["desc"]["quant"] and isinstance(src, dict)
              and isinstance(src.get("hf_repo"), str) and src["hf_repo"] and isinstance(src.get("revision", ""), str),
              f"pack abi {m['abi']}: variant {vid} needs desc.quant and source {{hf_repo, revision}} from minor 2 (3.2, 4.2)")
@@ -144,12 +156,19 @@ def validate(m, loader_abi=ABI):
     raw = m.get("blob_raw", {})
     need(isinstance(raw, dict) and all(HEX.match(h) and isinstance(n, int) and not isinstance(n, bool) and 0 <= n <= MAX_RAW
                                        for h, n in raw.items()), "manifest blob_raw: {sha256: raw bytes <= 4 GiB}")
+    need(isinstance(m["buckets"], list), "manifest buckets is not a list")
     ids = set()
     for b in m["buckets"]:
+        need(isinstance(b, dict), "manifest bucket is not an object")
         for k in ("id", "role", "sku", "contract", "ncol", "maxctx", "files", "lib", "requires"):
             need(k in b, f"bucket {b.get('id')} lacks {k}")
         need(b["id"] not in ids, f"bucket id {b['id']} twice")
         ids.add(b["id"])
+        need(isinstance(b["requires"], dict), f"bucket {b['id']}: requires is not an object")
+        need(isinstance(b["files"], dict), f"bucket {b['id']}: files is not an object")
+        need(b.get("io") is None or isinstance(b["io"], dict), f"bucket {b['id']}: io is not an object")
+        need(b.get("spec_caps") is None or isinstance(b["spec_caps"], dict), f"bucket {b['id']}: spec_caps is not an object")
+        need(b.get("mesh") is None or isinstance(b["mesh"], dict), f"bucket {b['id']}: mesh is not an object")
         need("step_us" not in b or b["sku"] in m.get("hw", {}), f"bucket {b['id']}: a measured step_us needs the hw record hash of sku {b['sku']}")
         need(b["lib"] in b["files"] and b.get("plan", b["lib"]) in b["files"], f"bucket {b['id']}: lib / plan not in its files")
         need(b["requires"]["arch"] in arches(m), f"bucket {b['id']}: arch {b['requires']['arch']} not in {sorted(arches(m))}")
@@ -194,7 +213,10 @@ def validate(m, loader_abi=ABI):
     for b in m["buckets"]:
         need("image" not in (b.get("io") or {}) or any((e.get("io") or {}).get("media") == "image" and e["sku"] == b["sku"] for e in m["buckets"]),
              f"bucket {b['id']}: io.image needs an image encode bucket of its SKU")
+    need(isinstance(m.get("spec", []), list), "manifest spec is not a list")
     for s in m.get("spec", []):
+        need(isinstance(s, dict), "manifest spec entry is not an object")
+        need(s.get("policy") is None or isinstance(s["policy"], dict), f"spec {s}: policy is not an object")
         t, d, pol = by.get(s.get("target")), by.get(s.get("drafter")), s.get("policy") or {}
         if pol.get("kind") not in POLICIES:
             continue                                   # a policy this loader does not know: spec_pair skips it
@@ -1086,14 +1108,35 @@ def host_free():
 
 
 def host_need(bs):
-    """Host bytes a handle opening buckets bs holds: per variant its widest bucket's host state (global rows, and per sequence and per token
-    rows at its lanes and maxctx), summed over variants. O(buckets x rows)."""
+    """Host bytes a handle opening buckets bs holds: per (variant, role) its widest bucket's host state (global rows, and per sequence and
+    per token rows at its lanes and maxctx), summed over (variant, role). O(buckets x rows)."""
     v = {}
     for b in bs:
         h = state_bytes(b, "host")
-        n = h["fixed"] + lanes(b) * (h["per_request"] + h["per_token"] * b["maxctx"])
-        v[b.get("variant")] = max(v.get(b.get("variant"), 0), n)
+        n = h["fixed"] + lanes(b) * (h["per_request"] + (h["per_token"] * b["maxctx"] if h["per_token"] else 0))
+        k = (b.get("variant"), b.get("role"))
+        v[k] = max(v.get(k, 0), n)
     return sum(v.values())
+
+
+def host_fit(bs, free, what="pack"):
+    """Host bytes needed by buckets bs (host_need), refused when free (available host bytes) is known and below it. O(buckets x rows)."""
+    hb = host_need(bs)
+    if hb and free is not None and hb > free:
+        raise _HostFitError(f"{what}: needs {hb / 1e9:.2f} GB of host memory (tables kept off the device), "
+                            f"{max(free, 0) / 1e9:.2f} GB available (refused)")
+    return hb
+
+
+def _resident_weights(rs):
+    """Device weight bytes across resident dicts rs: union of wparts when declared, else per weight set. O(parts)."""
+    parts = {}
+    for r in rs:
+        if "wparts" in r and r["wparts"] is not None:
+            parts.update(r["wparts"])
+        else:
+            parts[r.get("wset")] = r.get("weights", 0)
+    return sum(parts.values())
 
 
 def overhead(m, sku):
@@ -1101,13 +1144,16 @@ def overhead(m, sku):
     return ((m.get("runtime") or {}).get("overhead") or {}).get(sku, 1024 * MIB)
 
 
-def fit(lad, state_pages, free, pool_blocks=None, margin=1024 * MIB, what="pack", tokens=None):
+def fit(lad, state_pages, free, pool_blocks=None, margin=1024 * MIB, what="pack", tokens=None, host_free=None):
     """(pool_blocks or None, resident bytes) for opening the ladder lad on a device with free bytes, keeping margin bytes (overhead(m, sku)):
-    resident = the union of the ladder's weight parts + fixed regions + slot bytes * (slots + state_pages) + block bytes * pool_blocks, from each bucket's manifest `resident`.
+    resident = the union of the ladder's device weight parts + fixed regions + slot bytes * (slots + state_pages) + block bytes * pool_blocks,
+    from each bucket's manifest `resident` (host-resident state_groups are checked against host_free, never charged to device VRAM).
     pool_blocks None: the largest pool that fits (None when the pack's full pool does, or the pack has no paged KV). tokens: a pool
     pinned in tokens instead (serve --kv-pool-tokens), as the blocks that hold them; refused where the ladder declares no paged KV.
-    Refuses, with the numbers, a pack whose weights and smallest pool (one full context) do not fit, or an explicit pool that does not.
-    free None or a bucket without `resident` (an older pack): no check."""
+    host_free: available host bytes (None: no host check); checked even without `resident` or device free bytes.
+    Refuses, with the numbers, a pack whose host rows, device weights and smallest pool (one full context) do not fit, or an explicit pool that does not.
+    free None or a bucket without `resident` (an older pack): no device check."""
+    host_fit(lad, host_free, what)
     rs = [b.get("resident") for b in lad]
     need(tokens is None or all(rs), f"{what}: the pack declares no KV block size, so a pool of {tokens} tokens cannot be sized")
     if not all(rs) or (free is None and tokens is None):
@@ -1132,7 +1178,7 @@ def fit(lad, state_pages, free, pool_blocks=None, margin=1024 * MIB, what="pack"
     if free is None:
         return pool_blocks, None
     # a handle relays each weight part once across its buckets: the union of the buckets' parts (resident.wparts), else per weight set
-    weights = sum({k: v for r in rs for k, v in (r.get("wparts") or {r["wset"]: r["weights"]}).items()}.values())
+    weights = _resident_weights(rs)
     # scratch: a bucket's launch workspace when the manifest declares it (runtime.overhead covers it otherwise)
     base = weights + sum(r["fixed"] + r.get("scratch", 0) for r in rs) + slot_b * (slots + state_pages)
     per_seq = maxctx // rows if rows else 0
@@ -1178,15 +1224,17 @@ def open_ctx(pick, m, ctx, fits):
 
 
 def open_fit(pick, m, ctx, fits, widths):
-    """open_ctx for the widest of widths (batch columns, descending) whose ladder fits the device: a batch the card cannot hold
+    """open_ctx for the widest of widths (batch columns, descending) whose ladder fits device and host memory: a batch that does not fit
     steps down to the next narrower ladder bucket instead of failing at launch; none fits: refused with every width's reason."""
-    why = []
+    why, errs = [], []
     for w in widths:
         try:
             return open_ctx(lambda cx: pick(cx, w), m, ctx, fits)
         except PackError as e:
             why.append(f"B {w}: {e}")
-    raise OutOfMemory("; ".join(why) or "no target bucket")
+            errs.append(e)
+    cls = PackError if errs and all(isinstance(e, _HostFitError) for e in errs) else OutOfMemory
+    raise cls("; ".join(why) or "no target bucket")
 
 
 def prefill_us(x, L, pos=0):
@@ -1263,29 +1311,44 @@ def pick_variant(m, files, role="target", allow_broken=False):
                     "or overlay")
 
 
-def plan(m, dev=None):
-    """Per variant: {id, role, quant, source, files [{name, bytes}], max_ctx, lanes, state, runs, why}: the files a download of that variant
+def _plan_resident(bs):
+    """{weights, fixed, scratch} device-resident static bytes of buckets bs (each the largest of its buckets'), or None when none declare resident. O(buckets x parts)."""
+    rs = [b["resident"] for b in bs if b.get("resident")]
+    if not rs:
+        return None
+    return dict(weights=max(_resident_weights([r]) for r in rs), fixed=max(r.get("fixed", 0) for r in rs),
+                scratch=max(r.get("scratch", 0) for r in rs))
+
+
+def plan(m, dev=None, host_free=None):
+    """Per variant: {id, role, quant, source, files [{name, bytes}], max_ctx, lanes, state, resident, runs, why}: the files a download of that variant
     fetches, its longest context, the streams its fastest path serves (its speculative targets' when it has a pair, else its widest batch),
-    its state's bytes ({device, host}: {per_token, per_request, fixed}, each the largest of its buckets'), and
-    whether dev (a device record; None: not asked) runs one of its SKUs. Manifest only. O(variants x buckets)."""
+    its state's bytes ({device, host}: {per_token, per_request, fixed}, each the largest of its buckets'), its device-resident static bytes
+    ({weights, fixed, scratch}, or None when no bucket declares resident), and whether dev (a device record; None: not asked) and host_free
+    (available host bytes; None: not checked) run one of its SKUs (when dev picks a SKU, max_ctx, lanes, state and resident describe that SKU's
+    buckets). Manifest only. O(variants x buckets)."""
     roles, lim, out = {b["variant"]: b["role"] for b in m["buckets"]}, ctx_limit(m), []
     by = {b["id"]: b for b in m["buckets"]}
     for vid in sorted(roles):
         v, bs = m["variants"][vid], [b for b in m["buckets"] if b["variant"] == vid]
-        runs = why = None
+        sku, sb, runs, why = None, bs, None, None
         if dev is not None and roles[vid] == "target":
             try:
-                pick_sku(dict(m, buckets=bs), dev)
+                sku = pick_sku(dict(m, buckets=bs), dev)
+                sb = [b for b in bs if b["sku"] == sku]
                 runs = True
+                if host_free is not None:
+                    host_fit([min(sb, key=lambda b: host_need([b]))], host_free, vid)
             except PackError as e:
                 runs, why = False, str(e)
         out.append(dict(id=vid, role=roles[vid], quant=(v.get("desc") or {}).get("quant"), source=v.get("source"),
                         files=[dict(name=m["model"]["weights"][i]["file"], bytes=m["model"]["weights"][i].get("bytes")) for i in v["weights"]],
-                        max_ctx=min([max(b["maxctx"] for b in bs)] + ([lim[0]] if lim else [])),
-                        lanes=max([lanes(by[s["target"]]) for s in m.get("spec", []) if by[s["target"]]["variant"] == vid]
-                                  or [lanes(b) for b in bs]),
-                        state={r: {k: max(state_bytes(b, r)[k] for b in bs) for k in ("per_token", "per_request", "fixed")} for r in RESIDENCY},
-                        runs=runs, why=why))
+                        max_ctx=min([max(b["maxctx"] for b in sb)] + ([lim[0]] if lim else [])),
+                        lanes=max([lanes(by[s["target"]]) for s in m.get("spec", [])
+                                   if by[s["target"]]["variant"] == vid and (sku is None or by[s["target"]]["sku"] == sku)]
+                                  or [lanes(b) for b in sb]),
+                        state={r: {k: max(state_bytes(b, r)[k] for b in sb) for k in ("per_token", "per_request", "fixed")} for r in RESIDENCY},
+                        resident=_plan_resident(sb), runs=runs, why=why))
     return out
 
 
@@ -1455,7 +1518,8 @@ build reads a pack SPEC (JSON, data only; goethe_engine/build.py) and writes the
 {"manifest_sha256", "out", "variants", "buckets"}.
 check runs the signed pack's target alone with --weights TARGET (and every speculative pair this device serves, each opened by its target
 bucket, with --weights TARGET DRAFTER) and records in PACK.check.json, per arch, the targets and pairs it checked and their failures: the runtime serves at least each
-batch bucket's lanes, at invariant numerics a batch samples what each sequence alone samples and a prefill in 16-token chunks, split
+batch bucket's lanes, at invariant numerics a batch samples what each sequence alone samples, at tolerance numerics each lane of a
+greedy batch stays within build.TOL_KL nats mean KL of its sequence alone (tol {bucket: the worst lane's}), and a prefill in 16-token chunks, split
 before its last token and split at its last block boundary continues as a whole one, and on a handle with a prefix cache a request
 that hits a cached prefix continues as it cold (greedy and each seed, at B=1 and B = min(8, lanes)) (and, with --cells only, measured and never a failure, B new prompts in one step against B single prefills: ttft {bucket: {lanes, gain, serial_ms, batch_ms}},
 and B requests decoding together against one, on that bucket's handle and on a pair's with lanes B > 1: decode {bucket: {lanes, gain,
@@ -1472,13 +1536,14 @@ tokens 2-3 over 4096 seeds pass a chi-square test against the target alone's, re
 target's invariant_over values are proved on its own handle (proved: per bucket the values that passed) and a declared max_beam above 1
 or checkpoints block, or turn without a restore proof, fails; index build lists a pack's paired targets (from minor 5 any target) only on arches it passed (a paired variant: having run each of its pairs there),
 and no variant of an arch whose record failed; exit 0 passed, 1 failed.
-plan reads a PREFIX file and prints {"manifest_sha256", "variants": [{id, role, quant, source, files [{name, bytes}], max_ctx, runs, why}]}:
-what each variant downloads and whether the visible device runs it (runs null without a visible device); no weights needed.
+plan reads a PREFIX file and prints {"manifest_sha256", "variants": [{id, role, quant, source, files [{name, bytes}], max_ctx, lanes, state, resident, runs, why}]}:
+what each variant downloads, its device/host state and resident bytes, and whether the visible device and host memory run it (runs null without a visible device); no weights needed.
 """)
     ap.add_argument("cmd", choices=("verify", "show", "need", "runs", "plan", "build", "sign", "check"))
     ap.add_argument("--weights", nargs="+", help="check: the target model, then its drafter (a pack with speculative pairs; omitted: the files the pack's drafter names in the target's folder)")
     ap.add_argument("--cells", action=argparse.BooleanOptionalAction, default=False, help="check: also measure the cells (ttft, decode, prefix, spec); beside this engine's passing record of the pack: the cells only; default --no-cells: the proofs only")
     ap.add_argument("--cell-buckets", nargs="+", help="check --cells beside a passing record: only these target buckets' cells run (a pair's: its target's id); the record keeps the other cells it has")
+    ap.add_argument("--prior", help="check: a prior passing PACK.check.json whose unchanged buckets carry their proofs (default: existing FILE.check.json)")
     ap.add_argument("file")
     ap.add_argument("--sig")
     ap.add_argument("--store", help="pack 4 blob store directory (default $GOETHE_BLOB_STORE)")
@@ -1548,7 +1613,8 @@ def main(a):
                 rec[a] = dict(r, engine=__version__)
                 _atomic(o.file + ".check.json", [(json.dumps(dict(manifest_sha256=hashlib.sha256(raw).hexdigest(), arches=rec), indent=1, sort_keys=True) + "\n").encode()])
                 return r
-            r = put(check(o.file, w[0], d, sku=o.sku, cells=o.cells, proofs=old, only=o.cell_buckets, save=put))
+            prior = None if old else (o.prior or (o.file + ".check.json" if os.path.lexists(o.file + ".check.json") else None))
+            r = put(check(o.file, w[0], d, sku=o.sku, cells=o.cells, proofs=old, only=o.cell_buckets, save=put, prior=prior))
             print(json.dumps(r))
             sys.exit(1 if r["failures"] else 0)
         if o.cmd == "sign":
@@ -1563,7 +1629,8 @@ def main(a):
                 dev = device()
             except (OSError, subprocess.CalledProcessError, PackError):
                 dev = None
-            print(json.dumps(dict(manifest_sha256=hashlib.sha256(raw).hexdigest(), variants=plan(m, dev))))
+            print(json.dumps(dict(manifest_sha256=hashlib.sha256(raw).hexdigest(),
+                                  variants=plan(m, dev, host_free=host_free() if dev is not None else None))))
             return
         if o.cmd == "need":
             with open(o.file, "rb") as f:
@@ -1588,6 +1655,9 @@ def main(a):
     if o.cmd == "runs":
         try:
             sku, why = pick_sku(m, dev, o.sku), None
+            tb = [b for b in m["buckets"] if b["sku"] == sku and b["role"] == "target"] or [b for b in m["buckets"] if b["sku"] == sku]
+            if tb:
+                host_fit([min(tb, key=lambda b: host_need([b]))], host_free(), sku)
         except PackError as e:
             sku, why = None, str(e)
         print(json.dumps(dict(runs=sku is not None, sku=sku, device=dev["name"], sms=dev["sms"], why=why)))

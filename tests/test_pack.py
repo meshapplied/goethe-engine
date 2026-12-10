@@ -92,6 +92,71 @@ def test_lanes_is_the_buckets_field_from_minor_4(tmp_path, key, mocklib, abi, la
         assert P.lanes(P.verify(pack, trusted=(key.kid,))["buckets"][0]) == want
 
 
+def test_manifest_model_must_be_an_object(tmp_path, key, mocklib):
+    # A manifest whose top-level "model" field is present but not an object (a fuzz-found
+    # shape: the model.weights check used to call .get() on it unconditionally and crash
+    # with an AttributeError instead of a PackError).
+    def fields(m):
+        minor_fields(m)
+        m["model"] = 0
+    pack, _, _ = toy_pack(str(tmp_path), key, mocklib, mutate=fields)
+    with pytest.raises(P.PackError, match="model is not an object"):
+        P.verify(pack, trusted=(key.kid,))
+
+
+def test_manifest_buckets_and_spec_entries_must_be_objects(tmp_path, key, mocklib):
+    # Fuzz-found: buckets[] and spec[] entries were read with .get()/indexing before
+    # anything checked they were objects, so a scalar in either position crashed with an
+    # AttributeError/TypeError instead of a clean PackError.
+    def bad_bucket(m):
+        minor_fields(m)
+        m["buckets"][0] = 0
+    pack, _, _ = toy_pack(str(tmp_path), key, mocklib, mutate=bad_bucket)
+    with pytest.raises(P.PackError, match="bucket is not an object"):
+        P.verify(pack, trusted=(key.kid,))
+
+    def bad_spec(m):
+        minor_fields(m)
+        m["spec"] = [0]
+    pack, _, _ = toy_pack(str(tmp_path / "b"), key, mocklib, mutate=bad_spec)
+    with pytest.raises(P.PackError, match="spec entry is not an object"):
+        P.verify(pack, trusted=(key.kid,))
+
+
+def test_bucket_and_variant_sub_objects_must_be_objects(tmp_path, key, mocklib):
+    # Same bug class as the two tests above, found by extending the fuzz coverage past the
+    # fields it had already caught: every bucket sub-field read with .get()/indexing as an
+    # object (requires, files, io, spec_caps, mesh) and a variant's desc could each be a
+    # scalar and crash the loader with AttributeError/TypeError instead of a clean refusal.
+    for key_name, bad in (
+        ("requires", "requires is not an object"),
+        ("files", "files is not an object"),
+        ("io", "io is not an object"),
+        ("spec_caps", "spec_caps is not an object"),
+        ("mesh", "mesh is not an object"),
+    ):
+        def fields(m, key_name=key_name):
+            minor_fields(m)
+            m["buckets"][0][key_name] = "not-an-object"
+        pack, _, _ = toy_pack(str(tmp_path / key_name), key, mocklib, mutate=fields)
+        with pytest.raises(P.PackError, match=bad):
+            P.verify(pack, trusted=(key.kid,))
+
+    def bad_desc(m):
+        minor_fields(m)
+        next(iter(m["variants"].values()))["desc"] = "not-an-object"
+    pack, _, _ = toy_pack(str(tmp_path / "desc"), key, mocklib, mutate=bad_desc)
+    with pytest.raises(P.PackError, match="desc is not an object"):
+        P.verify(pack, trusted=(key.kid,))
+
+    def bad_policy(m):
+        minor_fields(m)
+        m["spec"] = [{"target": "x", "drafter": "y", "policy": "not-an-object"}]
+    pack, _, _ = toy_pack(str(tmp_path / "policy"), key, mocklib, mutate=bad_policy)
+    with pytest.raises(P.PackError, match="policy is not an object"):
+        P.verify(pack, trusted=(key.kid,))
+
+
 # --- fail-closed load: signature, key, hashes, ABI, arch, runtime
 
 def test_toy_pack_loads_and_verifies(toy, key):
@@ -206,13 +271,11 @@ def test_arch_abi_runtime_refused(tmp_path, key, mocklib):
             P.verify(toy_pack(d, key, mocklib, **kw)[0], trusted=t)
 
 
-def test_dev_override_is_loud_and_off_by_default(toy, key, monkeypatch, capsys):
+def test_unsigned_pack_is_refused_even_with_env_override(toy, monkeypatch):
     os.remove(toy[0] + ".sig")
-    with pytest.raises(P.PackError):
+    monkeypatch.setenv("GOETHE_ENGINE_ALLOW_UNSIGNED", "1")
+    with pytest.raises(P.PackError, match="no signature"):
         P.verify(toy[0])
-    monkeypatch.setenv(sign.ALLOW_UNSIGNED_ENV, "1")
-    assert P.verify(toy[0])["arch"] == "sm_120a"
-    assert "NOT authenticated" in capsys.readouterr().err
 
 
 def test_write_is_the_only_writer():
@@ -259,7 +322,18 @@ def test_symlinks_refused(toy, key, tmp_path):
         P.stage(toy[0], trusted=(key.kid,))
 
 
-@pytest.mark.parametrize("name", ["../x", "/abs/x", "a/../b", "a//b", "./a", "a/./b", "a\\b", "", "a\0b"])
+def test_overlong_component_refused_before_the_filesystem_sees_it(tmp_path, key, mocklib):
+    """A path component over MAX_NAME bytes is a pack-format refusal (safe_rel), not an uncaught ENAMETOOLONG from
+    materialize()'s os.link when a staged pack is later run."""
+    def bad(m):
+        for b in m["buckets"]:
+            b["files"]["a" * 300] = b["files"]["libgck.so"]
+    with pytest.raises(P.PackError, match="bad file entry"):
+        P.verify(toy_pack(str(tmp_path), key, mocklib, mutate=bad)[0], trusted=(key.kid,))
+    assert P.safe_rel("a" * 255) and not P.safe_rel("a" * 256), "the cap is exactly MAX_NAME bytes per component"
+
+
+@pytest.mark.parametrize("name", ["../x", "/abs/x", "a/../b", "a//b", "./a", "a/./b", "a\\b", "", "a\0b", "a\ud800b"])
 def test_traversal_names_refused(tmp_path, key, mocklib, name):
     def bad(m):
         for b in m["buckets"]:

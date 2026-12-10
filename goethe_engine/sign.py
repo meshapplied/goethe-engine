@@ -10,13 +10,11 @@ import json
 import os
 import re
 import subprocess
-import sys
 import tempfile
 
 # Pinned signer key ids: sha256 of the DER public key. To rotate, release a version that lists the new id.
 TRUSTED_KEY_IDS = ("3600e67ccf414f376ef85b529c5132d8dec8bb1c52c13724c856d5ff0631073f",)
 
-ALLOW_UNSIGNED_ENV = "GOETHE_ENGINE_ALLOW_UNSIGNED"   # development only: "1" skips signature and key checks
 MAX_SIG = 64 << 10                                    # bytes: larger signature files are refused
 ALG, SCHEMA = "ecdsa-p256-sha256", "gc-sig-1"
 HEX = re.compile(r"^[0-9a-f]{64}$")
@@ -58,11 +56,7 @@ def sign_digest(hexdigest, priv_path):
 def verify(data, sig, trusted=None, digest=None):
     """Checks sig (bytes of the signature file, None if absent) over data (bytes, or the path of a file), or, with digest (hex sha256),
     the ECDSA signature over that digest (data is then unused); returns the signer's key id.
-    trusted: key ids to accept (default TRUSTED_KEY_IDS). With the dev override set: returns "UNSIGNED" unchecked."""
-    if os.environ.get(ALLOW_UNSIGNED_ENV) == "1":
-        print(f"*** {ALLOW_UNSIGNED_ENV}=1: signature check disabled, content is NOT authenticated (development only) ***",
-              file=sys.stderr, flush=True)
-        return "UNSIGNED"
+    trusted: key ids to accept (default TRUSTED_KEY_IDS)."""
     if sig is None:
         raise SignatureError("no signature (refused)")
     if len(sig) > MAX_SIG:

@@ -62,7 +62,10 @@ Exit 1: pack or flag refused, or `--pack`/`--weights` missing without `--ref`.
   (pack 4 blob store, default `$GOETHE_BLOB_STORE`), `--index DIR` (the signed pack index, `index.json` and `index.sig`: its entry's
   spec cell stands in where the pack has no pack check record), `--tokenizer DIR`, `--instruction TEXT` (media models), `--device N`
 - `--host H`, `--port P`, `--api-key K`, `--served-model-name S`, `--context-length N`, `--max-running-requests N`,
-  `--max-num-batched-tokens N` (tokens one engine step runs at most, prefill chunks and decodes; default 2048)
+  `--max-waiting-requests N` (reject excess waiting requests with HTTP 429; default unbounded),
+  `--request-timeout S` (per-request wall timeout in seconds before cancelling and returning HTTP 504; default unbounded),
+  `--max-num-batched-tokens N` (tokens one engine step runs at most, prefill chunks and decodes; default 2048),
+  `--long-prefill-token-threshold N` (cap one long prompt's prefill chunk per step so decodes and short prompts share the step; default uncapped)
 - `--numerics TIER` (below), `--act auto|a8|a16`, `--kv auto|f16|fp8|fp4_e4m3_b16`
 - `--kv-pool-tokens N`: the KV pool holds N tokens instead of filling the device's free memory; needs a `--context-length` of at most
   N (one request at the served context), refused when it does not fit the free memory or the pack keeps no paged pool
@@ -172,7 +175,7 @@ device). No weights are needed; compare `manifest_sha256` with the index entry's
 
 ### `pack build`
 
-Builds a pack from a pack SPEC (JSON, data only; the format is in `goethe_engine/build.py`): SKUs with their built library and
+Builds a pack from a pack SPEC (JSON, data only; the format is in the pack builder module): SKUs with their built library and
 `requires`, variants with `quant`, `source` and their model files, plan blobs, bucket templates (expanded per SKU), speculative pairs and
 measured bench rows. A template is named `contract.suffix` (its bucket id is `role.sku.contract.suffix`); `spec` and `measured` name
 templates that way, and a name used twice is refused. From pack ABI minor 5 a template writes `platform` and `mesh` (`{}`: one
@@ -210,7 +213,10 @@ pack built and signed with one key is re-signed with another without a rebuild. 
 
 Runs, on the visible device, the target of a signed pack alone, with or without speculative pairs: its runtime serves at least each
 batch bucket's `lanes` (its `max_seqs`) and, at invariant numerics, a concurrent seeded batch of a bucket's `lanes` samples what each
-sequence samples alone. Then it runs every speculative pair of the device's SKU (per numerics tier; the one the loader picks, then each other one opened by its target bucket) at temperature 1 with seeds 1, 2
+sequence samples alone; at tolerance numerics, each bucket's `lanes` distinct prompts run together greedy for 8 tokens with their
+top-20 log-probabilities, and a lane fails when its mean KL from the same prompt alone, per step up to and including the first token
+that differs (over the tokens both lists hold plus one bin for the rest, infinite when either side's top token is missing from the
+other's list), is above `TOL_KL` (goethe_engine/build.py), recorded as `tol` per bucket (the worst lane's mean). Then it runs every speculative pair of the device's SKU (per numerics tier; the one the loader picks, then each other one opened by its target bucket) at temperature 1 with seeds 1, 2
 and 3, and greedy: a pair passes when its runtime serves exactly the target bucket's `lanes` (its `max_seqs`), greedy equals its target
 alone (one sequence and, for `lanes` > 1, a batch), each seed samples what its target alone
 samples and the seeds differ, each with every acceptance rule the handle serves per request (a rejection rule: sampling stays in the vocabulary and live, and its sampled tokens 2-3 over 4096 seeds are distributed as the target alone's by a
@@ -249,14 +255,14 @@ gives the same tokens. `index build` carries each pair's cell in its entry as `s
 for its transcription instead: a request sampled on the device, greedy and at temperature 1 with each seed, must equal the engine's host
 sampler over the same logits; a passing record lists its buckets as `sampled`, and `serve` takes a transcription `temperature` (and
 `seed`) only on those (elsewhere it refuses the parameter, `unsupported_parameter`). Records
-the result per arch in `FILE.check.json`, bound to the manifest's sha256 (a run on another arch's device adds that arch). `index build`
+the result per arch in `FILE.check.json`, bound to the manifest's sha256 (a run on another arch's device adds that arch), along with per-bucket `bucket_proof_keys` and `carried_buckets`. With `--prior CHECK_JSON` (or an existing `FILE.check.json`), unchanged buckets whose `bucket_proof_key`, engine version, arch and passing prior verdict match carry their proofs so only new or changed buckets run on the device (any mismatch runs the full check). `index build`
 lists a paired target (from minor 5 any target) only on arches with a passing record, and no variant on an arch whose record failed.
-Prints `{"pairs", "targets", "failures", "proved", "cells"}` (`proved`: per bucket the `invariant_over` values whose proof passed); exit 1 when
+Prints `{"pairs", "targets", "failures", "proved", "cells", "bucket_proof_keys", "carried_buckets"}` (`proved`: per bucket the `invariant_over` values whose proof passed); exit 1 when
 a check fails.
 
 - `FILE`, `--weights TARGET DRAFTER` (required; `--weights TARGET` for a pack without speculative pairs, or one whose TARGET folder
   holds the files the pack's drafter names, such as an MTP drafter shipped in its checkpoint), `--sku S`, `--cells`
-  or `--no-cells` (default), `--cell-buckets ID...` (with `--cells` beside a passing record)
+  or `--no-cells` (default), `--cell-buckets ID...` (with `--cells` beside a passing record), `--prior CHECK_JSON` (carry unchanged buckets' proofs from a prior passing record)
 
     goethe-engine pack check model.gcpack --weights ./model ./model/mtp.safetensors --cells
 ### Numerics tiers

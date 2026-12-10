@@ -12,6 +12,7 @@ import base64
 import bisect
 import hmac
 import json
+import math
 import os
 import queue
 import sys
@@ -156,8 +157,15 @@ KIND_WORD = {"decoder": "text", "embedding": "embedding", "encoder-decoder": "sp
 
 
 class Server:
-    def __init__(self, engine, tok, name, ctx, api_key=None):
+    def __init__(self, engine, tok, name, ctx, api_key=None, max_waiting_requests=None, request_timeout=None):
+        if max_waiting_requests is not None and (isinstance(max_waiting_requests, bool) or not isinstance(max_waiting_requests, int) or max_waiting_requests < 1):
+            raise InvalidParameter("max_waiting_requests must be an integer >= 1", "max_waiting_requests")
+        if request_timeout is not None and (isinstance(request_timeout, bool) or not isinstance(request_timeout, (int, float))
+                                            or not math.isfinite(request_timeout) or request_timeout <= 0):
+            raise InvalidParameter("request_timeout must be a finite number > 0", "request_timeout")
         self.engine, self.tok, self.name, self.ctx, self.key = engine, tok, name, ctx, api_key
+        self.max_waiting_requests = max_waiting_requests
+        self.request_timeout = None if request_timeout is None else float(request_timeout)
         self.embedding = hasattr(engine, "submit") and hasattr(engine, "embed")
         self.seq2seq = hasattr(engine, "frames")
         self.media = hasattr(engine, "text") and hasattr(engine, "transcribe")      # MediaRunner: a media model (audio into a decoder)
@@ -225,19 +233,34 @@ class Server:
             out += [f"{n}_sum {total}", f"{n}_count {acc}"]
         return "\n".join(out) + "\n"
 
-    def submit(self, prompt, params):
-        rid = uuid.uuid4().hex
-        q = self.pending[rid] = queue.Queue()
+    def _max_inflight(self):
+        if self.max_waiting_requests is None:
+            return None
+        cap = getattr(getattr(self.engine, "cfg", None), "max_num_seqs", None) or 1
+        return cap + self.max_waiting_requests
+
+    def submit(self, prompt, params, **kw):
+        rid, q, limit = uuid.uuid4().hex, queue.Queue(), self._max_inflight()
+        with self.lock:
+            if limit is not None and len(self.pending) >= limit:
+                raise ApiError(429, "server overloaded: too many waiting requests", "server_error", code="server_overloaded")
+            self.pending[rid] = q
         try:
-            self.engine.add_request(rid, prompt, params)
-        except ValueError as e:
-            del self.pending[rid]
-            raise ApiError(400, str(e), code=getattr(e, "code", "invalid_request"), param=getattr(e, "param", None))
+            self.engine.add_request(rid, prompt, params, **kw)
+        except BaseException as e:
+            self.release(rid)
+            if isinstance(e, ValueError):
+                raise ApiError(400, str(e), code=getattr(e, "code", "invalid_request"), param=getattr(e, "param", None))
+            raise
         self.wake.set()
         return rid, q
 
+    def release(self, rid):
+        with self.lock:
+            self.pending.pop(rid, None)
+
     def cancel(self, rid):
-        self.pending.pop(rid, None)
+        self.release(rid)
         self.engine.abort(rid)
         self.wake.set()
 
@@ -421,7 +444,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._transcribe_media(raw)
             try:
                 body = json.loads(raw)
-            except ValueError:
+            except (ValueError, RecursionError):
                 raise ApiError(400, "body is not JSON", code="invalid_request")
             if not isinstance(body, dict):
                 raise ApiError(400, "body must be an object", code="invalid_request")
@@ -545,22 +568,33 @@ class Handler(BaseHTTPRequestHandler):
             if not (isinstance(prompt, list) and prompt and all(isinstance(t, int) for t in prompt)):
                 raise ValueError("prompt must be the decoder's start token ids")
             params = sampling(dict({k: v for k, v in body.items() if k != "frames"}, temperature=body.get("temperature", 0)), s)
-            rid = uuid.uuid4().hex
-            q = s.pending[rid] = queue.Queue()
-            s.engine.add_request(rid, prompt, params, frames=frames)
+            rid, q = s.submit(prompt, params, frames=frames)
         except (ValueError, TypeError, RuntimeError) as e:
-            s.pending.pop(rid if "rid" in locals() else None, None)
             raise ApiError(400, str(e), code=getattr(e, "code", "invalid_request"), param=getattr(e, "param", None))
-        s.wake.set()
+        deadline = None if s.request_timeout is None else time.monotonic() + s.request_timeout
         ids = []
-        while True:
-            o = q.get()
-            if o is None:
-                raise ApiError(503, f"engine stopped: {s.dead}", "server_error")
-            ids += o.token_ids
-            if o.finished:
-                break
-        s.pending.pop(rid, None)
+        try:
+            while True:
+                wait = None
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        raise ApiError(504, f"request timed out after {s.request_timeout:g}s", "server_error", code="timeout")
+                    wait = rem
+                try:
+                    o = q.get(timeout=wait)
+                except queue.Empty:
+                    raise ApiError(504, f"request timed out after {s.request_timeout:g}s", "server_error", code="timeout")
+                if o is None:
+                    raise ApiError(503, f"engine stopped: {s.dead}", "server_error")
+                ids += o.token_ids
+                if o.finished:
+                    break
+        except BaseException:
+            s.cancel(rid)
+            raise
+        finally:
+            s.release(rid)
         self._json(200, dict(text=s.tok.decode(ids), tokens=ids))
 
     # --- completions
@@ -577,8 +611,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError(400, "earlier tool calls are not supported: this model's chat template leaves them out of the prompt",
                                    code="unsupported_parameter", param="messages")
                 kw = chat_options(body, tok)
-                ids = tok.chat(ms, **kw)
-                return ids, None if ms[-1]["role"] == "tool" else tok.last_start(ms, ids, **kw)   # a tool result stays in the next turn
+                return tok.chat_prompt(ms, checkpoint=ms[-1]["role"] != "tool", **kw)   # a tool result stays in the next turn
             k = next((k for k in CHAT_ONLY if body.get(k) is not None), None)
             if k:
                 raise ApiError(400, f"{k} is a chat parameter: use /v1/chat/completions", code="unsupported_parameter", param=k)
@@ -604,28 +637,48 @@ class Handler(BaseHTTPRequestHandler):
         if params.grammar and chat and s.tok.turn and (t := Turn(s.tok, s.tok.turn, prompt)).kind is not None:
             params = replace(params, grammar_after=t.close)   # the prompt opened a reasoning block: the output is constrained after it
         stream = bool(body.get("stream"))
+        deadline = None if s.request_timeout is None else time.monotonic() + s.request_timeout
         rid, q = s.submit(prompt, params)
         last = time.perf_counter()
         w = (fmt or ChatOut)(self, body, chat, len(prompt))
-        chs, closed, engine_done, plp, cached = {}, set(), set(), None, None
+        chs, closed, engine_done, plp, cached, started = {}, set(), set(), None, None, False
         try:
-            if stream:
-                self._sse_start()
-                self.hold = True    # the opening leaves with the first token, or alone after a second without one
-                w.start(params.n)
-                self.hold = False
             while len(closed) < params.n:
+                wait = 1.0
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        raise ApiError(504, f"request timed out after {s.request_timeout:g}s", "server_error", code="timeout")
+                    wait = min(wait, rem)
                 try:
-                    o = q.get(timeout=1)
+                    o = q.get(timeout=wait)
                 except queue.Empty:
-                    o = None if s.dead else False
+                    if s.dead:
+                        o = None
+                    elif deadline is not None and time.monotonic() >= deadline:
+                        raise ApiError(504, f"request timed out after {s.request_timeout:g}s", "server_error", code="timeout")
+                    else:
+                        o = False
                 if o is None:
                     raise ApiError(503, f"engine stopped: {s.dead}", "server_error")
                 if o is False:
-                    self.wfile.flush()
+                    if stream and not started:
+                        self._sse_start()
+                        self.hold = True
+                        w.start(params.n)
+                        self.hold = False
+                        started = True
+                    if started:
+                        self.wfile.flush()
                     continue
                 if o.finished and o.finish_reason == "error":
                     raise ApiError(500, o.error or "engine error", "server_error")
+                if stream and not started:
+                    self._sse_start()
+                    self.hold = True    # the opening leaves with the first token, or alone after a second without one
+                    w.start(params.n)
+                    self.hold = False
+                    started = True
                 if o.finished:
                     engine_done.add(o.index)
                     if o.index == 0:
@@ -638,9 +691,10 @@ class Handler(BaseHTTPRequestHandler):
                     last = now
                 if o.index in closed:
                     continue
-                c = chs.setdefault(o.index, Choice(s.tok, stops, dict(s.tok.turn, tools=body.get("tools")) if chat and s.tok.turn else None,
-                                                    body.get("parallel_tool_calls") is False, prompt, body.get("include_stop_str_in_output") is True,
-                                                    params.min_tokens, chat and forced_calls(body) is not None))
+                if (c := chs.get(o.index)) is None:
+                    c = chs[o.index] = Choice(s.tok, stops, dict(s.tok.turn, tools=body.get("tools")) if chat and s.tok.turn else None,
+                                              body.get("parallel_tool_calls") is False, prompt, body.get("include_stop_str_in_output") is True,
+                                              params.min_tokens, chat and forced_calls(body) is not None)
                 parts = c.feed(o.token_ids, final=o.finished, lps=o.logprobs)
                 if o.finished and not c.finish:
                     c.finish = "length" if o.finish_reason == "length" else "tool_calls" if c.calls else "stop"
@@ -672,14 +726,15 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
         except ApiError as e:
             s.cancel(rid)
-            if stream:   # headers are out: an error event, then end the stream
+            if started:   # headers are out: an error event, then end the stream
                 w.error(e)
                 self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
                 self.close_connection = True
             else:
                 raise
         finally:
-            s.pending.pop(rid, None)
+            s.release(rid)
 
     def _tokenize(self, body, enc):
         """POST /tokenize (a prompt, or chat messages through the template: the ids the model reads) and /detokenize (ids: their text)."""
@@ -1046,6 +1101,10 @@ def build(args):
     if pool is not None and not (args.context_length and pool >= args.context_length):
         raise InvalidParameter(f"--kv-pool-tokens {pool} needs a --context-length of at most {pool}: the pool holds one request at the served context",
                                "kv_pool_tokens")
+    budget = args.max_num_batched_tokens if args.max_num_batched_tokens is not None else Config.max_num_batched_tokens
+    if args.long_prefill_token_threshold is not None and args.long_prefill_token_threshold > budget:
+        raise InvalidParameter(f"--long-prefill-token-threshold {args.long_prefill_token_threshold} exceeds --max-num-batched-tokens {budget}",
+                               "long_prefill_token_threshold")
     if args.ref and args.ref_type == "encoder-decoder":
         from .seq2seq import RefSeq2Seq, RefSeq2SeqBackend
         tok, ctx = ByteTokenizer(), args.context_length or 64
@@ -1075,8 +1134,10 @@ def build(args):
         mo = api.Model([args.pack] + list(args.overlay or []), args.weights if media else args.weights[0],
                        drafter=args.weights[1] if len(args.weights) > 1 and not media else None,
                        device=args.device, store=args.store, B=args.max_running_requests or 8, numerics=args.numerics, act=args.act, index=args.index,
-                       kv=args.kv, pool_tokens=pool, config=dict(max_num_seqs=args.max_running_requests, max_model_len=args.context_length, max_num_batched_tokens=args.max_num_batched_tokens,
-                                               kv_dtype=None if args.kv == "auto" else args.kv))
+                       kv=args.kv, pool_tokens=pool, config=dict(max_num_seqs=args.max_running_requests, max_model_len=args.context_length,
+                                                                 max_num_batched_tokens=args.max_num_batched_tokens,
+                                                                 long_prefill_token_threshold=args.long_prefill_token_threshold,
+                                                                 kv_dtype=None if args.kv == "auto" else args.kv))
         if mo.type == "media":                   # the library tokenizes; the text model GGUF carries the template and the pieces
             return mo.runner, None, args.context_length or mo.backend.bucket["maxctx"]
         tdir = args.tokenizer or os.path.dirname(os.path.abspath(args.weights[0]))
@@ -1089,6 +1150,7 @@ def build(args):
         return mo.runner, tok, ctx
     seqs = min(args.max_running_requests or be.max_seqs, be.max_seqs)
     eng = registry.runner(be, Config(max_num_seqs=seqs, max_model_len=ctx, kv_dtype="f16" if args.kv == "auto" else args.kv, prefix_cache=getattr(be, "prefix_cache", True),
+                                     long_prefill_token_threshold=args.long_prefill_token_threshold,
                                      **({"max_num_batched_tokens": args.max_num_batched_tokens} if args.max_num_batched_tokens is not None else {})),
                  eos_ids=tok.eos_ids)
     return eng, tok, ctx
@@ -1101,13 +1163,30 @@ def positive(v):
     return int(v)
 
 
+def positive_float(v):
+    """A finite float flag that must be strictly above 0."""
+    try:
+        x = float(v)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{v!r} is not a positive number")
+    if not math.isfinite(x) or x <= 0:
+        raise argparse.ArgumentTypeError(f"{v!r} must be a finite number > 0")
+    return x
+
+
 def parser():
     ap = argparse.ArgumentParser(prog="goethe-engine serve")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=30000)
     ap.add_argument("--context-length", type=int)
     ap.add_argument("--max-running-requests", type=int)
+    ap.add_argument("--max-waiting-requests", type=positive, metavar="N",
+                    help="maximum requests waiting beyond running capacity before rejecting with HTTP 429")
+    ap.add_argument("--request-timeout", type=positive_float, metavar="S",
+                    help="per-request wall timeout in seconds before cancelling and returning HTTP 504")
     ap.add_argument("--max-num-batched-tokens", type=positive, help="tokens one engine step runs at most (prefill chunks and decodes; default 2048)")
+    ap.add_argument("--long-prefill-token-threshold", type=positive,
+                    help="cap one long prompt's prefill chunk per step so decodes and short prompts share the step (default: uncapped)")
     ap.add_argument("--served-model-name")
     ap.add_argument("--api-key", default=os.environ.get("GOETHE_ENGINE_API_KEY"))
     ap.add_argument("--pack", metavar="FILE", help="signed kernel pack (.gcpack, signature in FILE.sig)")
@@ -1134,7 +1213,9 @@ def parser():
 
 def make_server(args):
     eng, tok, ctx = build(args)   # an HFTokenizer compiled its chat template as it loaded (tool_history), not in the first request
-    s = Server(eng, tok, args.served_model_name or "goethe-engine", ctx, args.api_key)
+    s = Server(eng, tok, args.served_model_name or "goethe-engine", ctx, args.api_key,
+               max_waiting_requests=getattr(args, "max_waiting_requests", None),
+               request_timeout=getattr(args, "request_timeout", None))
     s.instruction = getattr(args, "instruction", None)
     s.thread.start()
     h = type("H", (Handler,), {"srv": s})

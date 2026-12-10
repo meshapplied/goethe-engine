@@ -112,6 +112,15 @@ def test_n_and_seed(srv):
     assert call(base, "/v1/completions", b)[1]["choices"] == j["choices"]
 
 
+def test_each_stream_choice_is_built_once(srv, monkeypatch):
+    seen, choice = [], serve.Choice
+    monkeypatch.setattr(serve, "Choice", lambda *a: seen.append(None) or choice(*a))
+    evs = sse(srv[0], "/v1/completions", dict(prompt="abc", max_tokens=4, seed=3, n=2, stream_options={"include_usage": True}))
+    assert len(seen) == 2
+    assert sorted(c["index"] for e in evs for c in e["choices"] if c["finish_reason"] == "length") == [0, 1]
+    assert evs[-1]["usage"]["completion_tokens"] == 8
+
+
 def test_errors(srv):
     base, _ = srv
     for path, body in (("/v1/completions", {}), ("/v1/completions", dict(prompt="a", logprobs=21)),
@@ -226,6 +235,20 @@ def test_stop_ids_come_from_generation_config_then_config(tmp_path):
     assert model_stop_ids(str(tmp_path)) == [7]
     (tmp_path / "config.json").write_text(json.dumps({"eos_token_id": None}))
     assert model_stop_ids(str(tmp_path)) == []
+
+
+def test_deeply_nested_body_is_refused_not_a_crash(srv):
+    """A body nested past the JSON decoder's recursion limit is a 400, not a dropped connection or a traceback."""
+    import http.client
+    depth = 50000
+    raw = b'{"model":"x","messages":[{"role":"user","content":"hi"}],"max_tokens":1,"logit_bias":' + b'[' * depth + b'1' + b']' * depth + b'}'
+    host, port = srv[0].split("://")[1].split(":")
+    c = http.client.HTTPConnection(host, int(port), timeout=10)
+    c.request("POST", "/v1/chat/completions", body=raw, headers={"Authorization": "Bearer k"})
+    r = c.getresponse()
+    assert r.status == 400
+    assert json.loads(r.read())["error"]["code"] == "invalid_request"
+    c.close()
 
 
 def test_parameter_refusals_have_one_shape(srv):
@@ -454,6 +477,17 @@ def test_a_turn_starts_inside_the_part_its_prompt_opened(prompt, want):
     import itertools
     got = [(k, "".join(v for _, v in g)) for k, g in itertools.groupby(t.feed([*_s("hm"), 1007, *_s("ok")], True), key=lambda p: p[0])]
     assert got == want
+
+
+def test_a_turn_without_markers_does_not_scan_the_prompt():
+    from goethe_engine.tokenizer import Turn
+
+    class Prompt:
+        def __reversed__(self):
+            pytest.fail("no marker can open a part")
+
+    for fmt in (None, dict(parts={}, edges={1010})):
+        assert Turn(_Chars(), fmt, Prompt()).feed(_s("ok"), final=True) == [("content", "o"), ("content", "k")]
 
 
 def test_a_chat_reply_starts_inside_the_part_its_prompt_opened(srv):
@@ -816,3 +850,166 @@ def test_a_chat_prompt_is_checkpointed_where_a_replaceable_last_message_starts(s
         assert call(base, "/v1/chat/completions", dict(messages=head + [dict(role=last, content="now")], max_tokens=1))[0] == 200
     k = len(s.tok.chat(head)) - len("<|assistant|>")
     assert got == [k, k, None]
+
+
+def test_max_waiting_requests_rejects_excess_with_429_and_recovers():
+    """--max-waiting-requests caps active requests at running + waiting, rejects excess with 429 server_overloaded while keeping
+    /health, /metrics and /v1/models at 200, and recovers once slots clear without leaking the counter."""
+    args = serve.parser().parse_args(["--ref", "--port", "0", "--max-running-requests", "1", "--max-waiting-requests", "1",
+                                      "--context-length", "64"])
+    httpd, s = serve.make_server(args)
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    gate = threading.Event()
+    real_step = s.engine.step
+    s.engine.step = lambda: (gate.wait(5), real_step())[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        res = [None, None]
+
+        def go(i):
+            res[i] = call(base, "/v1/completions", dict(prompt="hi", max_tokens=2, temperature=0), key=None)
+
+        ts = [threading.Thread(target=go, args=(i,)) for i in range(2)]
+        for t in ts:
+            t.start()
+        deadline = time.monotonic() + 5
+        while len(s.pending) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(s.pending) == 2
+
+        for _ in range(2):
+            st, j = call(base, "/v1/completions", dict(prompt="hi", max_tokens=2, temperature=0), key=None)
+            assert st == 429 and j["error"]["code"] == "server_overloaded", (st, j)
+        assert call(base, "/health", key=None)[0] == 200
+        assert call(base, "/v1/models", key=None)[0] == 200
+        assert call(base, "/metrics", key=None, raw=True)[0] == 200
+
+        gate.set()
+        for t in ts:
+            t.join(timeout=10)
+        assert [r[0] for r in res] == [200, 200], res
+        assert not s.pending
+        assert call(base, "/v1/completions", dict(prompt="hi", max_tokens=2, temperature=0), key=None)[0] == 200
+    finally:
+        gate.set()
+        httpd.shutdown()
+        s.stop = True
+
+
+def test_request_timeout_cancels_and_returns_504_and_ends_streams():
+    """--request-timeout bounds total request wait/wall time: cancels the request in the engine, returns HTTP 504 timeout before
+    streaming starts, and terminates an already-started SSE stream cleanly with a timeout error event."""
+    args = serve.parser().parse_args(["--ref", "--port", "0", "--max-running-requests", "2", "--request-timeout", "0.4",
+                                      "--context-length", "64"])
+    httpd, s = serve.make_server(args)
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    real_step = s.engine.step
+    gate = threading.Event()
+    mode = {"n": 0, "allow": 0}
+
+    def stepped():
+        if mode["n"] >= mode["allow"]:
+            gate.wait(5)
+        mode["n"] += 1
+        return real_step()
+
+    s.engine.step = stepped
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        # 1. Non-streaming stall -> HTTP 504 + engine abort
+        st, j = call(base, "/v1/completions", dict(prompt="hi", max_tokens=4, temperature=0), key=None)
+        assert st == 504 and j["error"]["code"] == "timeout", (st, j)
+        gate.set()
+        for _ in range(100):
+            if not s.engine.has_work() and not s.pending:
+                break
+            time.sleep(0.02)
+        assert not s.engine.has_work() and not s.pending and s.engine.metrics()["aborted"] >= 1
+
+        # 2. Streaming stall before first token -> HTTP 504
+        gate.clear()
+        mode["n"], mode["allow"] = 0, 0
+        st, j = call(base, "/v1/completions", dict(prompt="hi", max_tokens=4, temperature=0, stream=True), key=None)
+        assert st == 504 and j["error"]["code"] == "timeout", (st, j)
+        gate.set()
+        for _ in range(100):
+            if not s.engine.has_work() and not s.pending:
+                break
+            time.sleep(0.02)
+        assert not s.engine.has_work() and not s.pending
+
+        # 3. Streaming stall after first token -> SSE error event + [DONE], no hang
+        gate.clear()
+        mode["n"], mode["allow"] = 0, 1
+        st, raw = call(base, "/v1/completions", dict(prompt="hi", max_tokens=10, temperature=0, stream=True), key=None, raw=True)
+        evs = [ln[6:] for ln in raw.decode().split("\n\n") if ln.startswith("data: ")]
+        assert st == 200 and evs[-1] == "[DONE]", (st, evs)
+        parsed = [json.loads(e) for e in evs[:-1]]
+        assert any("choices" in e for e in parsed) and parsed[-1]["error"]["code"] == "timeout", parsed
+        gate.set()
+        for _ in range(100):
+            if not s.engine.has_work() and not s.pending:
+                break
+            time.sleep(0.02)
+        assert not s.engine.has_work() and not s.pending
+
+        # 4. Subsequent normal request succeeds (slots/KV freed)
+        mode["allow"] = 100
+        st, j = call(base, "/v1/completions", dict(prompt="hi", max_tokens=1, temperature=0), key=None)
+        assert st == 200 and j["usage"]["completion_tokens"] == 1
+    finally:
+        gate.set()
+        httpd.shutdown()
+        s.stop = True
+
+
+def test_bounded_admission_and_timeout_argument_validation():
+    """--max-waiting-requests and --request-timeout fail closed on non-positive, non-finite or non-numeric values in CLI and Server."""
+    from goethe_engine.errors import InvalidParameter
+    for flag, bad in (("--max-waiting-requests", ("0", "-1", "1.5", "abc")),
+                      ("--request-timeout", ("0", "-1", "-0.1", "nan", "inf", "-inf", "abc"))):
+        for v in bad:
+            with pytest.raises(SystemExit):
+                serve.parser().parse_args(["--ref", flag, v])
+    a = serve.parser().parse_args(["--ref", "--max-waiting-requests", "3", "--request-timeout", "2.5"])
+    assert a.max_waiting_requests == 3 and a.request_timeout == 2.5
+    dummy = object()
+    for bad in (0, -1, True, 1.5, "2"):
+        with pytest.raises(InvalidParameter) as e:
+            serve.Server(dummy, None, "m", 64, max_waiting_requests=bad)
+        assert e.value.param == "max_waiting_requests"
+    for bad in (0, -1.0, float("nan"), float("inf"), float("-inf"), True, "1"):
+        with pytest.raises(InvalidParameter) as e:
+            serve.Server(dummy, None, "m", 64, request_timeout=bad)
+        assert e.value.param == "request_timeout"
+
+
+def test_long_prefill_token_threshold_cli_wiring_and_validation(monkeypatch):
+    """--long-prefill-token-threshold reaches Config on --ref and --pack, and invalid values fail closed before load."""
+    from goethe_engine import api, registry
+    from goethe_engine.errors import InvalidParameter
+    e, _, _ = serve.build(serve.parser().parse_args(["--ref", "--max-num-batched-tokens", "64", "--long-prefill-token-threshold", "16"]))
+    assert (e.cfg.max_num_batched_tokens, e.cfg.long_prefill_token_threshold) == (64, 16)
+    for v in ("0", "-3", "x"):
+        with pytest.raises(SystemExit):
+            serve.parser().parse_args(["--ref", "--long-prefill-token-threshold", v])
+    got = {}
+
+    def opened(pack, weights, **kw):
+        got.update(kw)
+        raise SystemExit("opened")
+
+    monkeypatch.setattr(api, "Model", opened)
+    monkeypatch.setattr(registry, "pack_type", lambda p: "decoder")
+    with pytest.raises(SystemExit, match="opened"):
+        serve.build(serve.parser().parse_args(["--pack", "p", "--weights", "w", "--long-prefill-token-threshold", "128"]))
+    assert got["config"]["long_prefill_token_threshold"] == 128
+    got.clear()
+    for a in (["--ref", "--max-num-batched-tokens", "32", "--long-prefill-token-threshold", "64"],
+              ["--pack", "p", "--weights", "w", "--long-prefill-token-threshold", "4096"]):
+        with pytest.raises(InvalidParameter, match="exceeds --max-num-batched-tokens") as exc:
+            serve.build(serve.parser().parse_args(a))
+        assert (exc.value.code, exc.value.param) == ("invalid_parameter", "long_prefill_token_threshold")
+    with pytest.raises(SystemExit, match="^goethe-engine: REFUSED: --long-prefill-token-threshold 4096 exceeds"):
+        serve.main(["--pack", "p", "--weights", "w", "--long-prefill-token-threshold", "4096"])
+    assert not got, "refused before the pack opens"

@@ -17,6 +17,8 @@
   "unsupported_parameter": "a request parameter the task does not define, one this pack does not declare in io.params, or a host one on a backend that returns device tokens only",
   "invalid_parameter": "a declared parameter with a value outside its schema (type, range, enum)",
   "invalid_request": "a request body that is not a JSON object, or a request the engine cannot accept (e.g. longer than the context)",
-  "unsupported_task": "an endpoint or task this model does not serve (an embedding model asked to generate)"
+  "unsupported_task": "an endpoint or task this model does not serve (an embedding model asked to generate)",
+  "server_overloaded": "too many requests are already waiting for the engine; retry later",
+  "timeout": "the request exceeded the server's per-request timeout and was cancelled"
  }
 }

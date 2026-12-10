@@ -8,7 +8,7 @@ import secrets
 
 from .errors import InvalidParameter
 
-# Turn formats, one row per model family, each read from the family's own chat template (tests/turns.json names repo and revision):
+# Turn formats, one row per model family, each read from the family's own chat template (the turn-format fixture names repo and revision):
 # opening marker -> (part, closing marker; None: until the next marker), the call's arguments key, and where a call is not a JSON object
 # {name, arguments key} (or a list of them) its form, a regex with groups name and args (a JSON object) or a reader of the part's text;
 # marks: more markers of the family;
@@ -140,6 +140,10 @@ class ByteTokenizer:
             raise ValueError("the byte tokenizer has no chat template for tools or template options")
         return self.encode("".join(f"<|{m['role']}|>{m['content']}\n" for m in messages) + "<|assistant|>")
 
+    def chat_prompt(self, messages, *, checkpoint, **kw):
+        ids = self.chat(messages, **kw)
+        return ids, self.last_start(messages, ids, **kw) if checkpoint else None
+
     def last_start(self, messages, prompt, **kw):
         """Where chat(messages)'s last message starts, else None. O(len(prompt))."""
         return len(self.chat(messages[:-1])) - len("<|assistant|>") if len(messages) > 1 else None
@@ -165,8 +169,9 @@ def model_stop_ids(path):
 
 class HFTokenizer:
     def __init__(self, path):
-        from transformers import AutoTokenizer
+        from transformers import AutoTokenizer, PreTrainedTokenizerBase
         self.t = AutoTokenizer.from_pretrained(path)
+        self._text_template = type(self.t).apply_chat_template is PreTrainedTokenizerBase.apply_chat_template
         e = self.t.eos_token_id
         # A generation ends on the tokenizer's eos and on every stop id the model declares.
         ids = ([] if e is None else [e]) + model_stop_ids(path)
@@ -196,6 +201,10 @@ class HFTokenizer:
         return self.t.encode(text, add_special_tokens=True)
 
     def chat(self, messages, tools=None, **kw):
+        return self.chat_prompt(messages, tools, checkpoint=False, **kw)[0]
+
+    def chat_prompt(self, messages, tools=None, *, checkpoint, **kw):
+        """Build the prompt and optional checkpoint, sharing the full render for the standard text template."""
         if not getattr(self.t, "chat_template", None):
             raise ValueError("the tokenizer has no chat template: use /v1/completions")
         from jinja2 import TemplateError
@@ -208,8 +217,9 @@ class HFTokenizer:
                 if m["role"] in DATA and m.get("content"):
                     k = f"\ue000{nonce}{i}\ue000"
                     data[k], ms[i] = m["content"], dict(m, content=k)
+        reuse = checkpoint and len(ms) > 1 and not data and self._text_template and kw.keys() <= {"reasoning_effort"}
         try:
-            r = self.t.apply_chat_template(ms, tools=tools, add_generation_prompt=True, tokenize=not data, **kw)
+            r = self.t.apply_chat_template(ms, tools=tools, add_generation_prompt=True, tokenize=not (data or reuse), **kw)
         except TemplateError as e:
             if "reasoning_effort" in kw:   # the template refuses only that value when it renders without it
                 try:
@@ -221,12 +231,16 @@ class HFTokenizer:
                     raise InvalidParameter(f"reasoning_effort {kw['reasoning_effort']!r} is refused by the chat template: {e}",
                                            "reasoning_effort")
             raise ValueError(f"the chat template refused the request: {e}")
-        if not data:
-            return list(r["input_ids"] if hasattr(r, "keys") else r)   # transformers 5 returns a mapping
-        return [i for s in re.split(f"(\ue000{nonce}[0-9]+\ue000)", r)   # O(len(prompt))
-                for i in (self.plain.encode(data[s], add_special_tokens=False).ids if s in data else self.encode(s))]
+        if data:
+            ids = [i for s in re.split(f"(\ue000{nonce}[0-9]+\ue000)", r)   # O(len(prompt))
+                   for i in (self.plain.encode(data[s], add_special_tokens=False).ids if s in data else self.encode(s))]
+        elif reuse:
+            ids = list(self.t(r, add_special_tokens=False, padding=False, truncation=False)["input_ids"])
+        else:
+            ids = list(r["input_ids"] if hasattr(r, "keys") else r)   # transformers 5 returns a mapping
+        return ids, self.last_start(messages, ids, tools, whole=r if reuse else None, **kw) if checkpoint else None
 
-    def last_start(self, messages, prompt, tools=None, **kw):
+    def last_start(self, messages, prompt, tools=None, *, whole=None, **kw):
         """Where prompt (chat(messages)) starts its last message, when the earlier messages render as its prefix, else None: the point a
         next turn that changes only that message (a reminder, a budget line) still shares. O(len(prompt)) text, the last message encoded."""
         from jinja2 import TemplateError
@@ -234,7 +248,9 @@ class HFTokenizer:
             return None
         ms = template_messages(messages, self.turn)
         try:
-            head, whole = (self.t.apply_chat_template(m, tools=tools, add_generation_prompt=g, tokenize=False, **kw) for m, g in ((ms[:-1], False), (ms, True)))
+            head = self.t.apply_chat_template(ms[:-1], tools=tools, add_generation_prompt=False, tokenize=False, **kw)
+            if whole is None:
+                whole = self.t.apply_chat_template(ms, tools=tools, add_generation_prompt=True, tokenize=False, **kw)
         except TemplateError:
             return None
         tail = self.encode(whole[len(head):]) if whole.startswith(head) else []
@@ -275,13 +291,15 @@ class Turn:
         f = fmt or {}
         self.tok, self.parts, self.args, self.form, self.tools = tok, f.get("parts", {}), f.get("args"), f.get("call"), f.get("tools")
         self._open(None, None)
-        for t in reversed(prompt):   # a prompt the template ends inside a closed part (its reasoning opened) starts the turn there
-            if t in self.parts:
-                if self.parts[t][1] is not None:
-                    self._open(*self.parts[t])
-                break
-            if t in f.get("edges", ()):   # any other added token (a closing marker, a role header): the turn starts outside every part
-                break
+        if self.parts:
+            edges = f.get("edges", ())
+            for t in reversed(prompt):   # a prompt that ends inside a closed part starts the turn there
+                if t in self.parts:
+                    if self.parts[t][1] is not None:
+                        self._open(*self.parts[t])
+                    break
+                if t in edges:   # a closing marker or role header ends the search
+                    break
 
     def _open(self, kind, close):
         self.kind, self.close, self.ts, self.call = kind, close, TextStream(self.tok), ""

@@ -8,7 +8,8 @@
  * GCK_MOCK_SPEC_LANES streams (default 1), each in its own slot, and reads GC_W_PREV_TOKEN at the slot's own position. With
  * GCK_MOCK_SEQ2SEQ a handle is an encoder-decoder (gc.h 1.2): gc_encode hashes a sequence's frames into every row it reads;
  * GCK_MOCK_SAMPLE_SKEW draws a device sample one step late (a device sampler off the host's contract); GCK_MOCK_EDIT_SKEW drops a row's logit bias
- * (1.5 device edits off the host's). 1.6 images: gc_encode_media hashes each item's patches into its rows; a KV row also folds a
+ * (1.5 device edits off the host's); GCK_MOCK_ROW0 has every row of a step after the first read its state, GCK_MOCK_BATCH_NOISE moves a
+ * batch's logits by under a step of their grid (tolerance numerics). 1.6 images: gc_encode_media hashes each item's patches into its rows; a KV row also folds a
  * supplied row's hash and its rope positions when they differ from its row position. */
 #include <stddef.h>
 #define _POSIX_C_SOURCE 199309L
@@ -579,6 +580,7 @@ static int exec_step(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
   int force_nan = getenv("GCK_MOCK_FORCE_NAN") != NULL;
   int break_prev = getenv("GCK_MOCK_BREAK_PREV_TOKEN") != NULL;
   uint32_t r = 0, fr = 0;
+  uint64_t h0 = 0;   /* the first item's state: GCK_MOCK_ROW0 */
   for (uint32_t i = 0; i < n; i++) {
     const item_view *w = &iv[i];
     seqent *e = seq_of(h, w->sid, 1);
@@ -651,7 +653,9 @@ static int exec_step(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
           hh ^= 2;   /* a last chunk of at most one block that starts on a block boundary read wrong */
         if (getenv("GCK_MOCK_HIT_SKEW") && e->hit) hh ^= 4;   /* a sequence that starts on cached rows reads them wrong */
         hh ^= e->enc;
-        for (int v = 0; v < VOCAB; v++) lg[v] = rowv(hh, v);
+        if (!i) h0 = hh;
+        else if (getenv("GCK_MOCK_ROW0")) hh ^= h0;   /* every later row of a step also reads the first row's state */
+        for (int v = 0; v < VOCAB; v++) lg[v] = rowv(hh, v) + (getenv("GCK_MOCK_BATCH_NOISE") && n > 1 ? (v + n) % 5 * 1e-3f : 0);   /* a batch's rounding */
         if (force_nan) lg[0] = NAN;
         if (dev_tok) {
           const uint32_t *bm = ((w->flags & GC_W_BITMASK) && w->bitmask) ? w->bitmask + (uint64_t)local_r * w->bitmask_words : NULL;
