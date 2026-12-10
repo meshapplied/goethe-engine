@@ -106,6 +106,26 @@ def test_commit_adopts_existing_block_of_a_concurrent_twin():
     kv.check([a, b])
 
 
+def test_commit_extends_a_cached_prefix_at_full_blocks_only():
+    kv = KVManager(16, 2)
+    a = seq([1, 2, 3, 4, 5, 6])
+    kv.reserve(a, 6)
+    a.computed = 6
+    kv.commit(a)
+    b = seq([1, 2, 3, 4, 7, 8, 9, 10, 11], 2)
+    kv.attach(b)
+    assert b.computed == 4 and b.blocks == a.blocks[:2]
+    for pos, blocks in [(5, 2), (6, 3), (7, 3), (8, 4)]:
+        old, ver = b.blocks[:], b.blocks_ver
+        assert kv.reserve(b, pos) == []
+        assert b.blocks[:len(old)] == old and b.blocks_ver == ver + (pos % 2)
+        b.computed = pos
+        kv.commit(b)
+        assert kv.match(b.tokens) == b.blocks[:blocks]
+        assert kv.match(a.tokens + [0]) == a.blocks
+        kv.check([a, b])
+
+
 def test_double_free_is_caught():
     kv = KVManager(2, 2)
     with pytest.raises(AssertionError):

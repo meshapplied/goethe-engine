@@ -250,30 +250,37 @@ class Engine:
             self._release_discarded()
 
     def _build_work(self, items):
+        """One work row per item, O(items) in steady decode (token slices and sampling edits cost extra)."""
         feats_on, ds, db = self.feats, self._dev_sample, self._dev_bitmask
         work = []
         total_want = 0
         for it in items:
-            s, p, want = it.seq, it.seq.params, it.want
+            s = it.seq
+            pos, tree = s.computed, it.tree
+            if it.n == 1 and not tree.tokens and s.plp is None:
+                tokens, want, parents = [s.tokens[pos]], 1 if pos + 1 >= len(s.tokens) else 0, None
+            else:
+                tokens, want, parents = it.tokens, it.want, it.parents
+            p, grammar, spec = s.params, s.grammar, it.spec
             total_want += want
             hp = p.host_params   # the device applies them only to one token row of a request (gc.h 1.5), else its rows come back as logits
-            dev = bool(hp) and want == 1 and not it.spec and not it.tree.tokens and hp <= self._dev_params
-            host = hp and not dev
-            greedy = p.temperature == 0 and s.grammar is None and not hp
+            dev = hp and want == 1 and not spec and not tree.tokens and hp <= self._dev_params
+            temperature = p.temperature
+            greedy = temperature == 0 and grammar is None and not hp
             bm, use_samp = None, False
-            if want and not greedy and not host and not s.forks and not (strict(s) and it.tree.tokens):
-                if s.grammar is not None or p.allowed_token_ids:
-                    if want == 1 and db and (s.grammar is None or hasattr(s.grammar, "bitmask")) and (p.temperature == 0 or ds):
-                        bm = s.grammar.bitmask() if s.grammar is not None else None
+            if want and not greedy and (not hp or dev) and not s.forks and not (tree.tokens and strict(s)):
+                if grammar is not None or p.allowed_token_ids:
+                    if want == 1 and db and (grammar is None or hasattr(grammar, "bitmask")) and (temperature == 0 or ds):
+                        bm = grammar.bitmask() if grammar is not None else None
                         if p.allowed_token_ids:
                             a = allowed_mask(p.allowed_token_ids, self.backend.vocab_size)
                             bm = a if bm is None else bm & a
                         use_samp = True
                 elif ds or dev:
                     use_samp = True
-            work.append(Work(s.sid, it.tokens, s.computed, s.blocks, want, greedy, it.spec, it.parents, feats_on,
-                             use_samp, p.temperature, p.top_p, p.top_k, s.seed, s.nout, bm, False, s.blocks_ver,
-                             it.spec and use_samp and p.temperature > 0 and p.accept == "rejection", edits(s) if use_samp and dev else None))
+            work.append(Work(s.sid, tokens, pos, s.blocks, want, greedy, spec, parents, feats_on,
+                             use_samp, temperature, p.top_p, p.top_k, s.seed, s.nout, bm, False, s.blocks_ver,
+                             spec and use_samp and temperature > 0 and p.accept == "rejection", edits(s) if use_samp and dev else None))
         return work, total_want
 
     def _validate(self, work, total_want, logits):
@@ -485,7 +492,7 @@ class Engine:
                          s.compiled.new_matcher() if s.compiled else None, s.limit)
             c.compiled, c.hit, c.prefilled = s.compiled, s.hit, s.prefilled
             self.kv.fork(s, c)
-            self.sched.running.append(c)
+            self.sched.start(c)
             self.live[s.rid].append(c)
             out.append(c)
         s.forks = 0
@@ -516,15 +523,17 @@ class Engine:
     def _post(self, items, res, feats):
         """Acceptance: walk each item's tree from the anchor, one node per round across the batch. A node's token is
         the target's seeded sample (exact) or, for a strict request at a node with children, multi-step speculative
-        sampling; the walk follows the child holding it. Then commit the path (rows, recurrent state, KV tree)."""
+        sampling; the walk follows the child holding it. Then commit the path (rows, recurrent state, KV tree).
+        Plain device tokens cost O(items) before stop checks and KV work."""
         if isinstance(res, list) and feats is None and self.drafter is None:
             m, kv, out = self.m, self.kv, self._out
-            for ri, it in enumerate(items):
-                s, n = it.seq, it.n
-                if s.computed < s.nprompt:
-                    s.prefilled += min(s.computed + n, s.nprompt) - s.computed
-                s.computed += n
-                toks = res[ri]
+            for it, toks in zip(items, res):
+                s = it.seq
+                base = s.computed
+                end = base + it.n
+                if base < s.nprompt:
+                    s.prefilled += min(end, s.nprompt) - base
+                s.computed = end
                 if not toks:
                     c = kv.commit(s)
                     if c:

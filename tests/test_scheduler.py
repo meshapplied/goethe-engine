@@ -1,6 +1,6 @@
 import pytest
 
-from conftest import FakeBackend, alone, make, run, toks
+from conftest import FakeBackend, FakeTokens, alone, make, run, toks
 from goethe_engine import Config, Engine, SamplingParams as P
 
 
@@ -43,6 +43,18 @@ def test_prompt_chunk_wants_logits_only_at_the_end():
     run(eng)
     ws = [w for st in be.steps for w in st]
     assert [w.want for w in ws] == [0, 0, 1, 1] and [len(w.tokens) for w in ws] == [4, 4, 2, 1]
+
+
+def test_single_row_prefill_and_decode_want_tokens_only_at_the_anchor():
+    p = prompt(3)
+    stop = alone(p, P(max_tokens=2))[("r", 0)][-1]
+    be = FakeTokens()
+    eng = Engine(be, Config(max_num_batched_tokens=1), eos_ids=(stop,))
+    eng.add_request("a", p, P(max_tokens=3, seed=7))
+    out = run(eng)
+    ws = [w for st in be.steps for w in st]
+    assert [(w.pos, w.want, w.seed, w.step_idx) for w in ws] == [(0, 0, 7, 0), (1, 0, 7, 0), (2, 1, 7, 0), (3, 1, 7, 1)]
+    assert out[-1].finish_reason == "stop" and out[-1].token_ids == [stop]
 
 
 def test_prefix_cache_hit_at_block_boundary_and_stats():
@@ -102,6 +114,29 @@ def test_preemption_victim_is_lowest_priority_youngest():
                 first = o.rid
         eng.check()
     assert first == "vip"
+
+
+def test_new_priority_applies_after_admission_and_before_block_pressure():
+    eng, be = make(blocks=5, bs=2, prefix_cache=False)
+    eng.add_request("old", prompt(3), P(max_tokens=4))
+    eng.step()
+    eng.add_request("vip", prompt(3, 10), P(max_tokens=4, priority=-1))
+    assert [o.rid for o in eng.step()] == ["old", "vip"]
+    assert [o.rid for o in eng.step()] == ["vip", "old"]
+    assert [o.rid for o in eng.step()] == ["vip"]
+    assert be.released == [1]
+    eng.check()
+    assert [o.rid for o in run(eng) if o.finished] == ["vip", "old"]
+
+
+def test_forks_join_by_priority_on_the_next_step():
+    eng, be = make()
+    eng.add_request("forks", prompt(3), P(temperature=1.0, seed=3, max_tokens=2, n=2, priority=-1))
+    eng.add_request("other", prompt(3, 10), P(max_tokens=2))
+    eng.step()
+    assert [w.sid for w in be.steps[0]] == [1, 2]
+    assert [(o.rid, o.index) for o in eng.step()] == [("forks", 0), ("forks", 1), ("other", 0)]
+    eng.check()
 
 
 def test_abort_mid_prefill_waiting_and_unknown_frees_everything():
