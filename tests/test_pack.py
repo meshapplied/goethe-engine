@@ -257,6 +257,17 @@ def test_symlinks_refused(toy, key, tmp_path):
         P.stage(toy[0], trusted=(key.kid,))
 
 
+def test_overlong_component_refused_before_the_filesystem_sees_it(tmp_path, key, mocklib):
+    """A path component over MAX_NAME bytes is a pack-format refusal (safe_rel), not an uncaught ENAMETOOLONG from
+    materialize()'s os.link when a staged pack is later run."""
+    def bad(m):
+        for b in m["buckets"]:
+            b["files"]["a" * 300] = b["files"]["libgck.so"]
+    with pytest.raises(P.PackError, match="bad file entry"):
+        P.verify(toy_pack(str(tmp_path), key, mocklib, mutate=bad)[0], trusted=(key.kid,))
+    assert P.safe_rel("a" * 255) and not P.safe_rel("a" * 256), "the cap is exactly MAX_NAME bytes per component"
+
+
 @pytest.mark.parametrize("name", ["../x", "/abs/x", "a/../b", "a//b", "./a", "a/./b", "a\\b", "", "a\0b"])
 def test_traversal_names_refused(tmp_path, key, mocklib, name):
     def bad(m):
