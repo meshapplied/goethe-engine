@@ -228,6 +228,20 @@ def test_stop_ids_come_from_generation_config_then_config(tmp_path):
     assert model_stop_ids(str(tmp_path)) == []
 
 
+def test_deeply_nested_body_is_refused_not_a_crash(srv):
+    """A body nested past the JSON decoder's recursion limit is a 400, not a dropped connection or a traceback."""
+    import http.client
+    depth = 50000
+    raw = b'{"model":"x","messages":[{"role":"user","content":"hi"}],"max_tokens":1,"logit_bias":' + b'[' * depth + b'1' + b']' * depth + b'}'
+    host, port = srv[0].split("://")[1].split(":")
+    c = http.client.HTTPConnection(host, int(port), timeout=10)
+    c.request("POST", "/v1/chat/completions", body=raw, headers={"Authorization": "Bearer k"})
+    r = c.getresponse()
+    assert r.status == 400
+    assert json.loads(r.read())["error"]["code"] == "invalid_request"
+    c.close()
+
+
 def test_parameter_refusals_have_one_shape(srv):
     """Every parameter refusal: HTTP 400 {"error": {type invalid_request_error, code (spec/errors.json), param, message}}."""
     import json as J
