@@ -17,12 +17,18 @@ _EMPTY_TREE = Tree([], [])
 class Config:
     max_num_seqs: int | None = None  # None: the backend's capability (its lanes; 1 on a linear stream)
     max_num_batched_tokens: int = 2048
+    long_prefill_token_threshold: int | None = None  # None: uncapped up to max_num_batched_tokens; int: cap one long prompt's chunk per step
     max_model_len: int = 4096
     policy: str = "lpm"  # "fcfs" | "lpm"
     prefix_cache: bool | None = None  # None: on where the backend can share KV pages (paged, no recurrent state), else off
     spec_k: int = 0
     spec_off: frozenset | None = None  # active batch sizes at which a pair's decodes run without rounds; None: the backend's (spec.rounds_off)
     kv_dtype: str = "f16"  # api.Model sets the backend's: the pinned kv, or with kv=auto the selected bucket's (fp8 or fp4_e4m3_b16 when the pack has no f16)
+
+    def __post_init__(self):
+        t = self.long_prefill_token_threshold
+        if t is not None and (isinstance(t, bool) or not isinstance(t, int) or t < 1 or t > self.max_num_batched_tokens):
+            raise ValueError(f"long_prefill_token_threshold must be an integer in 1..{self.max_num_batched_tokens}")
 
 
 class Sequence:
@@ -94,9 +100,11 @@ def strict(s):
 PLP_BYTES = 64 << 20   # host bytes of prompt_logprobs rows (float32 x vocab) one sequence brings back per step
 
 
-def chunk(s, need, snaps=False, vocab=1 << 30):
+def chunk(s, need, snaps=False, vocab=1 << 30, cap=None):
     """Tokens of the next chunk: a page pack's prompt stops where its state is snapshotted (its checkpoint, else before its last token); a
-    prompt still scored for prompt_logprobs takes at most PLP_BYTES of rows."""
+    prompt still scored for prompt_logprobs takes at most PLP_BYTES of rows; cap bounds a long prefill chunk so other sequences share the step."""
+    if cap is not None and need > cap:
+        need = cap
     if s.plp is not None and len(s.plp) < s.nprompt - 1:
         need = min(need, max(1, PLP_BYTES // (4 * vocab)))
     if snaps and s.computed < (p := s.params.checkpoint or s.nprompt - 1) < s.computed + need:
@@ -162,13 +170,12 @@ class Scheduler:
                         self.invalid += 1
                         continue
                     trees[s.sid] = t.fit(cfg.spec_k, s.limit - s.nout - 1)
-        snaps = bool(kv.snaps or kv.bsnaps)
+        snaps, cap = bool(kv.snaps or kv.bsnaps), cfg.long_prefill_token_threshold
         i, empty, spec_round = 0, _EMPTY_TREE, self.spec_round and len(running) not in (cfg.spec_off or ())
         while i < len(running) and budget > 0:
             s = running[i]
-            need = len(s.tokens) - s.computed
-            if need > 1:
-                need = chunk(s, need, snaps, self.vocab)
+            rem = len(s.tokens) - s.computed
+            need = chunk(s, rem, snaps, self.vocab, cap) if rem > 1 else rem
             t = trees.get(s.sid, empty) if trees else empty
             nt = len(t.tokens)
             if need + nt > budget:
@@ -178,7 +185,7 @@ class Scheduler:
                 t = t.cut(budget - need)
                 nt = len(t.tokens)
             n = need + nt if need + nt < budget else budget
-            spec = spec_round and need == 1 and s.computed + self.spec_width <= cfg.max_model_len
+            spec = spec_round and rem == 1 and s.computed + self.spec_width <= cfg.max_model_len
             res_n = self.spec_width if spec else n
             while (pairs := kv.reserve(s, s.computed + res_n)) is None:
                 if nt and not strict(s):
@@ -218,7 +225,7 @@ class Scheduler:
                     continue
             kv.attach(s)
             need = len(s.tokens) - s.computed
-            n = min(chunk(s, need, snaps, self.vocab) if need > 1 else need, budget)
+            n = min(chunk(s, need, snaps, self.vocab, cap) if need > 1 else need, budget)
             if need == 1 and strict(s) and s.nout:
                 n = 0  # the anchor alone: next step's decode carries its drafts
             pairs = kv.reserve(s, s.computed + n)

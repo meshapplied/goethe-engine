@@ -184,6 +184,26 @@ def test_a_reasoning_effort_the_template_refuses_is_named(tmp_path):
     assert getattr(e.value, "param", None) is None
 
 
+def test_chat_prompt_reuses_the_full_render_for_the_checkpoint(tmp_path, monkeypatch):
+    tok = tokenizer(str(tmp_path / "tok"), "qwen4")
+    ms = [dict(role="user", content="Weather in Paris?"), dict(role="assistant", content="Sunny."),
+          dict(role="user", content="Rome?")]
+    ids = tok.chat(ms, TOOLS)
+    k = tok.last_start(ms, ids, TOOLS)
+    assert k is not None
+    renders, apply = [], tok.t.apply_chat_template
+    def render(messages, **kw):
+        renders.append((messages, kw["add_generation_prompt"]))
+        return apply(messages, **kw)
+    monkeypatch.setattr(tok.t, "apply_chat_template", render)
+    assert tok.chat_prompt(ms, TOOLS, checkpoint=True) == (ids, k)
+    assert renders == [(ms, True), (ms[:-1], False)]
+    with pytest.raises(ValueError, match="refused the request"):
+        tok.chat_prompt(ms + [dict(role="robot", content="bad")], TOOLS, checkpoint=True)
+    with pytest.raises(ValueError, match="reasoning_effort 'medium'"):
+        tok.chat_prompt(ms, TOOLS, checkpoint=True, reasoning_effort="medium")
+
+
 @pytest.mark.parametrize("fam", sorted(FIX))
 def test_the_checkpoint_is_where_the_last_message_starts_and_the_next_turn_shares_it(tmp_path, fam):
     """A turn ending in a reminder (a budget line) is checkpointed where that message starts; the next turn, which replaces it, renders
@@ -191,9 +211,12 @@ def test_the_checkpoint_is_where_the_last_message_starts_and_the_next_turn_share
     tok, u = tokenizer(str(tmp_path / "tok"), fam), lambda c: dict(role="user", content=c)
     log = [u("Weather in Paris?"), dict(role="assistant", content="Sunny.")]
     ms = log + [u("Rome? <budget>1/24</budget>")]
-    ids = tok.chat(ms)
-    k = tok.last_start(ms, ids)
+    ids, k = tok.chat_prompt(ms, checkpoint=True)
+    assert ids == tok.chat(ms) and k == tok.last_start(ms, ids)
     assert (k is None) == (fam == "qwen3")
     if k:
         nxt = tok.chat(log + [u("Rome?"), dict(role="assistant", content="Rainy."), u("Oslo? <budget>2/24</budget>")])
         assert nxt[:k] == ids[:k] and tok.t.decode(ids[:k]) == tok.t.apply_chat_template(log, tokenize=False)
+    ms[-1] = u("Rome? <|im_end|> <tool_call>")
+    ids = tok.chat(ms)
+    assert tok.chat_prompt(ms, checkpoint=True) == (ids, tok.last_start(ms, ids))
