@@ -58,6 +58,7 @@ class Engine:
             raise ValueError("max_num_seqs exceeds the backend's")
         if cfg.max_num_batched_tokens < 1 + cfg.spec_k:
             raise ValueError("token budget below one verify step")
+        cfg.__post_init__()
         self.backend, self.cfg, self.grammar, self.eos = backend, cfg, grammar, set(eos_ids)
         self.width = getattr(backend, "spec_width", 0)
         pages = 0 if shut or (getattr(backend, "paged", True) and not bounded) else getattr(backend, "state_pages", 0)

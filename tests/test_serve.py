@@ -112,6 +112,15 @@ def test_n_and_seed(srv):
     assert call(base, "/v1/completions", b)[1]["choices"] == j["choices"]
 
 
+def test_each_stream_choice_is_built_once(srv, monkeypatch):
+    seen, choice = [], serve.Choice
+    monkeypatch.setattr(serve, "Choice", lambda *a: seen.append(None) or choice(*a))
+    evs = sse(srv[0], "/v1/completions", dict(prompt="abc", max_tokens=4, seed=3, n=2, stream_options={"include_usage": True}))
+    assert len(seen) == 2
+    assert sorted(c["index"] for e in evs for c in e["choices"] if c["finish_reason"] == "length") == [0, 1]
+    assert evs[-1]["usage"]["completion_tokens"] == 8
+
+
 def test_errors(srv):
     base, _ = srv
     for path, body in (("/v1/completions", {}), ("/v1/completions", dict(prompt="a", logprobs=21)),
@@ -468,6 +477,17 @@ def test_a_turn_starts_inside_the_part_its_prompt_opened(prompt, want):
     import itertools
     got = [(k, "".join(v for _, v in g)) for k, g in itertools.groupby(t.feed([*_s("hm"), 1007, *_s("ok")], True), key=lambda p: p[0])]
     assert got == want
+
+
+def test_a_turn_without_markers_does_not_scan_the_prompt():
+    from goethe_engine.tokenizer import Turn
+
+    class Prompt:
+        def __reversed__(self):
+            pytest.fail("no marker can open a part")
+
+    for fmt in (None, dict(parts={}, edges={1010})):
+        assert Turn(_Chars(), fmt, Prompt()).feed(_s("ok"), final=True) == [("content", "o"), ("content", "k")]
 
 
 def test_a_chat_reply_starts_inside_the_part_its_prompt_opened(srv):
@@ -830,3 +850,34 @@ def test_a_chat_prompt_is_checkpointed_where_a_replaceable_last_message_starts(s
         assert call(base, "/v1/chat/completions", dict(messages=head + [dict(role=last, content="now")], max_tokens=1))[0] == 200
     k = len(s.tok.chat(head)) - len("<|assistant|>")
     assert got == [k, k, None]
+
+
+def test_long_prefill_token_threshold_cli_wiring_and_validation(monkeypatch):
+    """--long-prefill-token-threshold reaches Config on --ref and --pack, and invalid values fail closed before load."""
+    from goethe_engine import api, registry
+    from goethe_engine.errors import InvalidParameter
+    e, _, _ = serve.build(serve.parser().parse_args(["--ref", "--max-num-batched-tokens", "64", "--long-prefill-token-threshold", "16"]))
+    assert (e.cfg.max_num_batched_tokens, e.cfg.long_prefill_token_threshold) == (64, 16)
+    for v in ("0", "-3", "x"):
+        with pytest.raises(SystemExit):
+            serve.parser().parse_args(["--ref", "--long-prefill-token-threshold", v])
+    got = {}
+
+    def opened(pack, weights, **kw):
+        got.update(kw)
+        raise SystemExit("opened")
+
+    monkeypatch.setattr(api, "Model", opened)
+    monkeypatch.setattr(registry, "pack_type", lambda p: "decoder")
+    with pytest.raises(SystemExit, match="opened"):
+        serve.build(serve.parser().parse_args(["--pack", "p", "--weights", "w", "--long-prefill-token-threshold", "128"]))
+    assert got["config"]["long_prefill_token_threshold"] == 128
+    got.clear()
+    for a in (["--ref", "--max-num-batched-tokens", "32", "--long-prefill-token-threshold", "64"],
+              ["--pack", "p", "--weights", "w", "--long-prefill-token-threshold", "4096"]):
+        with pytest.raises(InvalidParameter, match="exceeds --max-num-batched-tokens") as exc:
+            serve.build(serve.parser().parse_args(a))
+        assert (exc.value.code, exc.value.param) == ("invalid_parameter", "long_prefill_token_threshold")
+    with pytest.raises(SystemExit, match="^goethe-engine: REFUSED: --long-prefill-token-threshold 4096 exceeds"):
+        serve.main(["--pack", "p", "--weights", "w", "--long-prefill-token-threshold", "4096"])
+    assert not got, "refused before the pack opens"

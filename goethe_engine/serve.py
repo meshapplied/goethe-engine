@@ -577,8 +577,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError(400, "earlier tool calls are not supported: this model's chat template leaves them out of the prompt",
                                    code="unsupported_parameter", param="messages")
                 kw = chat_options(body, tok)
-                ids = tok.chat(ms, **kw)
-                return ids, None if ms[-1]["role"] == "tool" else tok.last_start(ms, ids, **kw)   # a tool result stays in the next turn
+                return tok.chat_prompt(ms, checkpoint=ms[-1]["role"] != "tool", **kw)   # a tool result stays in the next turn
             k = next((k for k in CHAT_ONLY if body.get(k) is not None), None)
             if k:
                 raise ApiError(400, f"{k} is a chat parameter: use /v1/chat/completions", code="unsupported_parameter", param=k)
@@ -638,9 +637,10 @@ class Handler(BaseHTTPRequestHandler):
                     last = now
                 if o.index in closed:
                     continue
-                c = chs.setdefault(o.index, Choice(s.tok, stops, dict(s.tok.turn, tools=body.get("tools")) if chat and s.tok.turn else None,
-                                                    body.get("parallel_tool_calls") is False, prompt, body.get("include_stop_str_in_output") is True,
-                                                    params.min_tokens, chat and forced_calls(body) is not None))
+                if (c := chs.get(o.index)) is None:
+                    c = chs[o.index] = Choice(s.tok, stops, dict(s.tok.turn, tools=body.get("tools")) if chat and s.tok.turn else None,
+                                              body.get("parallel_tool_calls") is False, prompt, body.get("include_stop_str_in_output") is True,
+                                              params.min_tokens, chat and forced_calls(body) is not None)
                 parts = c.feed(o.token_ids, final=o.finished, lps=o.logprobs)
                 if o.finished and not c.finish:
                     c.finish = "length" if o.finish_reason == "length" else "tool_calls" if c.calls else "stop"
@@ -1046,6 +1046,10 @@ def build(args):
     if pool is not None and not (args.context_length and pool >= args.context_length):
         raise InvalidParameter(f"--kv-pool-tokens {pool} needs a --context-length of at most {pool}: the pool holds one request at the served context",
                                "kv_pool_tokens")
+    budget = args.max_num_batched_tokens if args.max_num_batched_tokens is not None else Config.max_num_batched_tokens
+    if args.long_prefill_token_threshold is not None and args.long_prefill_token_threshold > budget:
+        raise InvalidParameter(f"--long-prefill-token-threshold {args.long_prefill_token_threshold} exceeds --max-num-batched-tokens {budget}",
+                               "long_prefill_token_threshold")
     if args.ref and args.ref_type == "encoder-decoder":
         from .seq2seq import RefSeq2Seq, RefSeq2SeqBackend
         tok, ctx = ByteTokenizer(), args.context_length or 64
@@ -1075,8 +1079,10 @@ def build(args):
         mo = api.Model([args.pack] + list(args.overlay or []), args.weights if media else args.weights[0],
                        drafter=args.weights[1] if len(args.weights) > 1 and not media else None,
                        device=args.device, store=args.store, B=args.max_running_requests or 8, numerics=args.numerics, act=args.act, index=args.index,
-                       kv=args.kv, pool_tokens=pool, config=dict(max_num_seqs=args.max_running_requests, max_model_len=args.context_length, max_num_batched_tokens=args.max_num_batched_tokens,
-                                               kv_dtype=None if args.kv == "auto" else args.kv))
+                       kv=args.kv, pool_tokens=pool, config=dict(max_num_seqs=args.max_running_requests, max_model_len=args.context_length,
+                                                                 max_num_batched_tokens=args.max_num_batched_tokens,
+                                                                 long_prefill_token_threshold=args.long_prefill_token_threshold,
+                                                                 kv_dtype=None if args.kv == "auto" else args.kv))
         if mo.type == "media":                   # the library tokenizes; the text model GGUF carries the template and the pieces
             return mo.runner, None, args.context_length or mo.backend.bucket["maxctx"]
         tdir = args.tokenizer or os.path.dirname(os.path.abspath(args.weights[0]))
@@ -1089,6 +1095,7 @@ def build(args):
         return mo.runner, tok, ctx
     seqs = min(args.max_running_requests or be.max_seqs, be.max_seqs)
     eng = registry.runner(be, Config(max_num_seqs=seqs, max_model_len=ctx, kv_dtype="f16" if args.kv == "auto" else args.kv, prefix_cache=getattr(be, "prefix_cache", True),
+                                     long_prefill_token_threshold=args.long_prefill_token_threshold,
                                      **({"max_num_batched_tokens": args.max_num_batched_tokens} if args.max_num_batched_tokens is not None else {})),
                  eos_ids=tok.eos_ids)
     return eng, tok, ctx
@@ -1108,6 +1115,8 @@ def parser():
     ap.add_argument("--context-length", type=int)
     ap.add_argument("--max-running-requests", type=int)
     ap.add_argument("--max-num-batched-tokens", type=positive, help="tokens one engine step runs at most (prefill chunks and decodes; default 2048)")
+    ap.add_argument("--long-prefill-token-threshold", type=positive,
+                    help="cap one long prompt's prefill chunk per step so decodes and short prompts share the step (default: uncapped)")
     ap.add_argument("--served-model-name")
     ap.add_argument("--api-key", default=os.environ.get("GOETHE_ENGINE_API_KEY"))
     ap.add_argument("--pack", metavar="FILE", help="signed kernel pack (.gcpack, signature in FILE.sig)")
