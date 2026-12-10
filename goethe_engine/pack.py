@@ -1479,6 +1479,7 @@ what each variant downloads and whether the visible device runs it (runs null wi
     ap.add_argument("--weights", nargs="+", help="check: the target model, then its drafter (a pack with speculative pairs; omitted: the files the pack's drafter names in the target's folder)")
     ap.add_argument("--cells", action=argparse.BooleanOptionalAction, default=False, help="check: also measure the cells (ttft, decode, prefix, spec); beside this engine's passing record of the pack: the cells only; default --no-cells: the proofs only")
     ap.add_argument("--cell-buckets", nargs="+", help="check --cells beside a passing record: only these target buckets' cells run (a pair's: its target's id); the record keeps the other cells it has")
+    ap.add_argument("--prior", help="check: a prior passing PACK.check.json whose unchanged buckets carry their proofs (default: existing FILE.check.json)")
     ap.add_argument("file")
     ap.add_argument("--sig")
     ap.add_argument("--store", help="pack 4 blob store directory (default $GOETHE_BLOB_STORE)")
@@ -1548,7 +1549,8 @@ def main(a):
                 rec[a] = dict(r, engine=__version__)
                 _atomic(o.file + ".check.json", [(json.dumps(dict(manifest_sha256=hashlib.sha256(raw).hexdigest(), arches=rec), indent=1, sort_keys=True) + "\n").encode()])
                 return r
-            r = put(check(o.file, w[0], d, sku=o.sku, cells=o.cells, proofs=old, only=o.cell_buckets, save=put))
+            prior = None if old else (o.prior or (o.file + ".check.json" if os.path.lexists(o.file + ".check.json") else None))
+            r = put(check(o.file, w[0], d, sku=o.sku, cells=o.cells, proofs=old, only=o.cell_buckets, save=put, prior=prior))
             print(json.dumps(r))
             sys.exit(1 if r["failures"] else 0)
         if o.cmd == "sign":
