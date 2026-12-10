@@ -1,6 +1,6 @@
 #!/bin/sh
 # A CPU-only minimal host: the package installed with its one dependency (numpy), no torch, no transformers. The pack and index tooling
-# must import and run: --help, --version, and `pack verify` on a toy pack (refused when its key is not pinned, ok when signatures are off).
+# must import and run: --help, --version, and `pack verify` on a toy pack (refused when its key is not pinned, ok when its key is pinned).
 # Then the same venv plus only the [serve] extra (still no torch) answers a chat request on the toy pack: a chat template needs jinja2.
 set -eu
 root=$(git rev-parse --show-toplevel)
@@ -27,22 +27,35 @@ WORK="$work" PYTHONPATH="$root/tests" "$py" -c "
 import os
 from toypack import Key, toy_pack
 w = os.environ['WORK']
-toy_pack(w + '/pack', Key(w), w + '/libgck.so')"
+k = Key(w)
+toy_pack(w + '/pack', k, w + '/libgck.so')
+open(w + '/kid', 'w').write(k.kid)"
 pack="$work/pack/toy.gcpack"
 set +e
 "$ge" pack verify "$pack" 2>"$work/err"; rc=$?
 set -e
 [ "$rc" = 1 ] && grep -q REFUSED "$work/err" && ! grep -q Traceback "$work/err" || { echo "unpinned key not refused cleanly (exit $rc)"; cat "$work/err"; exit 1; }
-GOETHE_ENGINE_ALLOW_UNSIGNED=1 "$ge" pack verify "$pack" 2>/dev/null | grep -q '"ok": true'
-GOETHE_ENGINE_ALLOW_UNSIGNED=1 "$ge" pack show "$pack" >/dev/null 2>&1
+WORK="$work" "$py" -c "
+import contextlib, io, json, os
+from goethe_engine import pack as P, sign
+w = os.environ['WORK']
+sign.TRUSTED_KEY_IDS = (open(w + '/kid').read(),)
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    P.main(['verify', w + '/pack/toy.gcpack'])
+assert json.loads(buf.getvalue())['ok'] is True
+with contextlib.redirect_stdout(io.StringIO()):
+    P.main(['show', w + '/pack/toy.gcpack'])"
 add "$root[serve]"
-GOETHE_ENGINE_ALLOW_UNSIGNED=1 HF_HUB_OFFLINE=1 WORK="$work" PYTHONPATH="$root/tests" "$py" -c "
+HF_HUB_OFFLINE=1 WORK="$work" PYTHONPATH="$root/tests" "$py" -c "
 import json, os, threading, urllib.request
 from tokenizers import Tokenizer, models
 from toypack import Key, toy_pack
-from goethe_engine import pack as P, serve
+from goethe_engine import pack as P, serve, sign
 w = os.environ['WORK']
-pack, wts, _ = toy_pack(w + '/chat', Key(w), w + '/libgck.so')
+k = Key(w)
+sign.TRUSTED_KEY_IDS = (k.kid,)
+pack, wts, _ = toy_pack(w + '/chat', k, w + '/libgck.so')
 os.makedirs(w + '/tok')
 Tokenizer(models.WordLevel({f't{i}': i for i in range(53)}, unk_token='t0')).save(w + '/tok/tokenizer.json')
 json.dump(dict(tokenizer_class='PreTrainedTokenizerFast', unk_token='t0', chat_template='{% for m in messages %}{{ m.content }}{% endfor %}'),
