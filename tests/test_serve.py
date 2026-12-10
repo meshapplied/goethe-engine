@@ -830,3 +830,136 @@ def test_a_chat_prompt_is_checkpointed_where_a_replaceable_last_message_starts(s
         assert call(base, "/v1/chat/completions", dict(messages=head + [dict(role=last, content="now")], max_tokens=1))[0] == 200
     k = len(s.tok.chat(head)) - len("<|assistant|>")
     assert got == [k, k, None]
+
+
+def test_max_waiting_requests_rejects_excess_with_429_and_recovers():
+    """--max-waiting-requests caps active requests at running + waiting, rejects excess with 429 server_overloaded while keeping
+    /health, /metrics and /v1/models at 200, and recovers once slots clear without leaking the counter."""
+    args = serve.parser().parse_args(["--ref", "--port", "0", "--max-running-requests", "1", "--max-waiting-requests", "1",
+                                      "--context-length", "64"])
+    httpd, s = serve.make_server(args)
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    gate = threading.Event()
+    real_step = s.engine.step
+    s.engine.step = lambda: (gate.wait(5), real_step())[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        res = [None, None]
+
+        def go(i):
+            res[i] = call(base, "/v1/completions", dict(prompt="hi", max_tokens=2, temperature=0), key=None)
+
+        ts = [threading.Thread(target=go, args=(i,)) for i in range(2)]
+        for t in ts:
+            t.start()
+        deadline = time.monotonic() + 5
+        while len(s.pending) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(s.pending) == 2
+
+        for _ in range(2):
+            st, j = call(base, "/v1/completions", dict(prompt="hi", max_tokens=2, temperature=0), key=None)
+            assert st == 429 and j["error"]["code"] == "server_overloaded", (st, j)
+        assert call(base, "/health", key=None)[0] == 200
+        assert call(base, "/v1/models", key=None)[0] == 200
+        assert call(base, "/metrics", key=None, raw=True)[0] == 200
+
+        gate.set()
+        for t in ts:
+            t.join(timeout=10)
+        assert [r[0] for r in res] == [200, 200], res
+        assert not s.pending
+        assert call(base, "/v1/completions", dict(prompt="hi", max_tokens=2, temperature=0), key=None)[0] == 200
+    finally:
+        gate.set()
+        httpd.shutdown()
+        s.stop = True
+
+
+def test_request_timeout_cancels_and_returns_504_and_ends_streams():
+    """--request-timeout bounds total request wait/wall time: cancels the request in the engine, returns HTTP 504 timeout before
+    streaming starts, and terminates an already-started SSE stream cleanly with a timeout error event."""
+    args = serve.parser().parse_args(["--ref", "--port", "0", "--max-running-requests", "2", "--request-timeout", "0.4",
+                                      "--context-length", "64"])
+    httpd, s = serve.make_server(args)
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    real_step = s.engine.step
+    gate = threading.Event()
+    mode = {"n": 0, "allow": 0}
+
+    def stepped():
+        if mode["n"] >= mode["allow"]:
+            gate.wait(5)
+        mode["n"] += 1
+        return real_step()
+
+    s.engine.step = stepped
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        # 1. Non-streaming stall -> HTTP 504 + engine abort
+        st, j = call(base, "/v1/completions", dict(prompt="hi", max_tokens=4, temperature=0), key=None)
+        assert st == 504 and j["error"]["code"] == "timeout", (st, j)
+        gate.set()
+        for _ in range(100):
+            if not s.engine.has_work() and not s.pending:
+                break
+            time.sleep(0.02)
+        assert not s.engine.has_work() and not s.pending and s.engine.metrics()["aborted"] >= 1
+
+        # 2. Streaming stall before first token -> HTTP 504
+        gate.clear()
+        mode["n"], mode["allow"] = 0, 0
+        st, j = call(base, "/v1/completions", dict(prompt="hi", max_tokens=4, temperature=0, stream=True), key=None)
+        assert st == 504 and j["error"]["code"] == "timeout", (st, j)
+        gate.set()
+        for _ in range(100):
+            if not s.engine.has_work() and not s.pending:
+                break
+            time.sleep(0.02)
+        assert not s.engine.has_work() and not s.pending
+
+        # 3. Streaming stall after first token -> SSE error event + [DONE], no hang
+        gate.clear()
+        mode["n"], mode["allow"] = 0, 1
+        st, raw = call(base, "/v1/completions", dict(prompt="hi", max_tokens=10, temperature=0, stream=True), key=None, raw=True)
+        evs = [ln[6:] for ln in raw.decode().split("\n\n") if ln.startswith("data: ")]
+        assert st == 200 and evs[-1] == "[DONE]", (st, evs)
+        parsed = [json.loads(e) for e in evs[:-1]]
+        assert any("choices" in e for e in parsed) and parsed[-1]["error"]["code"] == "timeout", parsed
+        gate.set()
+        for _ in range(100):
+            if not s.engine.has_work() and not s.pending:
+                break
+            time.sleep(0.02)
+        assert not s.engine.has_work() and not s.pending
+
+        # 4. Subsequent normal request succeeds (slots/KV freed)
+        mode["allow"] = 100
+        st, j = call(base, "/v1/completions", dict(prompt="hi", max_tokens=1, temperature=0), key=None)
+        assert st == 200 and j["usage"]["completion_tokens"] == 1
+    finally:
+        gate.set()
+        httpd.shutdown()
+        s.stop = True
+
+
+def test_bounded_admission_and_timeout_argument_validation():
+    """--max-waiting-requests and --request-timeout fail closed on non-positive, non-finite or non-numeric values in CLI and Server."""
+    from goethe_engine.errors import InvalidParameter
+    for flag, bad in (("--max-waiting-requests", ("0", "-1", "1.5", "abc")),
+                      ("--request-timeout", ("0", "-1", "-0.1", "nan", "inf", "-inf", "abc"))):
+        for v in bad:
+            with pytest.raises(SystemExit):
+                serve.parser().parse_args(["--ref", flag, v])
+    a = serve.parser().parse_args(["--ref", "--max-waiting-requests", "3", "--request-timeout", "2.5"])
+    assert a.max_waiting_requests == 3 and a.request_timeout == 2.5
+    dummy = object()
+    for bad in (0, -1, True, 1.5, "2"):
+        with pytest.raises(InvalidParameter) as e:
+            serve.Server(dummy, None, "m", 64, max_waiting_requests=bad)
+        assert e.value.param == "max_waiting_requests"
+    for bad in (0, -1.0, float("nan"), float("inf"), float("-inf"), True, "1"):
+        with pytest.raises(InvalidParameter) as e:
+            serve.Server(dummy, None, "m", 64, request_timeout=bad)
+        assert e.value.param == "request_timeout"
+
