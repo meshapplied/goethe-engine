@@ -279,8 +279,8 @@ class GcBackend:
         seqs: the concurrency the caller pins (its max_num_seqs; None: the pair's lanes). pool_tokens: the KV pool pinned in tokens (serve
         --kv-pool-tokens) instead of the largest that fits; refused where it does not fit (pack.fit). index: a directory with a signed pack index
         (index.json, index.sig). A pair's spec cell (pack check's record beside the pack, else the index entry of this manifest and arch)
-        opens its target alone instead where it measured the pair slower at that concurrency, and turns its rounds off per step where it
-        measured them slower; cells=False reads none (pack check's own handles)."""
+        opens its target alone instead where it measured the pair slower at every count up to that concurrency, else the pair, whose
+        rounds turn off per step where it measured them slower; cells=False reads none (pack check's own handles)."""
         if B is None:
             B = 1 if drafter_weights is not None else 8
         self.h = self.stage = None
@@ -368,12 +368,12 @@ class GcBackend:
                     n = min(seqs or P.lanes(t), P.lanes(t))   # the concurrency served: the caller's pin, else the pair's lanes
                     try:
                         cell = self.spec_cell(t)
-                        alone = bucket is None and n in rounds_off(cell, n)
+                        alone = bucket is None and rounds_off(cell, n) == frozenset(range(1, n + 1))   # the pair slower at every count served
                     except (ValueError, KeyError, TypeError, AttributeError, OSError, P.PackError, I.IndexError_) as e:
                         self._say(f"the spec cell of {t['id']} is ignored: {e}")
                         cell, alone = None, False
                     if alone:   # its decode without rounds is proved equal to its target alone's, which then serves the n sequences
-                        self.spec, self.spec_note = False, f"speculative pair {name} off: pack check measured it faster without rounds at {n} sequences; its target alone serves them"
+                        self.spec, self.spec_note = False, f"speculative pair {name} off: pack check measured it faster without rounds at every count up to {n} sequences; its target alone serves them"
                         B, want = n, P.wanted(*req, single=n == 1)
                         break
                     self.spec_name = name

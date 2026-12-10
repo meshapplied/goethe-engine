@@ -22,7 +22,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import replace
 
-from . import __version__, pack as P, structure
+from . import __version__, pack as P, sign, structure
 
 TEMPLATE_KEYS = ("suffix", "plan")      # bucket template fields the builder turns into id, files and plan
 
@@ -171,7 +171,169 @@ def tol_lane(alone, got):
     return sum(kl) / len(kl) if kl else math.inf
 
 
-def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS, cells=False):
+@contextmanager
+def stage(name):
+    """pack check's wall seconds of one stage on stderr (an open, a handle's proofs, a cell): a check stopped at its cap names where its
+    time went, and the next is sized from these. O(1)."""
+    t = time.perf_counter()
+    try:
+        yield
+    finally:
+        print(f"goethe-engine: pack check stage {name}: {time.perf_counter() - t:.1f} s", file=sys.stderr, flush=True)
+
+
+def _bucket_companions(m, b, specs):
+    """Buckets opened beside b: drafter buckets for a pair, else same-variant ladder and prefill buckets. O(buckets + spec)."""
+    by = {x["id"]: x for x in m["buckets"]}
+    if specs:
+        return [by[s["drafter"]] for s in specs if s.get("drafter") in by]
+    if b.get("role") != "target":
+        return []
+    vid = b.get("variant")
+    lad = [x for x in P.ladder(m, b) if x["id"] != b["id"] and x.get("variant") == vid]
+    pf = P.prefill(m, b)
+    if pf and pf["id"] != b["id"] and pf.get("variant") == vid and pf not in lad:
+        lad.append(pf)
+    return lad
+
+
+def bucket_proof_key(m, bid, engine=__version__):
+    """Deterministic sha256 digest of bucket bid's proof inputs: bucket files' sha256s, manifest bucket entry, engine version, arch,
+    companions (ladder/prefill or drafter buckets), and pair spec entries if paired. O(buckets + spec) time, O(buckets) space."""
+    by = {x["id"]: x for x in m["buckets"]}
+    b = by[bid]
+    specs = sorted(
+        (s for s in m.get("spec", []) if s.get("target") == bid),
+        key=lambda s: (s.get("name") or "", s.get("drafter") or "", json.dumps(s, sort_keys=True)),
+    )
+    comps = _bucket_companions(m, b, specs)
+    vmap = m.get("variants") or {}
+    variants = {vid: vmap[vid] for vid in sorted({x.get("variant") for x in [b, *comps] if x.get("variant") in vmap})}
+    payload = dict(
+        schema="gc-bucket-proof-key-1",
+        engine=engine,
+        abi=m.get("abi"),
+        runtime=m.get("runtime"),
+        arch=b["requires"]["arch"],
+        bucket=b,
+        files=b.get("files", {}),
+        companions=comps,
+        spec=specs,
+        variants=variants,
+    )
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _prior_arch(prior, arch, engine=__version__, trusted=None):
+    """Passing prior arch record for arch and engine from a CHECK_JSON path (verified if PATH.sig exists) or dict; None on any mismatch. O(bytes)."""
+    if prior is None:
+        return None
+    if isinstance(prior, (str, os.PathLike)):
+        p = os.fspath(prior)
+        try:
+            raw = P.read_capped(p)
+            if os.path.lexists(p + ".sig"):
+                sign.verify(raw, P.read_capped(p + ".sig", sign.MAX_SIG), trusted=trusted)
+            doc = json.loads(raw)
+        except (OSError, ValueError, P.PackError, sign.SignatureError):
+            return None
+    elif isinstance(prior, dict):
+        doc = prior
+    else:
+        return None
+    if not isinstance(doc, dict):
+        return None
+    if "arches" in doc:
+        arches = doc.get("arches")
+        rec = arches.get(arch) if isinstance(arches, dict) else None
+    else:
+        rec = doc if doc.get("arch") == arch else None
+    if not isinstance(rec, dict) or rec.get("engine") != engine:
+        return None
+    if not (isinstance(rec.get("failures"), list) and len(rec["failures"]) == 0):
+        return None
+    if not (isinstance(rec.get("bucket_proof_keys"), dict) and isinstance(rec.get("targets"), list) and isinstance(rec.get("pairs"), list)):
+        return None
+    if "proved" in rec and not isinstance(rec["proved"], dict):
+        return None
+    return rec
+
+
+def _carryable(prior_rec, m, arch, engine=__version__):
+    """{bid: proof_key} of target buckets in m on arch with an exact valid bucket_proof_key match in prior_rec. O(buckets x spec)."""
+    if not prior_rec:
+        return {}
+    pkeys = prior_rec["bucket_proof_keys"]
+    proved = prior_rec.get("proved") or {}
+    checked = set(prior_rec["targets"]) | set(prior_rec["pairs"])
+    out = {}
+    for b in m["buckets"]:
+        bid = b["id"]
+        if b.get("role") != "target" or (b.get("requires") or {}).get("arch") != arch or bid not in checked:
+            continue
+        pk = pkeys.get(bid)
+        if not (isinstance(pk, str) and P.HEX.match(pk)):
+            continue
+        req = {x for x in b.get("invariant_over", ()) if x in P.INVARIANT_OVER}
+        if req and not (isinstance(proved.get(bid), list) and req <= set(proved[bid])):
+            continue
+        sc = b.get("spec_caps") or {}
+        ck = sc.get("checkpoints", "none")
+        if sc.get("max_beam", 1) > 1 or ck == "block" or (ck == "turn" and "restore" not in (proved.get(bid) or ())):
+            continue
+        if b.get("batch") and P.lanes(b) > 1 and P.wanted("tolerance", single=False)(b) and bid not in (prior_rec.get("tol") or {}):
+            continue
+        cur = bucket_proof_key(m, bid, engine=engine)
+        if pk == cur:
+            out[bid] = cur
+    return out
+
+
+def _ref_candidates(m, sku, numerics):
+    """Target-alone B=1 bucket ids open_ctx can pick on sku at numerics (one per maxctx, largest first). O(buckets)."""
+    want, out = P.wanted(numerics, single=True), []
+    for cx in sorted({b["maxctx"] for b in m["buckets"] if b["role"] == "target" and b["sku"] == sku}, reverse=True):
+        try:
+            b = P.single_stream(m, sku=sku, ctx=cx, want=want) or P.select(m, sku=sku, B=2, ctx=cx, want=want)
+            bid = P.with_prefill(m, b, sku=sku, ctx=cx, want=want)["id"]
+            if bid not in out:
+                out.append(bid)
+        except P.PackError:
+            continue
+    return out
+
+
+def _prepare_carry(pack, weights, drafter, trusted, sku, prior):
+    """Verify pack signature, weights and carried buckets' blobs, returning {keys, rec, m, sku, arch} or None. O(blobs + buckets x spec)."""
+    if prior is None:
+        return None
+    from .api import files as api_files
+    st = P.stage(pack, trusted=trusted, defer=True)
+    try:
+        m0 = st.manifest
+        wfiles = api_files(weights)
+        dfiles = api_files(drafter) if drafter else None
+        mv = P.restrict(P.for_variant(m0, P.pick_variant(m0, wfiles), P.pick_variant(m0, dfiles, "drafter") if dfiles else None))
+        sk = sku or P.pick_sku(mv, P.device())
+        P.need(any(b["sku"] == sk for b in mv["buckets"]), f"sku {sk} is not in this pack")
+        arch = next(b["requires"]["arch"] for b in mv["buckets"] if b["sku"] == sk)
+        P.check_weights(mv, wfiles, dfiles)
+        rec = _prior_arch(prior, arch, __version__, trusted=trusted)
+        keys = _carryable(rec, m0, arch, __version__)
+        if keys:
+            by = {x["id"]: x for x in m0["buckets"]}
+            need_bs = []
+            for bid in keys:
+                b = by[bid]
+                specs = [s for s in m0.get("spec", []) if s.get("target") == bid]
+                need_bs += [b, *_bucket_companions(m0, b, specs)]
+            st.ensure(need_bs)   # fail closed: verify carried buckets' container/store blob hashes before skipping device proofs
+        return dict(keys=keys, rec=rec, m=mv, m0=m0, sku=sk, arch=arch) if keys else None
+    finally:
+        st.close()
+
+
+def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS, cells=False, proofs=None, only=None, save=None, prior=None):
     """{arch, pairs, targets, failures, proved, cells} on this device, each a claim the pack makes proved by running it. Any pack (drafter None: one
     without pairs): its target alone runs on a runtime that serves at least each batch bucket's lanes (max_seqs), and at invariant numerics
     a concurrent seeded batch of a bucket's lanes samples what each sequence alone samples and a prompt continues the same whole and
@@ -209,11 +371,17 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
     that bucket (batch: the batch above; chunk: a prefill in 16-token chunks, split before its last token and split at its last block boundary each continues as the target alone's whole one; restore: the
     restored-turn proof, for a target alone through its prefix cache; chained_rounds: the pair's seed check), and a declared max_beam
     above 1, checkpoints block, or checkpoints turn without a restore proof fails (no engine path exercises them); proved lists per
-    bucket the values whose proof passed. O(pairs x (seeds x n + draws) + lanes x (n + TTFT_REPS)) steps. An encoder-decoder pack:
-    _check_transcribe."""
-    from .registry import pack_type
+    bucket the values whose proof passed. proofs: this device's passing record of this pack and engine (pack check without cells): only
+    the cells run, on the handles it checked (only: of those target buckets, by id; a pair's target is its bucket), the result is that
+    record with them, each bucket's cell in place of its own and every other cell it has kept, and save(record) gets that record after
+    each handle's cells (a check stopped at its cap keeps every finished cell). prior: a prior passing check record (path or dict) whose
+    unchanged buckets (matching bucket_proof_key, engine, arch, no prior failures) carry their proofs without re-running them. O(pairs x
+    (seeds x n + draws) + lanes x (n + TTFT_REPS)) steps. An encoder-decoder pack: _check_transcribe."""
+    from .registry import _manifest, pack_type
+    carry = None if proofs else _prepare_carry(pack, weights, drafter, trusted, sku, prior)
+    m_full = carry["m0"] if carry else _manifest(pack)
     with handles(pack, weights, trusted, sku) as model:
-        return _check_transcribe(model, n) if pack_type(pack) == "encoder-decoder" else _check(model, drafter, n, draws, cells)
+        return _check_transcribe(model, n, carry, m_full) if pack_type(pack) == "encoder-decoder" else _check(model, drafter, n, draws, cells, proofs and dict(proofs, m=m_full), only, save, carry, m_full)
 
 
 @contextmanager
@@ -232,8 +400,9 @@ def handles(pack, weights, trusted, sku):
         if not held or held[0][0] != (d, numerics, B, bucket, spec):
             drop()
             opens.append(("pair" if d else "alone", numerics, B) + ((bucket,) if bucket else ()) + ((spec,) if spec else ()))
-            held.append(((d, numerics, B, bucket, spec), Model(pack, weights, drafter=d, B=B, numerics=numerics, trusted=trusted, sku=sku, cells=False,
-                                                               **({"bucket": bucket} if bucket else {}), **({"spec": spec} if spec else {}))))   # a recorded cell never steers a proof
+            with stage(f"open {opens[-1]}"):
+                held.append(((d, numerics, B, bucket, spec), Model(pack, weights, drafter=d, B=B, numerics=numerics, trusted=trusted, sku=sku, cells=False,
+                                                                   **({"bucket": bucket} if bucket else {}), **({"spec": spec} if spec else {}))))   # a recorded cell never steers a proof
         mo = held[0][1].with_config(cfg or None)
         try:
             yield mo
@@ -247,14 +416,16 @@ def handles(pack, weights, trusted, sku):
         print(f"goethe-engine: pack check opened the pack {len(opens)} times: {opens}", file=sys.stderr, flush=True)
 
 
-def _check_transcribe(model, n):
+def _check_transcribe(model, n, carry=None, m_full=None):
     """An encoder-decoder pack, at each numerics it opens: a transcription of fixed frames sampled on the device, greedy and at temperature
     1 with each seed, equals the same request sampled by the engine's host sampler over the handle's logits (sampling.py, the contract
     gc.h names). A passing record lists its buckets as sampled, and serve accepts a transcription temperature only on those.
     O(numerics x seeds x n) steps."""
     import numpy as np
     from .sampling import SamplingParams
-    targets, failures, arch, bs = [], [], None, ()
+    targets, failures, arch, bs, carried = [], [], carry["arch"] if carry else None, (), set()
+    m_ref = m_full or (carry["m"] if carry else None)
+    c_targets = (set(carry["rec"]["targets"]) & set(carry["keys"]) & set(carry["rec"].get("sampled") or ())) if carry else set()
     def run(mo, frames, seed):
         r, out = mo.runner, []
         r.add_request(0, [1, 2], SamplingParams(max_tokens=n, temperature=1.0 if seed else 0.0, seed=seed), frames=frames)
@@ -267,9 +438,18 @@ def _check_transcribe(model, n):
     for numerics in ("invariant", "tolerance"):
         if bs and all(P.wanted("tolerance", single=s)(x) == P.wanted("invariant", single=s)(x) for x in bs for s in (False, True)):
             break   # tolerance admits exactly the buckets invariant does
+        if carry:
+            bs = carry["m"]["buckets"]
+            cands = _ref_candidates(carry["m"], carry["sku"], numerics)
+            if cands and cands[0] in c_targets:
+                if cands[0] not in targets:
+                    targets.append(cands[0])
+                carried.add(cands[0])
+                continue
         try:
             with model(None, numerics) as mo:
                 be, bid, bs = mo.backend, mo.backend.bucket["id"], mo.backend.m["buckets"]
+                m_ref = m_ref or mo.backend.m
                 if bid in targets:
                     continue
                 arch = mo.backend.bucket["requires"]["arch"]
@@ -292,7 +472,9 @@ def _check_transcribe(model, n):
         except P.PackError:
             continue
     P.need(targets, "this device serves none of the pack's buckets: nothing to check")
-    return dict(arch=arch, pairs=[], targets=targets, failures=failures, proved={}, **({} if failures else {"sampled": targets}))
+    bkeys = {bid: bucket_proof_key(m_ref, bid) for bid in sorted(set(targets))} if m_ref else {}
+    return dict(arch=arch, pairs=[], targets=targets, failures=failures, proved={}, engine=__version__,
+                bucket_proof_keys=bkeys, carried_buckets=sorted(carried), **({} if failures else {"sampled": targets}))
 
 
 EDITS = (dict(logit_bias=((5, 3.0),), repetition_penalty=1.3, logprobs=3),   # the device-edits proof's requests (temperature, seed and
@@ -302,10 +484,29 @@ EDITS = (dict(logit_bias=((5, 3.0),), repetition_penalty=1.3, logprobs=3),   # t
 EDIT_TOL = 1e-3   # logprobs on a device (float32 log-softmax) against the host's float64 ones
 
 
-def _check(model, drafter, n, draws, cells):
-    pairs, targets, failures, arch, chi2, ttft, decode, prefix, spec, tol = [], [], [], None, {}, {}, {}, {}, {}, {}
+def _check(model, drafter, n, draws, cells, old=None, only=None, save=None, carry=None, m_full=None):
+    pairs, targets, failures, arch, chi2, ttft, decode, prefix, spec, tol = [], [], [], carry["arch"] if carry else None, {}, {}, {}, {}, {}, {}
     done = set()   # (target bucket id, spec entry name) of every pair whose rounds ran
     proof, chunked, by = {}, {}, {}   # bucket id -> {invariant_over value: passed}; -> (prompt, {split: its continuation}); -> bucket
+    carried = set()
+    m_ref = m_full or (old["m"] if old else carry["m"] if carry else None)
+    c_rec = carry["rec"] if carry else None
+    c_keys = carry["keys"] if carry else {}
+    c_targets = set(c_rec["targets"]) & set(c_keys) if c_rec else set()
+    c_pairs = set(c_rec["pairs"]) & set(c_keys) if c_rec else set()
+    def adopt(bid, is_pair=False):   # carry a verified bucket verdict from c_rec into targets/pairs, proved and chi2
+        carried.add(bid)
+        if is_pair:
+            if bid not in pairs:
+                pairs.append(bid)
+            if bid in (c_rec.get("chi2") or {}):
+                chi2[bid] = c_rec["chi2"][bid]
+        elif bid not in targets:
+            targets.append(bid)
+        if bid in (c_rec.get("proved") or {}):
+            proof[bid] = {x: True for x in c_rec["proved"][bid]}
+        if bid in (c_rec.get("tol") or {}):
+            tol[bid] = c_rec["tol"][bid]
     def runs(mo, prompt, seeds=SEEDS, accept=None):
         return [batch_run(mo, [(prompt, s)], 1.0 if s else 0.0, accept=accept)[0] for s in seeds]
     def batch_items(vocab, nb):
@@ -460,18 +661,53 @@ def _check(model, drafter, n, draws, cells):
     def rounds(mo, bid, lanes):   # a pair handle that serves exact acceptance: its decode without rounds, greedy and each seed, compared
         off = mo.with_config(dict(spec_off=frozenset(range(1, lanes + 1))))   # with the target alone's below; with cells its spec cell
         try:   # too: greedy decode tok/s at each batch size b (powers of two up to lanes, and lanes) with its rounds and without them
-            plain[bid] = runs(off, list(range(1, 9)), (None,) + SEEDS)
+            if not old and bid not in c_pairs:   # old or carried: its proof passed in the record the cells join
+                plain[bid] = runs(off, list(range(1, 9)), (None,) + SEEDS)
             if not cells:
                 return
             bs, on = sorted({1 << i for i in range(lanes.bit_length()) if 1 << i < lanes} | {lanes}), mo.with_config(dict(spec_off=frozenset()))
-            r = [(rate(on, k), rate(off, k)) for k in bs]
+            with stage(f"spec cell {bid}"):
+                r = [(rate(on, k), rate(off, k)) for k in bs]
         except RuntimeError as e:
             failures.append(f"{bid}: a decode with or without speculative rounds fails: {e}")
             return
         spec[bid] = dict(b=bs, on_tok_s=[round(x, 1) for x, _ in r], off_tok_s=[round(y, 1) for _, y in r])
         if lanes > 1:   # the decode cell of the pair: its rounds at B = lanes against one
-            decode[bid] = dict(lanes=lanes, gain=round(r[-1][0] / r[0][0], 3), one_tok_s=round(r[0][0], 1), batch_tok_s=round(r[-1][0], 1),
-                               by=classes(on, bid, lanes))
+            with stage(f"decode classes {bid}"):
+                decode[bid] = dict(lanes=lanes, gain=round(r[-1][0] / r[0][0], 3), one_tok_s=round(r[0][0], 1), batch_tok_s=round(r[-1][0], 1),
+                                   by=classes(on, bid, lanes))
+    def merged():   # old with this run's cells, each bucket's in place of its own
+        got = dict(ttft=ttft, decode=decode, prefix=prefix, spec=spec)
+        return dict({k: v for k, v in old.items() if k not in got and k not in ("m", "engine")}, arch=arch, failures=list(dict.fromkeys(old["failures"] + failures)),
+                    cells=True, **{k: {**old.get(k, {}), **v} for k, v in got.items() if v or old.get(k)})
+    def pair_cells(mo, b, accepts):   # a pair handle's spec (exact acceptance: and its decode without rounds proved), decode and shared-prefix cells
+        if only and b["id"] not in only:
+            return
+        if mo.backend.max_seqs == P.lanes(b):
+            if "exact" in accepts:
+                rounds(mo, b["id"], P.lanes(b))
+            elif P.lanes(b) > 1:
+                with stage(f"decode cell {b['id']}"):
+                    cell(mo, b["id"], P.lanes(b))
+            if P.lanes(b) > 1:
+                with stage(f"prefix cell {b['id']}"):
+                    share(mo, b["id"], P.lanes(b))
+        if old and save:
+            save(merged())
+    def alone_cells(mo, t):   # a target alone's TTFT, decode and shared-prefix cells (task: batched pairs get no TTFT cell yet, no mock runtime serves one)
+        if not cells or not mo.backend.max_seqs >= P.lanes(t) > 1 or only and t["id"] not in only:
+            return
+        with stage(f"cells {t['id']}"):
+            try:
+                one, both = gain(mo, P.lanes(t))
+            except RuntimeError as e:
+                failures.append(f"{t['id']}: a TTFT request fails: {e}")
+            else:
+                ttft[t["id"]] = dict(lanes=P.lanes(t), gain=round(one / both, 3), serial_ms=round(one * 1e3, 3), batch_ms=round(both * 1e3, 3))
+            cell(mo, t["id"], P.lanes(t))
+            share(mo, t["id"], P.lanes(t))
+        if old and save:
+            save(merged())
     def prompt(mo, k):   # k varied ids inside the vocabulary and the handle's room for n more tokens
         return [1 + (i * 131 + 7) % (mo.backend.vocab_size - 2) for i in range(min(k, (mo.backend.max_len - 2 * n) // 2))]
     def chunk_prompt(mo):   # 600 tokens, or past the longest ring so its split at rows + 1 wraps. O(buckets x groups)
@@ -516,21 +752,38 @@ def _check(model, drafter, n, draws, cells):
         if not ok:
             failures.append(f"{bid}: a turn restored from its snapshot continues unlike a cold one (state_restore)"
                             + (f": {warm[1]}" if isinstance(warm[1], Exception) else ""))
+    if old:   # the buckets the record checked, from the manifest (a target-only pack opens no pair handle to name them)
+        by.update((x["id"], x) for x in old["m"]["buckets"])
+    elif carry:
+        by.update((x["id"], x) for x in carry["m"]["buckets"])
     for numerics in ("invariant", "tolerance"):
         if numerics == "tolerance" and by and all(P.wanted("tolerance", single=s)(x) == P.wanted("invariant", single=s)(x) for x in by.values() for s in (False, True)):
             break   # tolerance admits exactly the buckets invariant does: its handles would repeat the invariant pass
         spec_runs, ref, ref_batch, ref_id, ref_batch0, ref0, plain = [], None, {}, None, {}, None, {}
         # the loader's pick, then every other spec entry of its SKU at these numerics, each opened by its target and name (a client's
         # loader may pick any; entries sharing a target, e.g. one per draft count, are each proved)
-        bs, bi = [(None, None)] if drafter else [], 0
+        if carry and not old and drafter:
+            bs = list(dict.fromkeys((t["id"], nm) for s in (True, False)
+                                    for t, _, _, nm in P.spec_pairs(carry["m"], sku=carry["sku"], want=P.wanted(numerics, single=s))
+                                    if (t["id"], nm) not in done))
+        else:
+            bs = [(None, None)] if drafter else []
+        bi = 0
         while bi < len(bs):
             pair, sn = bs[bi]
             bi += 1
+            if old and pair is not None and (only and pair not in only or any(x[0] == pair for x in done)):
+                continue   # its target's cells ran (once per target bucket) or are not asked: no open
+            if carry and not old and pair in c_pairs and not cells:
+                done.add((pair, sn))
+                adopt(pair, is_pair=True)
+                continue
             try:
                 with model(drafter, numerics, bucket=pair, spec=sn) as mo:
                     if not mo.backend.spec:
                         break
                     b, name = mo.backend.bucket, getattr(mo.backend, "spec_name", None)
+                    m_ref = m_ref or mo.backend.m
                     arch = b["requires"]["arch"]
                     by.update((x["id"], x) for x in mo.backend.m["buckets"])
                     if pair is None:
@@ -540,9 +793,18 @@ def _check(model, drafter, n, draws, cells):
                         continue
                     seen = b["id"] in pairs or any(r[0] == b["id"] for r in spec_runs)   # its handle's own proofs ran under another entry
                     done.add((b["id"], name))
-                    memory(mo, b["id"])
                     # every acceptance rule a request may pick on this handle (its default first) is proved on this one handle
                     accepts = getattr(mo.backend, "accepts", None) or ((b.get("spec_caps") or {}).get("default_accept") or "exact",)
+                    if old:   # its cells once per target bucket, as the proofs ran
+                        if b["id"] in old["pairs"] and not any(x[0] == b["id"] and x != (b["id"], name) for x in done):
+                            pair_cells(mo, b, accepts)
+                        continue
+                    if carry and b["id"] in c_pairs:   # cells=True with prior: carry proofs, measure cells once per target bucket
+                        adopt(b["id"], is_pair=True)
+                        if not any(x[0] == b["id"] and x != (b["id"], name) for x in done):
+                            pair_cells(mo, b, accepts)
+                        continue
+                    memory(mo, b["id"])
                     nb, bitems = min(P.lanes(b), 4), None
                     if mo.backend.max_seqs != P.lanes(b):   # the engine schedules max_seqs sequences: exactly the lanes the manifest claims
                         failures.append(f"{b['id']}: the manifest's lanes is {P.lanes(b)}, the runtime serves max_seqs={mo.backend.max_seqs}")
@@ -583,13 +845,7 @@ def _check(model, drafter, n, draws, cells):
                         continue
                     if numerics == "invariant" and "chunk" in b.get("invariant_over", ()):
                         chunk(mo, b["id"], chunk_prompt(mo))
-                    if mo.backend.max_seqs == P.lanes(b):
-                        if "exact" in accepts:
-                            rounds(mo, b["id"], P.lanes(b))
-                        elif P.lanes(b) > 1:
-                            cell(mo, b["id"], P.lanes(b))
-                        if P.lanes(b) > 1:
-                            share(mo, b["id"], P.lanes(b))
+                    pair_cells(mo, b, accepts)
                     if numerics == "invariant":
                         hit(mo, b["id"], P.lanes(b))
                     # exact only where prefill is chunk invariant
@@ -599,50 +855,92 @@ def _check(model, drafter, n, draws, cells):
             except P.PackError:
                 if pair is None:
                     break                    # the pack serves nothing at these numerics on this device; a forced pair that does not open stays unchecked
-        wide = []
-        try:
-            with model(None, numerics) as mo:
-                b, m = mo.backend.bucket, mo.backend.m
-                arch, ref_id = arch or b["requires"]["arch"], b["id"]
-                by.update((x["id"], x) for x in m["buckets"])
-                ref = runs(mo, list(range(1, 9)))
-                edits(mo, ref_id)
-                memory(mo, ref_id)
-                want, paired = P.wanted(numerics, single=False), {s["target"] for s in m.get("spec", [])}
-                wide = [x for x in m["buckets"] if x["role"] == "target" and x.get("batch") and x["sku"] == b["sku"] and x["id"] not in paired and want(x)]
-                # each sequence of every batch below alone (item i of batch_items is the same for every width)
-                base = batch_items(mo.backend.vocab_size, max([P.lanes(x) for x in wide], default=0))
-                tol_ref = {tuple(p): tol_scored(mo, [p])[0] for p, _ in base} if numerics == "tolerance" else {}
-                base = base if numerics == "invariant" else []
-                for p_i, s_i in base + [it for r in spec_runs for it in r[2] or []]:
-                    if (tuple(p_i), s_i) not in ref_batch:
-                        ref_batch[(tuple(p_i), s_i)] = mo.generate([p_i], n, temperature=1.0, seed=s_i)[0]
-                ref0 = mo.generate([list(range(1, 9))], n, temperature=0.0, seed=None)[0] if spec_runs else None
-                need_d = any(accept == "rejection" for _, _, _, _, accept, *_ in spec_runs)
-                ref_dist = paths(mo, range(draws + 1, 2 * draws + 1)) if need_d else None
-                for _, _, bitems, *_ in spec_runs:
-                    for p_i, _ in bitems or []:
-                        if tuple(p_i) not in ref_batch0:
-                            ref_batch0[tuple(p_i)] = mo.generate([p_i], n, temperature=0.0, seed=None)[0]
-                warm = None
-                if numerics == "invariant":   # the target alone's whole prefill of every prompt a handle prefills in chunks
-                    long = chunk_prompt(mo)
-                    chunk(mo, ref_id, long)
-                    whole = mo.with_config(dict(prefix_cache=False, max_num_batched_tokens=4096))
-                    wref = {x: runs(whole, list(x), (None, 1)) for x in {x for x, _ in chunked.values()}}
-                    warm = ckpt(mo, ref_id)
-                    hit(mo, ref_id, 1)
-            if warm:
-                cold(ref_id, None, 1, warm)
-        except P.PackError:
-            ref = None
+        if old:   # each batch width of the target alone the record checked, one handle at a time
+            want, paired = P.wanted(numerics, single=False), {s["target"] for s in old["m"].get("spec", [])}
+            for w in sorted({by[t]["ncol"] for t in old["targets"] if t in by and t not in paired and by[t].get("batch") and want(by[t]) and (not only or t in only)}):
+                try:
+                    with model(None, numerics, B=w) as mo:
+                        if mo.backend.ladder[-1]["id"] in old["targets"]:
+                            alone_cells(mo, mo.backend.ladder[-1])
+                except P.PackError:
+                    continue
+            continue
+        wide, skip_ref = [], False
+        if carry and not old:
+            want_w, paired_w = P.wanted(numerics, single=False), {s["target"] for s in carry["m"].get("spec", [])}
+            wide_all = [x for x in carry["m"]["buckets"] if x["role"] == "target" and x.get("batch") and x["sku"] == carry["sku"] and x["id"] not in paired_w and want_w(x)]
+            wide_need_proof = [x for x in wide_all if x["id"] not in targets and x["id"] not in c_targets]
+            ref_cands = _ref_candidates(carry["m"], carry["sku"], numerics)
+            need_ref = bool(spec_runs or plain) or (numerics in ("invariant", "tolerance") and bool(wide_need_proof))
+            if ref_cands and ref_cands[0] in c_targets and not need_ref:
+                skip_ref, wide, ref_id = True, wide_all, ref_cands[0]
+                if not cells or ref_id not in {x["id"] for x in wide_all}:
+                    adopt(ref_id)
+        if not skip_ref:
+            try:
+                with model(None, numerics) as mo:
+                    b, m = mo.backend.bucket, mo.backend.m
+                    m_ref = m_ref or m
+                    arch, ref_id = arch or b["requires"]["arch"], b["id"]
+                    by.update((x["id"], x) for x in m["buckets"])
+                    ref_carried = bool(carry and not old and ref_id in c_targets)
+                    want, paired = P.wanted(numerics, single=False), {s["target"] for s in m.get("spec", [])}
+                    wide = [x for x in m["buckets"] if x["role"] == "target" and x.get("batch") and x["sku"] == b["sku"] and x["id"] not in paired and want(x)]
+                    wide_run = [x for x in wide if x["id"] not in targets and (not (carry and not old) or x["id"] not in c_targets)]
+                    ref = runs(mo, list(range(1, 9))) if (not ref_carried or spec_runs or plain) else []
+                    if not ref_carried:
+                        edits(mo, ref_id)
+                        memory(mo, ref_id)
+                    # each sequence of every batch below alone (item i of batch_items is the same for every width)
+                    base_items = batch_items(mo.backend.vocab_size, max([P.lanes(x) for x in wide_run], default=0))
+                    tol_ref = {tuple(p): tol_scored(mo, [p])[0] for p, _ in base_items} if numerics == "tolerance" else {}
+                    base = base_items if numerics == "invariant" else []
+                    for p_i, s_i in base + [it for r in spec_runs for it in r[2] or []]:
+                        if (tuple(p_i), s_i) not in ref_batch:
+                            ref_batch[(tuple(p_i), s_i)] = mo.generate([p_i], n, temperature=1.0, seed=s_i)[0]
+                    ref0 = mo.generate([list(range(1, 9))], n, temperature=0.0, seed=None)[0] if (spec_runs or plain) else None
+                    need_d = any(accept == "rejection" for _, _, _, _, accept, *_ in spec_runs)
+                    ref_dist = paths(mo, range(draws + 1, 2 * draws + 1)) if need_d else None
+                    for _, _, bitems, *_ in spec_runs:
+                        for p_i, _ in bitems or []:
+                            if tuple(p_i) not in ref_batch0:
+                                ref_batch0[tuple(p_i)] = mo.generate([p_i], n, temperature=0.0, seed=None)[0]
+                    warm = None
+                    if numerics == "invariant":   # the target alone's whole prefill of every prompt a handle prefills in chunks
+                        need_long = any("chunk" in t.get("invariant_over", ()) for t in wide_run)
+                        long = chunk_prompt(mo) if (not ref_carried or need_long) else None
+                        if not ref_carried:
+                            chunk(mo, ref_id, long)
+                        wkeys = {x for x, _ in chunked.values()} | ({tuple(long)} if need_long and long is not None else set())
+                        if wkeys:
+                            whole = mo.with_config(dict(prefix_cache=False, max_num_batched_tokens=4096))
+                            wref = {x: runs(whole, list(x), (None, 1)) for x in wkeys}
+                        else:
+                            wref = {}
+                        if not ref_carried:
+                            warm = ckpt(mo, ref_id)
+                            hit(mo, ref_id, 1)
+                if warm:
+                    cold(ref_id, None, 1, warm)
+            except P.PackError:
+                ref = None
         for w in sorted({x["ncol"] for x in wide if x["id"] not in targets}):   # each batch width of the target alone, one handle at a time
+            wb = [x for x in wide if x["ncol"] == w and x["id"] not in targets]
+            if carry and not old and wb and all(x["id"] in c_targets for x in wb) and not cells:
+                for x in wb:
+                    adopt(x["id"])
+                continue
             warm = None
             try:
                 with model(None, numerics, B=w) as mo:
                     t = mo.backend.ladder[-1]   # the widest bucket the handle opened (a narrower one when the device fits no wider)
+                    m_ref = m_ref or mo.backend.m
                     by.update((x["id"], x) for x in mo.backend.m["buckets"])
                     if t["id"] in targets:
+                        continue
+                    if carry and not old and t["id"] in c_targets:
+                        adopt(t["id"])
+                        alone_cells(mo, t)
                         continue
                     targets.append(t["id"])
                     memory(mo, t["id"])
@@ -673,15 +971,7 @@ def _check(model, drafter, n, draws, cells):
                             if not kl[i] <= TOL_KL:
                                 failures.append(f"{t['id']}: in a batch of {len(items)}, lane {i}'s next-token distributions are {kl[i]:.3g} nats "
                                                 f"from it alone (mean KL, at most {TOL_KL}): a lane computes on state that is not its own")
-                    if cells and mo.backend.max_seqs >= P.lanes(t) > 1:   # task: batched pairs get no TTFT cell yet (no mock runtime serves one)
-                        try:
-                            one, both = gain(mo, P.lanes(t))
-                        except RuntimeError as e:
-                            failures.append(f"{t['id']}: a TTFT request fails: {e}")
-                        else:
-                            ttft[t["id"]] = dict(lanes=P.lanes(t), gain=round(one / both, 3), serial_ms=round(one * 1e3, 3), batch_ms=round(both * 1e3, 3))
-                        cell(mo, t["id"], P.lanes(t))
-                        share(mo, t["id"], P.lanes(t))
+                    alone_cells(mo, t)
                     if numerics == "invariant" and ref is not None:
                         if "chunk" in t.get("invariant_over", ()):
                             chunk(mo, t["id"], long)
@@ -692,7 +982,10 @@ def _check(model, drafter, n, draws, cells):
             except P.PackError:
                 continue                         # a width this device cannot open is not served here
         if ref is not None and ref_id not in targets:
-            targets.append(ref_id)
+            if carry and not old and ref_id in c_targets:
+                adopt(ref_id)
+            else:
+                targets.append(ref_id)
         if numerics == "invariant" and ref is not None:
             for bid, (x, outs) in chunked.items():   # the target alone, and every handle whose bucket declares chunk (minor 5)
                 bad = [split for split, got in outs.items() if got != wref[x]]
@@ -768,7 +1061,11 @@ def _check(model, drafter, n, draws, cells):
                 elif bgot != bref:
                     bad_i = [g == r for g, r in zip(bgot, bref)].index(False)
                     failures.append(f"{t}: batched sample differs from target alone (B={len(bitems)}, item {bad_i}, seed {bitems[bad_i][1]})")
+    if old:
+        return merged()
     for bid in dict.fromkeys(targets + pairs):   # every declared capability of a checked bucket has a proof that ran here
+        if bid in carried:
+            continue
         b, got = by[bid], proof.get(bid, {})
         sc = b.get("spec_caps") or {}
         ck = sc.get("checkpoints", "none")
@@ -785,7 +1082,9 @@ def _check(model, drafter, n, draws, cells):
             failures.append(f"{bid}: declares {', '.join(miss)}, which no pack check proof ran for on this device")
     P.need(targets, "this device serves none of the pack's target buckets: nothing to check")
     P.need(pairs or drafter is None, "this device serves none of the pack's speculative pairs: nothing to check")
+    bkeys = {bid: bucket_proof_key(m_ref, bid) for bid in sorted(set(targets) | set(pairs)) if bid in by} if m_ref else {}
     return dict(arch=arch, pairs=pairs, targets=targets, failures=list(dict.fromkeys(failures)), proved={k: sorted(x for x, ok in v.items() if ok) for k, v in sorted(proof.items())}, cells=cells,
+                engine=__version__, bucket_proof_keys=bkeys, carried_buckets=sorted(carried),
                 **({"chi2": chi2} if chi2 else {}), **({"ttft": ttft} if ttft else {}), **({"decode": decode} if decode else {}),
                 **({"prefix": prefix} if prefix else {}), **({"spec": spec} if spec else {}), **({"tol": tol} if tol else {}))
 

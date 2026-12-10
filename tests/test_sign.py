@@ -51,3 +51,16 @@ def test_non_p256_key_refused(tmp_path):
     subprocess.run(["openssl", "ec", "-in", k, "-pubout", "-out", pub], check=True, capture_output=True)
     with pytest.raises(sign.SignatureError, match="P-256"):
         sign.key_id(open(pub, "rb").read())
+
+
+def test_allow_unsigned_env_cannot_bypass_verify(key, tmp_path, monkeypatch):
+    monkeypatch.setenv("GOETHE_ENGINE_ALLOW_UNSIGNED", "1")
+    assert not hasattr(sign, "ALLOW_UNSIGNED_ENV")
+    with pytest.raises(sign.SignatureError, match="no signature"):
+        sign.verify(b"data", None, (key.kid,))
+    with pytest.raises(sign.SignatureError, match="malformed"):
+        sign.verify(b"data", b"not json", (key.kid,))
+    (tmp_path / "other").mkdir()
+    other = Key(str(tmp_path / "other"))
+    with pytest.raises(sign.SignatureError, match="allow-list"):
+        sign.verify(b"data", other.sign(b"data"), (key.kid,))
