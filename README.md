@@ -210,7 +210,10 @@ pack built and signed with one key is re-signed with another without a rebuild. 
 
 Runs, on the visible device, the target of a signed pack alone, with or without speculative pairs: its runtime serves at least each
 batch bucket's `lanes` (its `max_seqs`) and, at invariant numerics, a concurrent seeded batch of a bucket's `lanes` samples what each
-sequence samples alone. Then it runs every speculative pair of the device's SKU (per numerics tier; the one the loader picks, then each other one opened by its target bucket) at temperature 1 with seeds 1, 2
+sequence samples alone; at tolerance numerics, each bucket's `lanes` distinct prompts run together greedy for 8 tokens with their
+top-20 log-probabilities, and a lane fails when its mean KL from the same prompt alone, per step up to and including the first token
+that differs (over the tokens both lists hold plus one bin for the rest, infinite when either side's top token is missing from the
+other's list), is above `TOL_KL` (goethe_engine/build.py), recorded as `tol` per bucket (the worst lane's mean). Then it runs every speculative pair of the device's SKU (per numerics tier; the one the loader picks, then each other one opened by its target bucket) at temperature 1 with seeds 1, 2
 and 3, and greedy: a pair passes when its runtime serves exactly the target bucket's `lanes` (its `max_seqs`), greedy equals its target
 alone (one sequence and, for `lanes` > 1, a batch), each seed samples what its target alone
 samples and the seeds differ, each with every acceptance rule the handle serves per request (a rejection rule: sampling stays in the vocabulary and live, and its sampled tokens 2-3 over 4096 seeds are distributed as the target alone's by a

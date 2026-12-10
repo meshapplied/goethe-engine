@@ -117,6 +117,19 @@ def test_unchanged_buckets_carry_proof_and_skip_rerunning(tmp_path, key, mocklib
     assert {k: r2[k] for k in ("targets", "pairs", "proved", "failures")} == {k: r1[k] for k in ("targets", "pairs", "proved", "failures")}
 
 
+def test_tolerance_bucket_requires_a_carried_kl_result(monkeypatch):
+    bid = "target.mock.K1.8.256"
+    bucket = dict(id=bid, role="target", requires={"arch": "sm_120a"}, batch=True, lanes=8, determinism="tolerance", act="a8", kv="f16",
+                  invariant_over=[], spec_caps={})
+    m = {"buckets": [bucket], "spec": []}
+    monkeypatch.setattr(B, "bucket_proof_key", lambda *args, **kwargs: "f" * 64)
+    prior = dict(targets=[bid], pairs=[], bucket_proof_keys={bid: "f" * 64}, proved={})
+
+    assert B._carryable(prior, m, "sm_120a") == {}
+    prior["tol"] = {bid: 0.0}
+    assert B._carryable(prior, m, "sm_120a") == {bid: "f" * 64}
+
+
 def test_one_byte_change_invalidates_only_changed_bucket_and_carries_untouched(tmp_path, key, mocklib, monkeypatch):
     monkeypatch.setenv("GCK_MOCK_SPEC", "sample")
     monkeypatch.setattr(sign, "TRUSTED_KEY_IDS", (key.kid,))

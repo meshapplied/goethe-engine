@@ -103,6 +103,9 @@ DECODE = (16, 3)   # decode cell: tokens per request after its first, runs per s
 DECODE_BY = ((0.7, 8), (1.0, 8), (0.0, 2048))   # the decode cell's other classes, timed as it is: (temperature, prompt tokens), a long
                                                 # one cut to the pool
 HIT = 8          # tokens per request of the prefix-hit proof: B = 8 of them fit beside their shared prefix in a small pool at once
+TOL = (8, 20)    # the tolerance batch proof: greedy tokens per lane, top log-probabilities per token (the most a request may ask)
+TOL_KL = 0.1     # nats: the most a lane's mean KL from its sequence alone may be (tol_kl): measured on one 8-lane tolerance bucket,
+                 # correct lanes 0.049 at most, lanes that read another row's state up to 0.834 (5 of 7 above 0.1); 2x the correct maximum
 
 
 def chi2_sf(x, k):
@@ -130,6 +133,42 @@ def chi2_two_sample(a, b):
             e = n * (ca[k] + cb[k]) / (na + nb)
             x += (o - e) ** 2 / e
     return chi2_sf(x, len(set(ca) | set(cb)) - 1)
+
+
+def tol_kl(a, b):
+    """KL(a || b) of two top-n log-probability maps {token: log-probability} over the tokens both list plus one bin for the rest: a lower
+    bound of the full KL (merging tokens never raises it); infinite when either side's most likely token is not in the other's list
+    (no near tie). O(n)."""
+    if not a or not b or max(a, key=a.get) not in b or max(b, key=b.get) not in a:
+        return math.inf
+    both = a.keys() & b.keys()
+    po, qo = 1 - sum(math.exp(a[x]) for x in both), 1 - sum(math.exp(b[x]) for x in both)
+    rest = po * (math.log(po) - math.log(max(qo, 1e-300))) if po > 1e-9 else 0.0
+    return sum(math.exp(a[x]) * (a[x] - b[x]) for x in both) + rest
+
+
+def tol_scored(mo, prompts):
+    """TOL[0] greedy tokens of each prompt, all admitted at once on mo: per prompt [(token, {token: log-probability})]. O(prompts x TOL)."""
+    r, out = mo.runner, {}
+    for i, p in enumerate(prompts):
+        r.add_request(i, list(p), replace(mo.sampling(max_tokens=TOL[0], temperature=0.0), logprobs=TOL[1]))
+    while r.has_work():
+        for o in r.step():
+            if o.finish_reason == "error":
+                raise RuntimeError(f"request {o.rid}: {o.error or 'error'}")
+            out.setdefault(o.rid, []).extend((t, dict(top)) for t, (_, top) in zip(o.token_ids, o.logprobs or []))
+    return [out.get(i, []) for i in range(len(prompts))]
+
+
+def tol_lane(alone, got):
+    """The mean tol_kl of a lane against its sequence alone (tol_scored runs) over each step whose context both share: up to and
+    including the first token that differs. O(TOL)."""
+    kl = []
+    for (a, la), (g, lg) in zip(alone, got):
+        kl.append(tol_kl(la, lg))
+        if a != g:
+            break
+    return sum(kl) / len(kl) if kl else math.inf
 
 
 @contextmanager
@@ -242,6 +281,8 @@ def _carryable(prior_rec, m, arch, engine=__version__):
         ck = sc.get("checkpoints", "none")
         if sc.get("max_beam", 1) > 1 or ck == "block" or (ck == "turn" and "restore" not in (proved.get(bid) or ())):
             continue
+        if b.get("batch") and P.lanes(b) > 1 and P.wanted("tolerance", single=False)(b) and bid not in (prior_rec.get("tol") or {}):
+            continue
         cur = bucket_proof_key(m, bid, engine=engine)
         if pk == cur:
             out[bid] = cur
@@ -296,7 +337,8 @@ def check(pack, weights, drafter=None, trusted=None, n=32, sku=None, draws=DRAWS
     """{arch, pairs, targets, failures, proved, cells} on this device, each a claim the pack makes proved by running it. Any pack (drafter None: one
     without pairs): its target alone runs on a runtime that serves at least each batch bucket's lanes (max_seqs), and at invariant numerics
     a concurrent seeded batch of a bucket's lanes samples what each sequence alone samples and a prompt continues the same whole and
-    chunked; targets lists the target buckets so checked. Every speculative pair of the device's SKU at each numerics (the one the loader
+    chunked; at tolerance numerics each lane of a greedy batch of a bucket's lanes stays within TOL_KL of its sequence alone (tol_lane;
+    tol records per bucket the worst lane's mean KL); targets lists the target buckets so checked. Every speculative pair of the device's SKU at each numerics (the one the loader
     picks, then each other spec entry opened by its target bucket and name, since a client's loader may pick any; entries sharing a
     target, e.g. one per draft count, are each proved, a failure naming its entry) runs on a runtime that serves
     exactly its target's lanes (max_seqs), samples at temperature 1 what its target alone samples, seed by seed, and the seeds differ (and
@@ -443,7 +485,7 @@ EDIT_TOL = 1e-3   # logprobs on a device (float32 log-softmax) against the host'
 
 
 def _check(model, drafter, n, draws, cells, old=None, only=None, save=None, carry=None, m_full=None):
-    pairs, targets, failures, arch, chi2, ttft, decode, prefix, spec = [], [], [], carry["arch"] if carry else None, {}, {}, {}, {}, {}
+    pairs, targets, failures, arch, chi2, ttft, decode, prefix, spec, tol = [], [], [], carry["arch"] if carry else None, {}, {}, {}, {}, {}, {}
     done = set()   # (target bucket id, spec entry name) of every pair whose rounds ran
     proof, chunked, by = {}, {}, {}   # bucket id -> {invariant_over value: passed}; -> (prompt, {split: its continuation}); -> bucket
     carried = set()
@@ -463,6 +505,8 @@ def _check(model, drafter, n, draws, cells, old=None, only=None, save=None, carr
             targets.append(bid)
         if bid in (c_rec.get("proved") or {}):
             proof[bid] = {x: True for x in c_rec["proved"][bid]}
+        if bid in (c_rec.get("tol") or {}):
+            tol[bid] = c_rec["tol"][bid]
     def runs(mo, prompt, seeds=SEEDS, accept=None):
         return [batch_run(mo, [(prompt, s)], 1.0 if s else 0.0, accept=accept)[0] for s in seeds]
     def batch_items(vocab, nb):
@@ -827,7 +871,7 @@ def _check(model, drafter, n, draws, cells, old=None, only=None, save=None, carr
             wide_all = [x for x in carry["m"]["buckets"] if x["role"] == "target" and x.get("batch") and x["sku"] == carry["sku"] and x["id"] not in paired_w and want_w(x)]
             wide_need_proof = [x for x in wide_all if x["id"] not in targets and x["id"] not in c_targets]
             ref_cands = _ref_candidates(carry["m"], carry["sku"], numerics)
-            need_ref = bool(spec_runs or plain) or (numerics == "invariant" and bool(wide_need_proof))
+            need_ref = bool(spec_runs or plain) or (numerics in ("invariant", "tolerance") and bool(wide_need_proof))
             if ref_cands and ref_cands[0] in c_targets and not need_ref:
                 skip_ref, wide, ref_id = True, wide_all, ref_cands[0]
                 if not cells or ref_id not in {x["id"] for x in wide_all}:
@@ -848,7 +892,9 @@ def _check(model, drafter, n, draws, cells, old=None, only=None, save=None, carr
                         edits(mo, ref_id)
                         memory(mo, ref_id)
                     # each sequence of every batch below alone (item i of batch_items is the same for every width)
-                    base = batch_items(mo.backend.vocab_size, max([P.lanes(x) for x in wide_run], default=0)) if numerics == "invariant" else []
+                    base_items = batch_items(mo.backend.vocab_size, max([P.lanes(x) for x in wide_run], default=0))
+                    tol_ref = {tuple(p): tol_scored(mo, [p])[0] for p, _ in base_items} if numerics == "tolerance" else {}
+                    base = base_items if numerics == "invariant" else []
                     for p_i, s_i in base + [it for r in spec_runs for it in r[2] or []]:
                         if (tuple(p_i), s_i) not in ref_batch:
                             ref_batch[(tuple(p_i), s_i)] = mo.generate([p_i], n, temperature=1.0, seed=s_i)[0]
@@ -913,6 +959,18 @@ def _check(model, drafter, n, draws, cells, old=None, only=None, save=None, carr
                         elif got != alone:
                             i = [g == r for g, r in zip(got, alone)].index(False)
                             failures.append(f"{t['id']}: a sequence sampled in a batch of {len(items)} differs from it alone (item {i}, seed {items[i][1]}): not batch invariant")
+                    elif numerics == "tolerance" and P.lanes(t) > 1 and ref is not None:   # each lane's tokens and distributions as it alone's
+                        items = [p for p, _ in batch_items(mo.backend.vocab_size, P.lanes(t))]
+                        try:
+                            kl = [tol_lane(tol_ref[tuple(p)], g) for p, g in zip(items, tol_scored(mo, items))]
+                        except RuntimeError as e:
+                            failures.append(f"{t['id']}: a batch of {len(items)} greedy requests fails: {e}")
+                        else:
+                            i = max(range(len(kl)), key=kl.__getitem__)
+                            tol[t["id"]] = kl[i]
+                            if not kl[i] <= TOL_KL:
+                                failures.append(f"{t['id']}: in a batch of {len(items)}, lane {i}'s next-token distributions are {kl[i]:.3g} nats "
+                                                f"from it alone (mean KL, at most {TOL_KL}): a lane computes on state that is not its own")
                     alone_cells(mo, t)
                     if numerics == "invariant" and ref is not None:
                         if "chunk" in t.get("invariant_over", ()):
@@ -1028,7 +1086,7 @@ def _check(model, drafter, n, draws, cells, old=None, only=None, save=None, carr
     return dict(arch=arch, pairs=pairs, targets=targets, failures=list(dict.fromkeys(failures)), proved={k: sorted(x for x, ok in v.items() if ok) for k, v in sorted(proof.items())}, cells=cells,
                 engine=__version__, bucket_proof_keys=bkeys, carried_buckets=sorted(carried),
                 **({"chi2": chi2} if chi2 else {}), **({"ttft": ttft} if ttft else {}), **({"decode": decode} if decode else {}),
-                **({"prefix": prefix} if prefix else {}), **({"spec": spec} if spec else {}))
+                **({"prefix": prefix} if prefix else {}), **({"spec": spec} if spec else {}), **({"tol": tol} if tol else {}))
 
 
 def build(spec_path, out, key=None, cuda=None, store=None):
