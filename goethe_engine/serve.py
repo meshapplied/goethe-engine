@@ -577,8 +577,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError(400, "earlier tool calls are not supported: this model's chat template leaves them out of the prompt",
                                    code="unsupported_parameter", param="messages")
                 kw = chat_options(body, tok)
-                ids = tok.chat(ms, **kw)
-                return ids, None if ms[-1]["role"] == "tool" else tok.last_start(ms, ids, **kw)   # a tool result stays in the next turn
+                return tok.chat_prompt(ms, checkpoint=ms[-1]["role"] != "tool", **kw)   # a tool result stays in the next turn
             k = next((k for k in CHAT_ONLY if body.get(k) is not None), None)
             if k:
                 raise ApiError(400, f"{k} is a chat parameter: use /v1/chat/completions", code="unsupported_parameter", param=k)
@@ -638,9 +637,10 @@ class Handler(BaseHTTPRequestHandler):
                     last = now
                 if o.index in closed:
                     continue
-                c = chs.setdefault(o.index, Choice(s.tok, stops, dict(s.tok.turn, tools=body.get("tools")) if chat and s.tok.turn else None,
-                                                    body.get("parallel_tool_calls") is False, prompt, body.get("include_stop_str_in_output") is True,
-                                                    params.min_tokens, chat and forced_calls(body) is not None))
+                if (c := chs.get(o.index)) is None:
+                    c = chs[o.index] = Choice(s.tok, stops, dict(s.tok.turn, tools=body.get("tools")) if chat and s.tok.turn else None,
+                                              body.get("parallel_tool_calls") is False, prompt, body.get("include_stop_str_in_output") is True,
+                                              params.min_tokens, chat and forced_calls(body) is not None)
                 parts = c.feed(o.token_ids, final=o.finished, lps=o.logprobs)
                 if o.finished and not c.finish:
                     c.finish = "length" if o.finish_reason == "length" else "tool_calls" if c.calls else "stop"
