@@ -99,10 +99,16 @@ def need(c, msg):
         raise PackError(msg)
 
 
+MAX_NAME = 255   # bytes: the common filesystem cap on one path component (ext4, xfs, apfs); checked explicitly so an
+                 # oversized name is a clear pack-format refusal instead of an uncaught OSError from the filesystem
+
+
 def safe_rel(rel):
-    """A file name inside a bucket: relative, no empty, dot or dotdot component, no backslash or NUL."""
+    """A file name inside a bucket: relative, no empty, dot or dotdot component, no backslash, NUL or lone surrogate, no component
+    over MAX_NAME bytes (refused here instead of surfacing as an OS-level ENAMETOOLONG when the blob is later materialized)."""
     return (isinstance(rel, str) and rel and not rel.startswith("/") and "\\" not in rel and "\0" not in rel
-            and all(c not in ("", ".", "..") for c in rel.split("/")))
+            and not any("\ud800" <= ch <= "\udfff" for ch in rel)
+            and all(c not in ("", ".", "..") and len(c.encode()) <= MAX_NAME for c in rel.split("/")))
 
 
 def validate(m, loader_abi=ABI):
@@ -114,6 +120,7 @@ def validate(m, loader_abi=ABI):
     need(pv[0] == la[0], f"pack abi {m['abi']} is major {pv[0]}; this loader ({loader_abi}) reads major {la[0]} (refused)")
     for k in ("compiler", "model", "arch", "cuda", "runtime", "contracts", "buckets"):
         need(k in m, f"manifest lacks {k}")
+    need(isinstance(m["model"], dict), "manifest model is not an object")
     ws = m["model"].get("weights")
     need(isinstance(ws, list) and ws and all(isinstance(w, dict) and isinstance(w.get("file"), str) for w in ws),
          "model.weights: the list of weight files the gates ran on")
@@ -137,6 +144,7 @@ def validate(m, loader_abi=ABI):
         need(isinstance(v.get("weights"), list) and v["weights"] and all(isinstance(i, int) and 0 <= i < len(ws) for i in v["weights"]),
              f"variant {vid}: weights indices")
         src = v.get("source")
+        need(v.get("desc") is None or isinstance(v["desc"], dict), f"variant {vid}: desc is not an object")
         need(pv[1] < 2 or isinstance((v.get("desc") or {}).get("quant"), str) and v["desc"]["quant"] and isinstance(src, dict)
              and isinstance(src.get("hf_repo"), str) and src["hf_repo"] and isinstance(src.get("revision", ""), str),
              f"pack abi {m['abi']}: variant {vid} needs desc.quant and source {{hf_repo, revision}} from minor 2 (3.2, 4.2)")
@@ -144,12 +152,19 @@ def validate(m, loader_abi=ABI):
     raw = m.get("blob_raw", {})
     need(isinstance(raw, dict) and all(HEX.match(h) and isinstance(n, int) and not isinstance(n, bool) and 0 <= n <= MAX_RAW
                                        for h, n in raw.items()), "manifest blob_raw: {sha256: raw bytes <= 4 GiB}")
+    need(isinstance(m["buckets"], list), "manifest buckets is not a list")
     ids = set()
     for b in m["buckets"]:
+        need(isinstance(b, dict), "manifest bucket is not an object")
         for k in ("id", "role", "sku", "contract", "ncol", "maxctx", "files", "lib", "requires"):
             need(k in b, f"bucket {b.get('id')} lacks {k}")
         need(b["id"] not in ids, f"bucket id {b['id']} twice")
         ids.add(b["id"])
+        need(isinstance(b["requires"], dict), f"bucket {b['id']}: requires is not an object")
+        need(isinstance(b["files"], dict), f"bucket {b['id']}: files is not an object")
+        need(b.get("io") is None or isinstance(b["io"], dict), f"bucket {b['id']}: io is not an object")
+        need(b.get("spec_caps") is None or isinstance(b["spec_caps"], dict), f"bucket {b['id']}: spec_caps is not an object")
+        need(b.get("mesh") is None or isinstance(b["mesh"], dict), f"bucket {b['id']}: mesh is not an object")
         need("step_us" not in b or b["sku"] in m.get("hw", {}), f"bucket {b['id']}: a measured step_us needs the hw record hash of sku {b['sku']}")
         need(b["lib"] in b["files"] and b.get("plan", b["lib"]) in b["files"], f"bucket {b['id']}: lib / plan not in its files")
         need(b["requires"]["arch"] in arches(m), f"bucket {b['id']}: arch {b['requires']['arch']} not in {sorted(arches(m))}")
@@ -194,7 +209,10 @@ def validate(m, loader_abi=ABI):
     for b in m["buckets"]:
         need("image" not in (b.get("io") or {}) or any((e.get("io") or {}).get("media") == "image" and e["sku"] == b["sku"] for e in m["buckets"]),
              f"bucket {b['id']}: io.image needs an image encode bucket of its SKU")
+    need(isinstance(m.get("spec", []), list), "manifest spec is not a list")
     for s in m.get("spec", []):
+        need(isinstance(s, dict), "manifest spec entry is not an object")
+        need(s.get("policy") is None or isinstance(s["policy"], dict), f"spec {s}: policy is not an object")
         t, d, pol = by.get(s.get("target")), by.get(s.get("drafter")), s.get("policy") or {}
         if pol.get("kind") not in POLICIES:
             continue                                   # a policy this loader does not know: spec_pair skips it

@@ -421,7 +421,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._transcribe_media(raw)
             try:
                 body = json.loads(raw)
-            except ValueError:
+            except (ValueError, RecursionError):
                 raise ApiError(400, "body is not JSON", code="invalid_request")
             if not isinstance(body, dict):
                 raise ApiError(400, "body must be an object", code="invalid_request")
