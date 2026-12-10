@@ -249,14 +249,14 @@ gives the same tokens. `index build` carries each pair's cell in its entry as `s
 for its transcription instead: a request sampled on the device, greedy and at temperature 1 with each seed, must equal the engine's host
 sampler over the same logits; a passing record lists its buckets as `sampled`, and `serve` takes a transcription `temperature` (and
 `seed`) only on those (elsewhere it refuses the parameter, `unsupported_parameter`). Records
-the result per arch in `FILE.check.json`, bound to the manifest's sha256 (a run on another arch's device adds that arch). `index build`
+the result per arch in `FILE.check.json`, bound to the manifest's sha256 (a run on another arch's device adds that arch), along with per-bucket `bucket_proof_keys` and `carried_buckets`. With `--prior CHECK_JSON` (or an existing `FILE.check.json`), unchanged buckets whose `bucket_proof_key`, engine version, arch and passing prior verdict match carry their proofs so only new or changed buckets run on the device (any mismatch runs the full check). `index build`
 lists a paired target (from minor 5 any target) only on arches with a passing record, and no variant on an arch whose record failed.
-Prints `{"pairs", "targets", "failures", "proved", "cells"}` (`proved`: per bucket the `invariant_over` values whose proof passed); exit 1 when
+Prints `{"pairs", "targets", "failures", "proved", "cells", "bucket_proof_keys", "carried_buckets"}` (`proved`: per bucket the `invariant_over` values whose proof passed); exit 1 when
 a check fails.
 
 - `FILE`, `--weights TARGET DRAFTER` (required; `--weights TARGET` for a pack without speculative pairs, or one whose TARGET folder
   holds the files the pack's drafter names, such as an MTP drafter shipped in its checkpoint), `--sku S`, `--cells`
-  or `--no-cells` (default), `--cell-buckets ID...` (with `--cells` beside a passing record)
+  or `--no-cells` (default), `--cell-buckets ID...` (with `--cells` beside a passing record), `--prior CHECK_JSON` (carry unchanged buckets' proofs from a prior passing record)
 
     goethe-engine pack check model.gcpack --weights ./model ./model/mtp.safetensors --cells
 ### Numerics tiers
