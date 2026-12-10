@@ -8,7 +8,7 @@ import secrets
 
 from .errors import InvalidParameter
 
-# Turn formats, one row per model family, each read from the family's own chat template (tests/turns.json names repo and revision):
+# Turn formats, one row per model family, each read from the family's own chat template (the turn-format fixture names repo and revision):
 # opening marker -> (part, closing marker; None: until the next marker), the call's arguments key, and where a call is not a JSON object
 # {name, arguments key} (or a list of them) its form, a regex with groups name and args (a JSON object) or a reader of the part's text;
 # marks: more markers of the family;

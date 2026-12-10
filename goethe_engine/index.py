@@ -4,7 +4,7 @@ index.json (signed by index.sig, sign.py scheme, detached over the exact bytes):
   {"schema": "gc-pack-index", "version": 3, "serial": int >= 1 (monotonic), "issued": "YYYY-MM-DDTHH:MM:SSZ",
    "expires": same format,
    "entries": [{"model": {"hf_repo": str, "revision": str, "format": "gguf" | "safetensors",    # hf_repo, revision: informational
-                          "structure": [{"variant": str, "sha256": hex, "keys": [str]}],        # one per variant in the pack (structure.py)
+                          "structure": [{"variant": str, "sha256": hex, "keys": [str]}],        # one per variant in the pack (see the structure module)
                           "files": [{"name": str, "bytes": int, "sha256": hex}],                # optional, informational: the model files the pack was
                                                                                                 #   verified on (what a client downloads); never used to match
                           "with": [{"role": "drafter", "variant": str, "hf_repo": str,        # optional: files a client downloads with the target
@@ -12,7 +12,7 @@ index.json (signed by index.sig, sign.py scheme, detached over the exact bytes):
                 "arch": "sm_120a", "abi_major": 3, "runtime": {"kind": str, "version": int}, "tier": str,
                 "file": "<model>.gcpack",                             # the asset name (ASCII slug), one file per model
                 "manifest_sha256": hex,                               # sha256 of the pack's manifest bytes: what `sig` signs (with the
-                "sig": {gc-sig-1 object},                             #   domain prefix of pack.py) and what a range fetch is checked against
+                "sig": {gc-sig-1 object},                             #   domain prefix of the pack module) and what a range fetch is checked against
                 "size": int bytes of the file, "min_engine": "MAJOR.MINOR.PATCH",
                 "max_ctx": int, "lanes": int,                         # optional: pack plan's numbers for the variant
                 "ttft": {"lanes": int >= 2, "gain": number, "serial_ms": number, "batch_ms": number},     # optional: pack check's widest

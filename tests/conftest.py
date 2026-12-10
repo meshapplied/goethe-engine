@@ -254,7 +254,7 @@ class FakeBounded:
         self.state.pop(sid, None)
 
 
-# --- signed packs and the mock libgck (tests/toypack.py, tests/mock/gck_mock.c)
+# --- signed packs and the mock libgck (the pack test helper and mock gck sources)
 import os
 import subprocess
 

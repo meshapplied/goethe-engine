@@ -17,7 +17,7 @@ class SamplingParams:
     stop_sequences: tuple = ()
     ignore_eos: bool = False
     n: int = 1
-    grammar: tuple | None = None  # (kind, spec), see grammar.py
+    grammar: tuple | None = None  # (kind, spec), see the grammar module
     grammar_after: int | None = None  # the token closing a reasoning block the prompt opened: the grammar starts after it
     priority: int = 0
     accept: str | None = None  # speculative acceptance at temperature > 0: exact (seeded sample match) | rejection; None: the backend's default
