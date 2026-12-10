@@ -206,13 +206,11 @@ def test_arch_abi_runtime_refused(tmp_path, key, mocklib):
             P.verify(toy_pack(d, key, mocklib, **kw)[0], trusted=t)
 
 
-def test_dev_override_is_loud_and_off_by_default(toy, key, monkeypatch, capsys):
+def test_unsigned_pack_is_refused_even_with_env_override(toy, monkeypatch):
     os.remove(toy[0] + ".sig")
-    with pytest.raises(P.PackError):
+    monkeypatch.setenv("GOETHE_ENGINE_ALLOW_UNSIGNED", "1")
+    with pytest.raises(P.PackError, match="no signature"):
         P.verify(toy[0])
-    monkeypatch.setenv(sign.ALLOW_UNSIGNED_ENV, "1")
-    assert P.verify(toy[0])["arch"] == "sm_120a"
-    assert "NOT authenticated" in capsys.readouterr().err
 
 
 def test_write_is_the_only_writer():

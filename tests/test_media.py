@@ -139,9 +139,9 @@ def test_openai_transcriptions_route(tmp_path, key, mockgcm, monkeypatch):
     pieces = [chr(65 + i % 26) for i in range(1100)]          # id -> one letter; ids 1000.. are the mock's tail
     gguf(ws[1], [("a.weight", [64, 8], 2), ("b.weight", [64], 0)], {"general.architecture": "toy", "tokenizer.ggml.model": "llama",
          "tokenizer.ggml.tokens": pieces, "tokenizer.chat_template": "{% for m in messages %}[{{ m.content }}]{% endfor %}"})
-    monkeypatch.setenv("GOETHE_ENGINE_ALLOW_UNSIGNED", "1")    # the text GGUF changed after signing would not matter; structure did not
+    from goethe_engine import pack as P, sign
+    monkeypatch.setattr(sign, "TRUSTED_KEY_IDS", (key.kid,))
     args = serve.parser().parse_args(["--pack", pack, "--weights", *ws, "--port", "0", "--instruction", "hi"])
-    from goethe_engine import pack as P
     monkeypatch.setattr(P, "device", lambda i=None: dict(platform="cuda", name="toy", cc="12.0", sms=170, smem_block=1, cuda="12.8",
                                                           arch_ok=P.cuda_arch_ok))
     httpd, s = serve.make_server(args)
