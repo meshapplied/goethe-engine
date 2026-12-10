@@ -143,6 +143,7 @@ def validate(m, loader_abi=ABI):
         need(isinstance(v.get("weights"), list) and v["weights"] and all(isinstance(i, int) and 0 <= i < len(ws) for i in v["weights"]),
              f"variant {vid}: weights indices")
         src = v.get("source")
+        need(v.get("desc") is None or isinstance(v["desc"], dict), f"variant {vid}: desc is not an object")
         need(pv[1] < 2 or isinstance((v.get("desc") or {}).get("quant"), str) and v["desc"]["quant"] and isinstance(src, dict)
              and isinstance(src.get("hf_repo"), str) and src["hf_repo"] and isinstance(src.get("revision", ""), str),
              f"pack abi {m['abi']}: variant {vid} needs desc.quant and source {{hf_repo, revision}} from minor 2 (3.2, 4.2)")
@@ -158,6 +159,11 @@ def validate(m, loader_abi=ABI):
             need(k in b, f"bucket {b.get('id')} lacks {k}")
         need(b["id"] not in ids, f"bucket id {b['id']} twice")
         ids.add(b["id"])
+        need(isinstance(b["requires"], dict), f"bucket {b['id']}: requires is not an object")
+        need(isinstance(b["files"], dict), f"bucket {b['id']}: files is not an object")
+        need(b.get("io") is None or isinstance(b["io"], dict), f"bucket {b['id']}: io is not an object")
+        need(b.get("spec_caps") is None or isinstance(b["spec_caps"], dict), f"bucket {b['id']}: spec_caps is not an object")
+        need(b.get("mesh") is None or isinstance(b["mesh"], dict), f"bucket {b['id']}: mesh is not an object")
         need("step_us" not in b or b["sku"] in m.get("hw", {}), f"bucket {b['id']}: a measured step_us needs the hw record hash of sku {b['sku']}")
         need(b["lib"] in b["files"] and b.get("plan", b["lib"]) in b["files"], f"bucket {b['id']}: lib / plan not in its files")
         need(b["requires"]["arch"] in arches(m), f"bucket {b['id']}: arch {b['requires']['arch']} not in {sorted(arches(m))}")
@@ -205,6 +211,7 @@ def validate(m, loader_abi=ABI):
     need(isinstance(m.get("spec", []), list), "manifest spec is not a list")
     for s in m.get("spec", []):
         need(isinstance(s, dict), "manifest spec entry is not an object")
+        need(s.get("policy") is None or isinstance(s["policy"], dict), f"spec {s}: policy is not an object")
         t, d, pol = by.get(s.get("target")), by.get(s.get("drafter")), s.get("policy") or {}
         if pol.get("kind") not in POLICIES:
             continue                                   # a policy this loader does not know: spec_pair skips it

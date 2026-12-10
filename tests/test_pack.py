@@ -123,6 +123,40 @@ def test_manifest_buckets_and_spec_entries_must_be_objects(tmp_path, key, mockli
         P.verify(pack, trusted=(key.kid,))
 
 
+def test_bucket_and_variant_sub_objects_must_be_objects(tmp_path, key, mocklib):
+    # Same bug class as the two tests above, found by extending the fuzz coverage past the
+    # fields it had already caught: every bucket sub-field read with .get()/indexing as an
+    # object (requires, files, io, spec_caps, mesh) and a variant's desc could each be a
+    # scalar and crash the loader with AttributeError/TypeError instead of a clean refusal.
+    for key_name, bad in (
+        ("requires", "requires is not an object"),
+        ("files", "files is not an object"),
+        ("io", "io is not an object"),
+        ("spec_caps", "spec_caps is not an object"),
+        ("mesh", "mesh is not an object"),
+    ):
+        def fields(m, key_name=key_name):
+            minor_fields(m)
+            m["buckets"][0][key_name] = "not-an-object"
+        pack, _, _ = toy_pack(str(tmp_path / key_name), key, mocklib, mutate=fields)
+        with pytest.raises(P.PackError, match=bad):
+            P.verify(pack, trusted=(key.kid,))
+
+    def bad_desc(m):
+        minor_fields(m)
+        next(iter(m["variants"].values()))["desc"] = "not-an-object"
+    pack, _, _ = toy_pack(str(tmp_path / "desc"), key, mocklib, mutate=bad_desc)
+    with pytest.raises(P.PackError, match="desc is not an object"):
+        P.verify(pack, trusted=(key.kid,))
+
+    def bad_policy(m):
+        minor_fields(m)
+        m["spec"] = [{"target": "x", "drafter": "y", "policy": "not-an-object"}]
+    pack, _, _ = toy_pack(str(tmp_path / "policy"), key, mocklib, mutate=bad_policy)
+    with pytest.raises(P.PackError, match="policy is not an object"):
+        P.verify(pack, trusted=(key.kid,))
+
+
 # --- fail-closed load: signature, key, hashes, ABI, arch, runtime
 
 def test_toy_pack_loads_and_verifies(toy, key):
