@@ -256,6 +256,8 @@ def _prior_arch(prior, arch, engine=__version__, trusted=None):
         return None
     if "proved" in rec and not isinstance(rec["proved"], dict):
         return None
+    if "tol" in rec and not isinstance(rec["tol"], dict):
+        return None
     return rec
 
 
@@ -265,6 +267,8 @@ def _carryable(prior_rec, m, arch, engine=__version__):
         return {}
     pkeys = prior_rec["bucket_proof_keys"]
     proved = prior_rec.get("proved") or {}
+    tol = prior_rec.get("tol") if isinstance(prior_rec.get("tol"), dict) else {}
+    paired = {s["target"] for s in m.get("spec", [])}
     checked = set(prior_rec["targets"]) | set(prior_rec["pairs"])
     out = {}
     for b in m["buckets"]:
@@ -281,8 +285,10 @@ def _carryable(prior_rec, m, arch, engine=__version__):
         ck = sc.get("checkpoints", "none")
         if sc.get("max_beam", 1) > 1 or ck == "block" or (ck == "turn" and "restore" not in (proved.get(bid) or ())):
             continue
-        if b.get("batch") and P.lanes(b) > 1 and P.wanted("tolerance", single=False)(b) and bid not in (prior_rec.get("tol") or {}):
-            continue
+        if b.get("batch") and P.lanes(b) > 1 and bid not in paired and P.feature(b, "determinism") == "tolerance":
+            tv = tol.get(bid)
+            if isinstance(tv, bool) or not isinstance(tv, (int, float)) or not tv <= TOL_KL:
+                continue
         cur = bucket_proof_key(m, bid, engine=engine)
         if pk == cur:
             out[bid] = cur

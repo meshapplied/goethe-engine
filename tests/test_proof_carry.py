@@ -126,8 +126,17 @@ def test_tolerance_bucket_requires_a_carried_kl_result(monkeypatch):
     prior = dict(targets=[bid], pairs=[], bucket_proof_keys={bid: "f" * 64}, proved={})
 
     assert B._carryable(prior, m, "sm_120a") == {}
+    prior["tol"] = {bid: B.TOL_KL + 0.01}
+    assert B._carryable(prior, m, "sm_120a") == {}
     prior["tol"] = {bid: 0.0}
     assert B._carryable(prior, m, "sm_120a") == {bid: "f" * 64}
+
+    # Paired tolerance buckets and batch_invariant buckets do not record tol and must still carry without it.
+    prior_no_tol = dict(targets=[bid], pairs=[], bucket_proof_keys={bid: "f" * 64}, proved={})
+    assert B._carryable(prior_no_tol, {"buckets": [bucket], "spec": [{"target": bid}]}, "sm_120a") == {bid: "f" * 64}
+    inv_bucket = dict(bucket, determinism="batch_invariant", invariant_over=["batch"])
+    prior_inv = dict(targets=[bid], pairs=[], bucket_proof_keys={bid: "f" * 64}, proved={bid: ["batch"]})
+    assert B._carryable(prior_inv, {"buckets": [inv_bucket], "spec": []}, "sm_120a") == {bid: "f" * 64}
 
 
 def test_one_byte_change_invalidates_only_changed_bucket_and_carries_untouched(tmp_path, key, mocklib, monkeypatch):
