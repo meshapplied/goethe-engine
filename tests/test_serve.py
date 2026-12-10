@@ -112,6 +112,15 @@ def test_n_and_seed(srv):
     assert call(base, "/v1/completions", b)[1]["choices"] == j["choices"]
 
 
+def test_each_stream_choice_is_built_once(srv, monkeypatch):
+    seen, choice = [], serve.Choice
+    monkeypatch.setattr(serve, "Choice", lambda *a: seen.append(None) or choice(*a))
+    evs = sse(srv[0], "/v1/completions", dict(prompt="abc", max_tokens=4, seed=3, n=2, stream_options={"include_usage": True}))
+    assert len(seen) == 2
+    assert sorted(c["index"] for e in evs for c in e["choices"] if c["finish_reason"] == "length") == [0, 1]
+    assert evs[-1]["usage"]["completion_tokens"] == 8
+
+
 def test_errors(srv):
     base, _ = srv
     for path, body in (("/v1/completions", {}), ("/v1/completions", dict(prompt="a", logprobs=21)),
@@ -468,6 +477,17 @@ def test_a_turn_starts_inside_the_part_its_prompt_opened(prompt, want):
     import itertools
     got = [(k, "".join(v for _, v in g)) for k, g in itertools.groupby(t.feed([*_s("hm"), 1007, *_s("ok")], True), key=lambda p: p[0])]
     assert got == want
+
+
+def test_a_turn_without_markers_does_not_scan_the_prompt():
+    from goethe_engine.tokenizer import Turn
+
+    class Prompt:
+        def __reversed__(self):
+            pytest.fail("no marker can open a part")
+
+    for fmt in (None, dict(parts={}, edges={1010})):
+        assert Turn(_Chars(), fmt, Prompt()).feed(_s("ok"), final=True) == [("content", "o"), ("content", "k")]
 
 
 def test_a_chat_reply_starts_inside_the_part_its_prompt_opened(srv):
