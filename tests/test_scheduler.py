@@ -242,3 +242,36 @@ def test_max_num_seqs_defaults_to_the_backends_lanes():
         e.add_request(i, [1 + i % 7, 2], P(max_tokens=2))
     e.step()
     assert e.cfg.max_num_seqs == 100 and len(be.steps[0]) == 100
+
+
+def test_long_prefill_token_threshold_shares_step_with_short_prompts():
+    """long_prefill_token_threshold caps a long prompt's prefill chunk on both admission and running steps so short prompts
+    behind it or arriving mid-prefill finish prefill immediately; None keeps uncapped chunking up to max_num_batched_tokens."""
+    long_p, short1, short2 = prompt(64, 1), prompt(4, 20), prompt(4, 30)
+    eng, be = make(blocks=64, bs=4, max_num_batched_tokens=32, long_prefill_token_threshold=8, prefix_cache=False)
+    eng.add_request("long", long_p, P(max_tokens=3))
+    eng.add_request("s1", short1, P(max_tokens=3))
+    step1 = eng.step()
+    assert [len(w.tokens) for w in be.steps[0]] == [8, 4] and any(o.rid == "s1" and o.token_ids for o in step1)
+    eng.add_request("s2", short2, P(max_tokens=3))
+    step2 = eng.step()
+    assert [len(w.tokens) for w in be.steps[1]] == [8, 1, 4] and any(o.rid == "s2" and o.token_ids for o in step2)
+    outs = toks(step1 + step2 + run(eng))
+    assert outs[("long", 0)] == alone(long_p, P(max_tokens=3))[("r", 0)]
+    assert outs[("s1", 0)] == alone(short1, P(max_tokens=3))[("r", 0)]
+    assert outs[("s2", 0)] == alone(short2, P(max_tokens=3))[("r", 0)]
+    # None default: the long prompt takes the full budget on step 1 and leaves no room for s1
+    eng0, be0 = make(blocks=64, bs=4, max_num_batched_tokens=32, prefix_cache=False)
+    eng0.add_request("long", long_p, P(max_tokens=2))
+    eng0.add_request("s1", short1, P(max_tokens=2))
+    assert not eng0.step() and [len(w.tokens) for w in be0.steps[0]] == [32]
+
+
+@pytest.mark.parametrize("bad", (0, -1, 33, True, False, 1.5, "8"))
+def test_long_prefill_token_threshold_rejects_invalid_values(bad):
+    with pytest.raises(ValueError):
+        Config(max_num_batched_tokens=32, long_prefill_token_threshold=bad)
+    cfg = Config(max_num_batched_tokens=32)
+    cfg.long_prefill_token_threshold = bad
+    with pytest.raises(ValueError):
+        Engine(FakeBackend(), cfg)
