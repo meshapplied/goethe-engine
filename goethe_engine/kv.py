@@ -89,13 +89,15 @@ class RadixCache:
     def insert(self, tokens, blocks, start=0):
         """Index blocks for tokens[:len(blocks) * bs]; pages below start are known to be in the tree already.
 
-        Returns the tree's block for every page from start on (a block already indexed wins over the caller's)."""
+        Returns the tree's block for every page from start on (a block already indexed wins over the caller's).
+        O(path nodes + new pages) traversal at fixed block size, plus heap updates."""
         n, cur, i, canon = len(blocks), self.root, 0, []
+        page = self._page
         self.tick += 1
         while i < n:
-            child = cur.children.get(self._page(tokens, i))
+            child = cur.children.get(page(tokens, i))
             if child is None:
-                new = Node([self._page(tokens, j) for j in range(i, n)], list(blocks[i:]), cur)
+                new = Node([page(tokens, j) for j in range(i, n)], list(blocks[i:]), cur)
                 for b in new.blocks:
                     self.pool.incref(b)
                 new.last = self.tick
@@ -103,15 +105,23 @@ class RadixCache:
                 self._leaf(new)
                 canon += blocks[max(i, start):]
                 break
-            k = 0
-            while k < len(child.pages) and i + k < n and (i + k < start or child.pages[k] == self._page(tokens, i + k)):
-                k += 1
-            if k < len(child.pages):
-                self._split(child, k)
-            canon += child.blocks[max(0, start - i):]
+            size = len(child.pages)
+            end = i + size
+            if end > start or end > n:
+                limit = min(size, n - i)
+                known = max(0, start - i)
+                k = min(known, limit)
+                while k < limit and child.pages[k] == page(tokens, i + k):
+                    k += 1
+                if k < size:
+                    self._split(child, k)
+                if k > known:
+                    canon += child.blocks[known:]
+                end = i + k
             child.last = self.tick
-            self._leaf(child)
-            cur, i = child, i + k
+            if not child.children:
+                self._leaf(child)
+            cur, i = child, end
         return canon
 
     def evict(self, n):
