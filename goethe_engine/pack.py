@@ -114,6 +114,7 @@ def validate(m, loader_abi=ABI):
     need(pv[0] == la[0], f"pack abi {m['abi']} is major {pv[0]}; this loader ({loader_abi}) reads major {la[0]} (refused)")
     for k in ("compiler", "model", "arch", "cuda", "runtime", "contracts", "buckets"):
         need(k in m, f"manifest lacks {k}")
+    need(isinstance(m["model"], dict), "manifest model is not an object")
     ws = m["model"].get("weights")
     need(isinstance(ws, list) and ws and all(isinstance(w, dict) and isinstance(w.get("file"), str) for w in ws),
          "model.weights: the list of weight files the gates ran on")
@@ -144,8 +145,10 @@ def validate(m, loader_abi=ABI):
     raw = m.get("blob_raw", {})
     need(isinstance(raw, dict) and all(HEX.match(h) and isinstance(n, int) and not isinstance(n, bool) and 0 <= n <= MAX_RAW
                                        for h, n in raw.items()), "manifest blob_raw: {sha256: raw bytes <= 4 GiB}")
+    need(isinstance(m["buckets"], list), "manifest buckets is not a list")
     ids = set()
     for b in m["buckets"]:
+        need(isinstance(b, dict), "manifest bucket is not an object")
         for k in ("id", "role", "sku", "contract", "ncol", "maxctx", "files", "lib", "requires"):
             need(k in b, f"bucket {b.get('id')} lacks {k}")
         need(b["id"] not in ids, f"bucket id {b['id']} twice")
@@ -194,7 +197,9 @@ def validate(m, loader_abi=ABI):
     for b in m["buckets"]:
         need("image" not in (b.get("io") or {}) or any((e.get("io") or {}).get("media") == "image" and e["sku"] == b["sku"] for e in m["buckets"]),
              f"bucket {b['id']}: io.image needs an image encode bucket of its SKU")
+    need(isinstance(m.get("spec", []), list), "manifest spec is not a list")
     for s in m.get("spec", []):
+        need(isinstance(s, dict), "manifest spec entry is not an object")
         t, d, pol = by.get(s.get("target")), by.get(s.get("drafter")), s.get("policy") or {}
         if pol.get("kind") not in POLICIES:
             continue                                   # a policy this loader does not know: spec_pair skips it

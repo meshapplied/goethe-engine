@@ -92,6 +92,37 @@ def test_lanes_is_the_buckets_field_from_minor_4(tmp_path, key, mocklib, abi, la
         assert P.lanes(P.verify(pack, trusted=(key.kid,))["buckets"][0]) == want
 
 
+def test_manifest_model_must_be_an_object(tmp_path, key, mocklib):
+    # A manifest whose top-level "model" field is present but not an object (a fuzz-found
+    # shape: the model.weights check used to call .get() on it unconditionally and crash
+    # with an AttributeError instead of a PackError).
+    def fields(m):
+        minor_fields(m)
+        m["model"] = 0
+    pack, _, _ = toy_pack(str(tmp_path), key, mocklib, mutate=fields)
+    with pytest.raises(P.PackError, match="model is not an object"):
+        P.verify(pack, trusted=(key.kid,))
+
+
+def test_manifest_buckets_and_spec_entries_must_be_objects(tmp_path, key, mocklib):
+    # Fuzz-found: buckets[] and spec[] entries were read with .get()/indexing before
+    # anything checked they were objects, so a scalar in either position crashed with an
+    # AttributeError/TypeError instead of a clean PackError.
+    def bad_bucket(m):
+        minor_fields(m)
+        m["buckets"][0] = 0
+    pack, _, _ = toy_pack(str(tmp_path), key, mocklib, mutate=bad_bucket)
+    with pytest.raises(P.PackError, match="bucket is not an object"):
+        P.verify(pack, trusted=(key.kid,))
+
+    def bad_spec(m):
+        minor_fields(m)
+        m["spec"] = [0]
+    pack, _, _ = toy_pack(str(tmp_path / "b"), key, mocklib, mutate=bad_spec)
+    with pytest.raises(P.PackError, match="spec entry is not an object"):
+        P.verify(pack, trusted=(key.kid,))
+
+
 # --- fail-closed load: signature, key, hashes, ABI, arch, runtime
 
 def test_toy_pack_loads_and_verifies(toy, key):
