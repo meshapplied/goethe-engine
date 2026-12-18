@@ -11,8 +11,8 @@
  * (1.5 device edits off the host's); GCK_MOCK_ROW0 has every row of a step after the first read its state, GCK_MOCK_BATCH_NOISE moves a
  * batch's logits by under a step of their grid (tolerance numerics). 1.6 images: gc_encode_media hashes each item's patches into its rows; a KV row also folds a
  * supplied row's hash and its rope positions when they differ from its row position. */
+#define _POSIX_C_SOURCE 200112L
 #include <stddef.h>
-#define _POSIX_C_SOURCE 199309L
 #include "../../abi/gc.h"
 #include <math.h>
 #include <stdio.h>
