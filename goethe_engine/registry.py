@@ -1,7 +1,7 @@
 """Plugins: the platform backends a pack runs on, the model types the engine serves, and the device mesh a backend opens on.
 
 platform  a device family and its runtime (Platform: backend factory, device query with its arch rule, free memory, availability,
-          the most devices a mesh may span): cuda (gc-c, abi/gc.h) now; rocm, vulkan, metal are registered stubs that refuse
+          the most devices a mesh may span): cuda (gc-c, abi/gc.h) now; metal is a spike (mlx executor, reference models only); rocm, vulkan are registered stubs that refuse
 model type  how a model is served: decoder (Engine: prefill, decode, speculative rounds), embedding (EmbedRunner: one pooled encoder
           pass per sequence, no decode loop), encoder-decoder (Seq2SeqRunner: the encoder once per sequence into a cross KV pool, then
           the Engine loop; whisper-style ASR, nemotron speech), media (MediaRunner: prompt chunks, media items encoded into rows by the
@@ -30,6 +30,28 @@ def _gc_c(pack, weights, *, mesh, model_type="decoder", **kw):
         return GcSeq2Seq(pack, weights, device=mesh.devices[0], **kw)
     from .gc_c import GcBackend
     return GcBackend(pack, weights, device=mesh.devices[0], **kw)
+
+
+def _metal(pack, weights, *, mesh, model_type="decoder", **kw):
+    """Spike: serves a ref.RefModel passed as weights (pack None) through the mlx executor; pack files are not served on metal yet."""
+    from .ref import RefModel
+    if model_type != "decoder" or not isinstance(weights, RefModel):
+        raise NotImplementedError("platform metal: serves only decoder reference models (weights=RefModel, pack=None) so far")
+    from .mlx_exec import MlxBackend
+    return MlxBackend(weights, **kw)
+
+
+def _metal_device(i=None):
+    from .mlx_exec import device
+    return device(i)
+
+
+def _metal_available():
+    try:
+        from .mlx_exec import available
+        return available()
+    except ImportError:
+        return False
 
 
 def _cuda_available():
@@ -69,7 +91,8 @@ def _media(backend, cfg):
     return MediaRunner(backend, cfg)
 
 
-PLATFORMS = {"cuda": Platform(_gc_c, P.device, P.device_free, _cuda_available), "rocm": None, "vulkan": None, "metal": None}  # None: planned
+PLATFORMS = {"cuda": Platform(_gc_c, P.device, P.device_free, _cuda_available), "rocm": None, "vulkan": None,
+             "metal": Platform(_metal, _metal_device, lambda i: None, _metal_available)}  # None: planned
 MODEL_TYPES = {"decoder": _decoder, "encoder-decoder": _seq2seq, "embedding": _embedding, "media": _media}  # model.type -> runner factory (None: planned)
 
 
@@ -127,7 +150,7 @@ def platform_of(pack):
     have = [p for p in named if PLATFORMS.get(p)]
     if len(have) == 1:
         return have[0]
-    seen = [p for p in (have or [k for k, v in PLATFORMS.items() if v]) if PLATFORMS[p].available()]
+    seen = [p for p in (have or [k for k, v in PLATFORMS.items() if v and k != "metal"]) if PLATFORMS[p].available()]  # metal serves no pack: never a fallback guess
     if len(seen) == 1:
         return seen[0]
     raise P.PackError(f"platform: the pack names {named or 'none readable'}, visible plugins {seen or 'none'}; pass platform= explicitly")
