@@ -24,6 +24,7 @@ Add `[serve]` for tokenizers and chat templates, `[ref]` for the CPU reference m
 The server listens on 127.0.0.1:30000 and speaks `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`,
 `/v1/audio/transcriptions`, `/v1/models`, `/tokenize`, `/detokenize` and `/metrics` (Prometheus text), plus Anthropic's `/v1/messages` (and `/v1/messages/count_tokens`) and OpenAI's
 `/v1/responses` (stateless), which are chat requests in another shape, so Claude Code and Codex can use a model directly. To try the API without a GPU, run `goethe-engine serve --ref`.
+Each `/v1/chat/completions` and `/v1/completions` response carries a receipt of the open: `system_fingerprint` is `fp_<id>`, and `x_goethe_receipt` (the whole object: `pack` manifest sha256, `engine`, `platform`, `arch`, `tier` reference | invariant | tolerance, `det` the `--numerics` asked, `check` sha256 of the pack's passing `.check.json`, `signer` key id; unknown is `null`) is in the body, or in each choice's final stream chunk. `GET /v1/receipts/rcpt_<id>` returns it too. Computed once at start.
 The other commands (checking a pack or a pack index) are in the CLI reference below.
 
 ## Safe by default
