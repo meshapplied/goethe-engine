@@ -120,6 +120,7 @@ class Scheduler:
         self.waiting, self.running = [], []
         self._running_unsorted = False
         self.preemptions = 0
+        self.debt = False   # a prefill had demand and got no row last step
 
     def add(self, seq):
         self.waiting.append(seq)
@@ -168,9 +169,34 @@ class Scheduler:
             running.sort(key=_KEY)
             self._running_unsorted = False
         trees, self.invalid = None, 0
+        # Decode first: every decode owns a row before any draft or prefill chunk; a prefill that got no row last step
+        # (its debt) is owed one now, so under any load it waits one step and a decode misses one step in a row, at most.
+        decs = [s for s in running if len(s.tokens) - s.computed == 1 and s.nout]   # a prompt's last row is prefill
+        pdemand = len(decs) < len(running) or bool(self.waiting and len(running) < cfg.max_num_seqs)
+        left, allow, prows = budget - bool(self.debt and pdemand), {}, 0
+        for s in decs:
+            allow[s.sid] = a = min(left, 1)
+            left -= a
+        hold = sum(allow.values())   # rows the decodes not yet reached keep; prefill chunks take the rest
         if self.drafter and cfg.spec_k and not self.spec_round:
-            dec = [s for s in running if len(s.tokens) - s.computed == 1 and s.limit - s.nout > 1
-                   and (s.nout or not strict(s))]  # token 0 of a strict request: the prompt's own sample
+            dec = []   # only the sequences whose drafts the budget will verify: a draft costs the drafter's reads, so none is wasted
+            tree = getattr(self.drafter, "needs", {}).get("tree", True)   # a tree holds spec_k nodes at any depth; a chain, what is left of the limit
+            for j, s in enumerate(decs):
+                k = min(cfg.spec_k, s.limit - s.nout - 1) if not tree else cfg.spec_k if s.limit - s.nout > 1 else 0
+                if not allow[s.sid] or k < 1:
+                    continue
+                if strict(s):   # a strict tree is never cut: it runs whole, taking the rows of the last decodes, or waits
+                    last = [d for d in reversed(decs[j + 1:]) if allow[d.sid]]
+                    if left + len(last) < k:
+                        left, allow[s.sid], hold = left + 1, 0, hold - 1
+                        continue
+                    while left < k:
+                        allow[last.pop(0).sid] = 0
+                        left, hold = left + 1, hold - 1
+                allow[s.sid] += (e := min(left, k))
+                left, hold = left - e, hold + e
+                if e:
+                    dec.append(s)
             if dec:
                 trees = {}
                 for s, t in zip(dec, self.drafter.propose(dec, cfg.spec_k)):
@@ -185,29 +211,39 @@ class Scheduler:
         while i < len(running) and budget > 0:
             s = running[i]
             rem = len(s.tokens) - s.computed
+            if rem == 1 and s.nout:
+                a = allow.pop(s.sid, 0)
+                hold -= a
+                lim = min(a, budget)
+            else:
+                lim = budget - hold
+            if lim < 1:
+                i += 1
+                continue
             need = chunk(s, rem, snaps, self.vocab, cap) if rem > 1 else rem
             t = trees.get(s.sid, empty) if trees else empty
             nt = len(t.tokens)
             n = need + nt
-            if n > budget:
+            if n > lim:
                 if nt:
                     if strict(s):
                         i += 1
                         continue
-                    t = t.cut(budget - need)
+                    t = t.cut(lim - need)
                     nt = len(t.tokens)
-                n = budget
+                n = lim
             spec = spec_round and rem == 1 and s.computed + self.spec_width <= cfg.max_model_len
             res_n = self.spec_width if spec else n
             while (pairs := reserve(s, s.computed + res_n)) is None:
                 if nt and not strict(s):
-                    t, nt, n = empty, 0, need if need < budget else budget
+                    t, nt, n = empty, 0, need if need < lim else lim
                     res_n = n
                     continue
                 if spec:
                     spec, res_n = False, n
                     continue
                 victim = running[-1]
+                hold -= allow.pop(victim.sid, 0)
                 self._preempt(victim)
                 preempted = True
                 if victim is s:
@@ -218,8 +254,12 @@ class Scheduler:
                 copies += pairs
             items.append(Item(s, n, t, spec))
             budget -= n
+            prows += 0 if rem == 1 and s.nout else n
             i += 1
-        if preempted or not self.waiting:
+        if preempted:
+            return items, copies
+        if not self.waiting:
+            self.debt = pdemand and not prows
             return items, copies
         seen = set()
         for s in self._order():
@@ -254,4 +294,6 @@ class Scheduler:
             if n:
                 items.append(Item(s, n, empty))
             budget -= n
+            prows += n
+        self.debt = pdemand and not prows
         return items, copies
