@@ -26,6 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import numerics_kw as NK, pack as P_
 from .errors import EngineError, InvalidParameter, Refused
+from .replicas import ReplicaSet
 from .tokenizer import ByteTokenizer, HFTokenizer, Turn, calls, kinds
 
 MAX_BODY = 8 << 20
@@ -1157,13 +1158,19 @@ def build(args):
             raise SystemExit("--weights takes the target model (a GGUF file, or a checkpoint directory) and optionally a drafter file (speculative pair)")
         from . import api
         media = registry.pack_type(args.pack) == "media"         # a media model's weights are its projector and its text model
-        mo = api.Model([args.pack] + list(args.overlay or []), args.weights if media else args.weights[0],
-                       drafter=args.weights[1] if len(args.weights) > 1 and not media else None,
-                       device=args.device, store=args.store, B=args.max_running_requests or 8, numerics=args.numerics, act=args.act, index=args.index,
-                       kv=args.kv, pool_tokens=pool, config=dict(max_num_seqs=args.max_running_requests, max_model_len=args.context_length,
-                                                                 max_num_batched_tokens=args.max_num_batched_tokens,
-                                                                 long_prefill_token_threshold=args.long_prefill_token_threshold,
-                                                                 kv_dtype=None if args.kv == "auto" else args.kv))
+        def open_one(device):
+            return api.Model([args.pack] + list(args.overlay or []), args.weights if media else args.weights[0],
+                           drafter=args.weights[1] if len(args.weights) > 1 and not media else None,
+                           device=device, store=args.store, B=args.max_running_requests or 8, numerics=args.numerics, act=args.act, index=args.index,
+                           kv=args.kv, pool_tokens=pool, config=dict(max_num_seqs=args.max_running_requests, max_model_len=args.context_length,
+                                                                     max_num_batched_tokens=args.max_num_batched_tokens,
+                                                                     long_prefill_token_threshold=args.long_prefill_token_threshold,
+                                                                     kv_dtype=None if args.kv == "auto" else args.kv))
+        devs = [args.device] if args.dp == 1 else list(range(args.dp))   # dp: one whole copy per device ordinal 0 .. dp-1
+        mos = [open_one(d) for d in devs]
+        mo = mos[0]
+        if len(mos) > 1 and mo.type != "decoder":
+            raise SystemExit(f"--dp {args.dp}: only decoder packs run data parallel, not {mo.type}")
         if mo.type == "media":                   # the library tokenizes; the text model GGUF carries the template and the pieces
             return mo.runner, None, args.context_length or mo.backend.bucket["maxctx"]
         tdir = args.tokenizer or os.path.dirname(os.path.abspath(args.weights[0]))
@@ -1171,6 +1178,7 @@ def build(args):
             raise SystemExit("no tokenizer: pass --tokenizer DIR (a Hugging Face tokenizer directory)")
         tok = HFTokenizer(tdir)
         if mo.type == "decoder":
+            mo.runner = ReplicaSet([m.runner for m in mos]) if len(mos) > 1 else mo.runner
             mo.runner.eos = set(tok.eos_ids)        # the pack opens (and is verified) before the tokenizer is read
         ctx = mo.cfg.max_model_len if mo.cfg else args.context_length or mo.backend.max_len   # clamped to the handle's limit
         return mo.runner, tok, ctx
@@ -1233,6 +1241,8 @@ def parser():
     ap.add_argument("--store", metavar="DIR", help="pack 4 blob store directory (default $GOETHE_BLOB_STORE)")
     ap.add_argument("--index", metavar="DIR", help="the signed pack index (index.json, index.sig) whose entry's spec cell chooses a pair or "
                                                    "its target alone where the pack has no pack check record")
+    ap.add_argument("--dp", type=positive, default=1, metavar="N", help="data parallel: N replicas of the pack on devices 0 .. N-1 (decoder packs), "
+                                                                        "routed by cached prefix then load; --device is ignored")
     ap.add_argument("--device", type=int, default=-1, help="device ordinal (default: the current device)")
     return ap
 

@@ -8,6 +8,7 @@ import array
 import ctypes as C
 import os
 import sys
+import threading
 
 import numpy as np
 
@@ -936,7 +937,17 @@ class GcBackend:
             res = lg if nr == lg.shape[0] else lg[:nr]
         return (res, ft) if nf else res
 
+    def bind_thread(self):
+        """Pin this handle to the calling thread (data parallel: one thread per replica; the runtime sets its device per ABI entry only if
+        each handle is driven from one thread, see REPORT). Later ABI calls from another thread fail."""
+        self._thread = threading.get_ident()
+
+    def _own(self):
+        t = getattr(self, "_thread", None)
+        assert t is None or t == threading.get_ident(), "a replica's handle is driven from its own thread only"
+
     def step(self, work, pad_cols=0):
+        self._own()
         if not hasattr(self, "_slots"):
             self._init_bufs()
         slot = self._slots[0]
@@ -947,6 +958,7 @@ class GcBackend:
 
     def step_begin(self, work, pad_cols=0):
         """ABI 1.3 GC_L_ASYNC: enqueue step on the handle's FIFO queue (depth <= 2) and return slot token."""
+        self._own()
         if not hasattr(self, "_slots"):
             self._init_bufs()
         self._slot_i ^= 1
@@ -960,6 +972,7 @@ class GcBackend:
 
     def step_wait(self, handle):
         """ABI 1.3 GC_L_ASYNC: wait for the oldest in-flight step and unpack its output."""
+        self._own()
         slot, _ = handle
         try:
             self._ck(self.L.gc_step_wait(self.h, slot.out_ref))
@@ -985,15 +998,19 @@ class GcBackend:
             self.release(sid)
 
     def commit(self, sid, base, path):
+        self._own()
         self._ck(self.L.gc_commit(self.h, sid, base, arr(C.c_uint32, path), len(path)))
 
     def save_state(self, sid, snap):
+        self._own()
         self._ck(self.L.gc_state_save(self.h, sid, snap))
 
     def restore_state(self, snap, sid):
+        self._own()
         self._ck(self.L.gc_state_restore(self.h, snap, sid))
 
     def copy_blocks(self, pairs):
+        self._own()
         self._ck(self.L.gc_copy_blocks(self.h, arr(C.c_uint32, [s for s, _ in pairs]),
                                        arr(C.c_uint32, [d for _, d in pairs]), len(pairs)))
 
