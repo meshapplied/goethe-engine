@@ -6,7 +6,7 @@ model type  how a model is served: decoder (Engine: prefill, decode, speculative
           pass per sequence, no decode loop), encoder-decoder (Seq2SeqRunner: the encoder once per sequence into a cross KV pool, then
           the Engine loop; whisper-style ASR, nemotron speech), media (MediaRunner: prompt chunks, media items encoded into rows by the
           pack's media library, then the decode)
-mesh      devices and parallel axes (dp tp pp ep sp); the API takes a mesh everywhere, one device is the only size served now
+mesh      devices and parallel axes (dp tp pp ep sp); the API takes a mesh everywhere, one device per backend; dp is N backends (open_replicas), tp pp ep sp refuse
 
 A new platform, model type or parallel axis is one entry here plus its module; nothing else names them."""
 import ctypes
@@ -165,13 +165,23 @@ def open_backend(pack, weights, *, mesh=None, platform=None, model_type=None, **
         raise ValueError(f"platform {platform!r}: one of {sorted(PLATFORMS)}")
     if PLATFORMS[platform] is None:
         raise _planned("platform", platform, [k for k, v in PLATFORMS.items() if v])
-    if mesh.size > PLATFORMS[platform].max_devices:
+    dp, pure = mesh.axes.get("dp", 1), set(mesh.key) <= {"dp"}   # dp replicas are whole copies, one device each (open_replicas); tp/pp/ep/sp span devices
+    if not pure and (dp > 1 or mesh.size > PLATFORMS[platform].max_devices):
         raise NotImplementedError(f"mesh {mesh.axes} over {mesh.size} devices: multi-device parallelism ({' '.join(P.MESH_AXES)}) "
                                   f"is not implemented on {platform} yet; open on Mesh.single(device)")
+    if dp > 1:
+        raise ValueError(f"mesh {mesh.axes}: a dp mesh is N backends, one per device: use open_replicas")
     t = model_type or pack_type(pack)
     if MODEL_TYPES.get(t) is None:
         raise _planned("model type", t, [k for k, v in MODEL_TYPES.items() if v])
     return PLATFORMS[platform].backend(pack, weights, mesh=mesh, model_type=t, **kw)
+
+
+def open_replicas(pack, weights, mesh, **kw):
+    """One backend per device of a pure dp mesh, each opened on Mesh.single(its device) (tp/pp/ep/sp refuse as in open_backend)."""
+    if set(mesh.key) - {"dp"}:
+        raise NotImplementedError(f"mesh {mesh.axes}: only the dp axis is implemented; tp/pp/ep/sp over {mesh.size} devices is not")
+    return [open_backend(pack, weights, mesh=Mesh.single(d), **kw) for d in mesh.devices]
 
 
 def model_type(m):
