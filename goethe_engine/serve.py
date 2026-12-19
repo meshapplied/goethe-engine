@@ -10,10 +10,12 @@ token deltas out to per-request queues. Localhost by default."""
 import argparse
 import base64
 import bisect
+import hashlib
 import hmac
 import json
 import math
 import os
+import platform
 import queue
 import sys
 import threading
@@ -172,6 +174,7 @@ class Server:
         self.lock, self.glock, self.instruction = threading.Lock(), threading.Lock(), None   # glock: the grammar compiler's build only
         self.pending, self.wake, self.stop, self.dead = {}, threading.Event(), False, None
         self.created = int(time.time())
+        self.receipt = None
         self.hist = {k: [[0] * (len(b) + 1), 0.0] for k, b in HIST.items()}   # per bucket (the last: above every bound), sum
         self.thread = threading.Thread(target=self._loop, daemon=True, name="engine")
 
@@ -418,6 +421,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"object": "list", "data": [dict(id=s.name, object="model", created=s.created,
                                                                     owned_by="goethe-engine", max_model_len=s.ctx,
                                                                     kind=KIND_WORD["embedding" if s.embedding else "media" if s.media else "encoder-decoder" if s.seq2seq else "decoder"])]})
+        if path.startswith("/v1/receipts/") and s.receipt and path[13:] == s.receipt["id"]:
+            return self._json(200, s.receipt)
         self._error(ApiError(404, f"no route {path}", "not_found_error"))
 
     def do_POST(self):
@@ -881,7 +886,9 @@ class ChatOut:
         self.lp_on = body.get("logprobs") not in (None, False)
 
     def mk(self, ch, **kw):
-        return dict(id=self.cid, object=self.obj, created=int(time.time()), model=self.h.srv.name, choices=ch, **kw)
+        r = self.h.srv.receipt
+        fp = dict(system_fingerprint="fp_" + r["id"][5:]) if r else {}   # fp_<receipt id>: the id the receipt is served under
+        return dict(id=self.cid, object=self.obj, created=int(time.time()), model=self.h.srv.name, choices=ch, **fp, **kw)
 
     def delta(self, i, k, v, c=None):
         lp = {"logprobs": self.lps(c, c.unsent())} if self.lp_on and c else {}
@@ -913,7 +920,7 @@ class ChatOut:
         self.h._sse(self.mk([self.delta(i, k, v, c)]))
 
     def finish(self, i, c):
-        self.h._sse(self.mk([dict(self.delta(i, "content", "", c), finish_reason=c.finish)]))
+        self.h._sse(self.mk([dict(self.delta(i, "content", "", c), finish_reason=c.finish)], x_goethe_receipt=self.h.srv.receipt))
 
     def done(self, u):
         if self.usage_on:
@@ -932,7 +939,7 @@ class ChatOut:
             msg = dict(role="assistant", content=c.text if c.text or not c.calls else None)
             msg.update({k: v for k, v in (("reasoning_content", c.reasoning), ("tool_calls", c.calls)) if v})
             return dict(index=i, finish_reason=c.finish, message=msg, **lp)
-        return self.mk([final(i, c) for i, c in enumerate(chs)], usage=u)
+        return self.mk([final(i, c) for i, c in enumerate(chs)], usage=u, x_goethe_receipt=self.h.srv.receipt)
 
 
 class MessagesOut:
@@ -1091,6 +1098,25 @@ def decode_audio(data, rate):
     return np.frombuffer(r.stdout, np.float32).copy()
 
 
+TIERS = {"exact": "reference", "batch_invariant": "invariant", "tolerance": "tolerance"}   # buckets[].determinism -> receipt tier
+
+
+def make_receipt(backend, args):
+    """The receipt of this open (computed once, here): what a client needs to re-verify the pack that answers. A field the open does not know is
+    None, never a guess; a backend without a pack (the reference model, a mock) has pack None and tier "reference"."""
+    from . import __version__
+    st, b = getattr(backend, "stage", None), getattr(backend, "bucket", None)
+    r = dict(pack=getattr(st, "manifest_sha256", None), engine=__version__, platform=f"{sys.platform}/{platform.machine()}",
+             arch=((b or {}).get("requires") or {}).get("arch"), tier="reference", det=None, check=None, signer=getattr(st, "keyid", None))
+    if st is not None and b is not None:
+        r["tier"], r["det"] = TIERS.get(b.get("determinism"), b.get("determinism")), args.numerics
+        if getattr(args, "pack", None) and backend.record(args.pack):   # a passing record only: the file's bytes, as pack check wrote them
+            with open(args.pack + ".check.json", "rb") as f:
+                r["check"] = hashlib.sha256(f.read()).hexdigest()
+    r["id"] = "rcpt_" + hashlib.sha256(json.dumps(r, sort_keys=True).encode()).hexdigest()[:24]
+    return r
+
+
 def build(args):
     """(engine, tokenizer, ctx) from the CLI args: a pack backend, or the CPU reference model with --ref."""
     from . import registry
@@ -1217,6 +1243,7 @@ def make_server(args):
                max_waiting_requests=getattr(args, "max_waiting_requests", None),
                request_timeout=getattr(args, "request_timeout", None))
     s.instruction = getattr(args, "instruction", None)
+    s.receipt = make_receipt(getattr(eng, "backend", None), args)
     s.thread.start()
     h = type("H", (Handler,), {"srv": s})
     httpd = ThreadingHTTPServer((args.host, args.port), h)

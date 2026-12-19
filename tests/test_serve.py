@@ -1,4 +1,5 @@
 """goethe-engine serve on the CPU reference model: routes, SSE, auth, errors, concurrent batching."""
+import hashlib
 import json
 import re
 import threading
@@ -1013,3 +1014,27 @@ def test_long_prefill_token_threshold_cli_wiring_and_validation(monkeypatch):
     with pytest.raises(SystemExit, match="^goethe-engine: REFUSED: --long-prefill-token-threshold 4096 exceeds"):
         serve.main(["--pack", "p", "--weights", "w", "--long-prefill-token-threshold", "4096"])
     assert not got, "refused before the pack opens"
+
+
+def test_every_completion_carries_one_stable_receipt(srv):
+    base, s = srv
+    r = s.receipt
+    assert r["pack"] is None and r["tier"] == "reference" and r["check"] is None and r["signer"] is None and r["det"] is None
+    chat = dict(messages=[{"role": "user", "content": "hi"}], max_tokens=3, temperature=0)
+    a, b = call(base, "/v1/chat/completions", chat)[1], call(base, "/v1/chat/completions", chat)[1]
+    assert a["x_goethe_receipt"] == b["x_goethe_receipt"] == r and a["system_fingerprint"] == b["system_fingerprint"] == "fp_" + r["id"][5:]
+    assert call(base, "/v1/completions", dict(prompt="a", max_tokens=2))[1]["x_goethe_receipt"] == r
+    ch = sse(base, "/v1/chat/completions", chat)
+    assert {c["system_fingerprint"] for c in ch} == {a["system_fingerprint"]} and ch[-1]["x_goethe_receipt"] == r
+    assert call(base, "/v1/receipts/" + r["id"]) == (200, r) and call(base, "/v1/receipts/rcpt_x")[0] == 404
+
+
+def test_a_pack_receipt_names_what_the_open_knows_and_nothing_else(tmp_path):
+    from types import SimpleNamespace as N
+    st, b = N(manifest_sha256="ab" * 32, keyid="k1"), dict(determinism="batch_invariant", requires=dict(arch="sm_90"))
+    be = N(stage=st, bucket=b, record=lambda p: {})
+    r = serve.make_receipt(be, N(numerics="invariant", pack=str(tmp_path / "p.gcpack")))
+    assert (r["pack"], r["signer"], r["tier"], r["det"], r["arch"], r["check"]) == ("ab" * 32, "k1", "invariant", "invariant", "sm_90", None)
+    (tmp_path / "p.gcpack.check.json").write_bytes(b"{}")
+    be.record = lambda p: {"pairs": 1}
+    assert serve.make_receipt(be, N(numerics="tolerance", pack=str(tmp_path / "p.gcpack")))["check"] == hashlib.sha256(b"{}").hexdigest()
