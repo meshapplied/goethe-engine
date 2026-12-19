@@ -282,7 +282,7 @@ class GcBackend:
     def __init__(self, pack, weights, *, B=None, ctx=None, contract=None, sku=None, pool_blocks=None, pool_tokens=None,
                  drafter_weights=None, policy=None, trusted=None, device=-1, cache_bytes=None,
                  numerics="invariant", act="auto", kv="auto", store=None, plen=None, price=None, allow_broken=False, bucket=None,
-                 seqs=None, index=None, cells=True, spec=None):
+                 seqs=None, index=None, cells=True, spec=None, rank=None, mesh_blob=None):
         """bucket: open exactly this manifest bucket id (verification: a batch bucket with its ladder, a stream bucket alone, a prefill
         bucket beside the narrowest batch ladder of its contract; with drafter weights, the pair whose target it is) instead of selecting; spec: with drafter weights, open the spec entry of that name (pack check proves each). store: the pack 4 blob store (P.open_store). plen: the prompt length the handle serves (picks among priced prefill buckets). cache_bytes: one byte budget for the prefix cache of a page pack (no paged KV) or a bounded paged pack: its snapshot pages, each a slot of bytes, held with the KV blocks of the prefixes they end (None: P.STATE_PAGES pages; 0: none).
         seqs: the concurrency the caller pins (its max_num_seqs; None: the pair's lanes). pool_tokens: the KV pool pinned in tokens (serve
@@ -290,6 +290,8 @@ class GcBackend:
         (index.json, index.sig). A pair's spec cell (pack check's record beside the pack, else the index entry of this manifest and arch)
         opens its target alone instead where it measured the pair slower at every count up to that concurrency, else the pair, whose
         rounds turn off per step where it measured them slower; cells=False reads none (pack check's own handles)."""
+        if mesh_blob is not None:   # shortcut: gc_open has no mesh blob / rank field yet (brazer R367 defines it), refuse rather than open one rank alone
+            raise NotImplementedError(f"rank {rank}: this gc ABI cannot open a tp / ep rank (no mesh blob in gc_open)")
         if B is None:
             B = 1 if drafter_weights is not None else 8
         self.h = self.stage = None
