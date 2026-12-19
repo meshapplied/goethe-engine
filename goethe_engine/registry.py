@@ -6,10 +6,12 @@ model type  how a model is served: decoder (Engine: prefill, decode, speculative
           pass per sequence, no decode loop), encoder-decoder (Seq2SeqRunner: the encoder once per sequence into a cross KV pool, then
           the Engine loop; whisper-style ASR, nemotron speech), media (MediaRunner: prompt chunks, media items encoded into rows by the
           pack's media library, then the decode)
-mesh      devices and parallel axes (dp tp pp ep sp); the API takes a mesh everywhere, one device per backend; dp is N backends (open_replicas), tp pp ep sp refuse
+mesh      devices and parallel axes (dp tp pp ep sp); the API takes a mesh everywhere; dp is N backends (open_replicas); tp / ep on a lockstep
+          platform is R rank handles behind one MeshBackend (mesh.py) where the pack declares that mesh; pp sp refuse
 
 A new platform, model type or parallel axis is one entry here plus its module; nothing else names them."""
 import ctypes
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import os
@@ -29,7 +31,7 @@ def _gc_c(pack, weights, *, mesh, model_type="decoder", **kw):
         from .seq2seq import GcSeq2Seq
         return GcSeq2Seq(pack, weights, device=mesh.devices[0], **kw)
     from .gc_c import GcBackend
-    return GcBackend(pack, weights, device=mesh.devices[0], **kw)
+    return GcBackend(pack, weights, device=mesh.devices[kw.get("rank", 0)], **kw)   # a rank handle: its own device of the group
 
 
 def _metal(pack, weights, *, mesh, model_type="decoder", **kw):
@@ -69,6 +71,8 @@ class Platform:
     free: object            # ordinal -> free device bytes, or None
     available: object       # () -> True when a device of this platform is visible
     max_devices: int = 1    # the most devices one mesh may span on this platform
+    lockstep: bool = False  # tp / ep run as one handle per rank (backend(..., rank=, mesh_blob=)) under a MeshBackend
+    mesh_id: object = None  # (pack, mesh) -> the bytes every rank of a group opens with (NCCL unique id), made once by the pack's runtime
 
 
 def _decoder(backend, cfg, **kw):
@@ -91,7 +95,7 @@ def _media(backend, cfg):
     return MediaRunner(backend, cfg)
 
 
-PLATFORMS = {"cuda": Platform(_gc_c, P.device, P.device_free, _cuda_available), "rocm": None, "vulkan": None,
+PLATFORMS = {"cuda": Platform(_gc_c, P.device, P.device_free, _cuda_available, lockstep=True), "rocm": None, "vulkan": None,
              "metal": Platform(_metal, _metal_device, lambda i: None, _metal_available)}  # None: planned
 MODEL_TYPES = {"decoder": _decoder, "encoder-decoder": _seq2seq, "embedding": _embedding, "media": _media}  # model.type -> runner factory (None: planned)
 
@@ -166,7 +170,12 @@ def open_backend(pack, weights, *, mesh=None, platform=None, model_type=None, **
     if PLATFORMS[platform] is None:
         raise _planned("platform", platform, [k for k, v in PLATFORMS.items() if v])
     dp, pure = mesh.axes.get("dp", 1), set(mesh.key) <= {"dp"}   # dp replicas are whole copies, one device each (open_replicas); tp/pp/ep/sp span devices
-    if not pure and (dp > 1 or mesh.size > PLATFORMS[platform].max_devices):
+    plat = PLATFORMS[platform]
+    if plat.lockstep and mesh.key and set(mesh.key) <= {"tp", "ep"}:
+        return _open_mesh(pack, weights, mesh, plat, platform, model_type, **kw)
+    if plat.lockstep and dp > 1 and set(mesh.key) <= {"dp", "tp", "ep"}:
+        raise ValueError(f"mesh {mesh.axes}: a dp mesh is N backends (each a tp x ep group): use open_replicas")
+    if not pure and (dp > 1 or mesh.size > plat.max_devices):
         raise NotImplementedError(f"mesh {mesh.axes} over {mesh.size} devices: multi-device parallelism ({' '.join(P.MESH_AXES)}) "
                                   f"is not implemented on {platform} yet; open on Mesh.single(device)")
     if dp > 1:
@@ -177,11 +186,46 @@ def open_backend(pack, weights, *, mesh=None, platform=None, model_type=None, **
     return PLATFORMS[platform].backend(pack, weights, mesh=mesh, model_type=t, **kw)
 
 
+def _open_mesh(pack, weights, mesh, plat, platform, model_type, *, mesh_blob=None, consensus=False, **kw):
+    """A tp / ep group: one rank handle per device (rank = index in mesh.devices), opened together (the ranks' communicator init
+    rendezvous), under a MeshBackend. Refused unless the pack declares a bucket of this mesh. mesh_blob: the communicator id bytes
+    (default: plat.mesh_id(pack, mesh), made once for the group)."""
+    from .mesh import MeshBackend
+    m = _manifest(pack)
+    if m is None:
+        raise P.PackError(f"mesh {mesh.axes}: the pack's manifest is unreadable")
+    P.restrict(m, platform=platform, mesh=mesh.key)   # PackError unless the manifest declares this mesh
+    t = model_type or pack_type(pack)
+    if t != "decoder":
+        raise NotImplementedError(f"mesh {mesh.axes}: only decoder packs run tp / ep lockstep, not {t}")
+    if mesh_blob is None:
+        if plat.mesh_id is None:
+            raise NotImplementedError(f"mesh {mesh.axes}: platform {platform} has no mesh_id; pass mesh_blob=")
+        mesh_blob = plat.mesh_id(pack, mesh)
+    with ThreadPoolExecutor(mesh.size) as ex:   # all ranks at once: opening one blocks until its peers join
+        fs = [ex.submit(plat.backend, pack, weights, mesh=mesh, model_type=t, rank=r, mesh_blob=mesh_blob, **kw) for r in range(mesh.size)]
+        done, err = [], None
+        for f in fs:
+            try:
+                done.append(f.result())
+            except BaseException as e:
+                err = err or e
+    if err is not None:
+        for b in done:
+            b.close()
+        raise err
+    return MeshBackend(done, consensus)
+
+
 def open_replicas(pack, weights, mesh, **kw):
-    """One backend per device of a pure dp mesh, each opened on Mesh.single(its device) (tp/pp/ep/sp refuse as in open_backend)."""
-    if set(mesh.key) - {"dp"}:
+    """One backend per dp replica: a pure dp mesh is one device each (Mesh.single); with tp / ep (lockstep platforms) each replica is the
+    next tp x ep devices as one MeshBackend. pp / sp refuse as in open_backend."""
+    rest = {k: v for k, v in mesh.axes.items() if k != "dp"}
+    if set(mesh.key) - {"dp"} and not (set(mesh.key) <= {"dp", "tp", "ep"} and PLATFORMS[kw.get("platform") or platform_of(pack)].lockstep):
         raise NotImplementedError(f"mesh {mesh.axes}: only the dp axis is implemented; tp/pp/ep/sp over {mesh.size} devices is not")
-    return [open_backend(pack, weights, mesh=Mesh.single(d), **kw) for d in mesh.devices]
+    r = mesh.size // mesh.axes.get("dp", 1)
+    return [open_backend(pack, weights, mesh=Mesh(mesh.devices[i:i + r], rest) if r > 1 else Mesh.single(mesh.devices[i]), **kw)
+            for i in range(0, mesh.size, r)]
 
 
 def model_type(m):

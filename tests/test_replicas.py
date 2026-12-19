@@ -121,9 +121,9 @@ def test_gcbackend_calls_stay_on_the_bound_thread():
 
 
 def test_registry_dp_only():
-    with pytest.raises(NotImplementedError, match="multi-device"):
+    with pytest.raises(ValueError, match="open_replicas"):   # cuda is lockstep: dp x tp is replicas of mesh groups
         R.open_backend("x.gcpack", [], mesh=R.Mesh((0, 1, 2, 3), {"dp": 2, "tp": 2}), platform="cuda")
     with pytest.raises(ValueError, match="open_replicas"):
         R.open_backend("x.gcpack", [], mesh=R.Mesh((0, 1), {"dp": 2}), platform="cuda")
     with pytest.raises(NotImplementedError, match="only the dp axis"):
-        R.open_replicas("x.gcpack", [], R.Mesh((0, 1), {"tp": 2}), platform="cuda")
+        R.open_replicas("x.gcpack", [], R.Mesh((0, 1), {"pp": 2}), platform="cuda")
