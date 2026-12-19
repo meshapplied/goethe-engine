@@ -1144,9 +1144,38 @@ def overhead(m, sku):
     return ((m.get("runtime") or {}).get("overhead") or {}).get(sku, 1024 * MIB)
 
 
-def fit(lad, state_pages, free, pool_blocks=None, margin=1024 * MIB, what="pack", tokens=None, host_free=None):
+STATE_PAGES = 4   # snapshot pages when the operator gives no byte budget (and the pack does not say what a page costs)
+
+
+def _geom(lad, rs):
+    """(slots, slot bytes, block bytes, block rows, maxctx) of ladder lad with resident records rs: the bucket that owns the pool, or a pair's
+    target plus drafter."""
+    roles = [b.get("role") for b in lad]
+    if "drafter" in roles and "target" in roles:
+        ti = max((j for j, r in enumerate(rs) if roles[j] == "target" and r["block"]), default=roles.index("target"))
+        tr, dr = rs[ti], rs[roles.index("drafter")]
+        return tr["slots"], tr["slot"] + dr["slot"], tr["block"] + dr["block"], tr["block_rows"] or dr["block_rows"], lad[ti]["maxctx"]
+    i = max((j for j, r in enumerate(rs) if r["block"]), default=len(rs) - 1)   # the pool's owner: the last paged bucket (a prefill bucket after it pages nothing)
+    top = rs[i]
+    return top["slots"], top["slot"], top["block"], top["block_rows"], lad[i]["maxctx"]
+
+
+def cache_unit(lad):
+    """(slot bytes, block bytes) of ladder lad, the weights of the prefix cache's one ranking; None when the pack declares no resident bytes."""
+    rs = [b.get("resident") for b in lad]
+    return _geom(lad, rs)[1:3] if rs and all(rs) else None
+
+
+def cache_pages(lad, cache_bytes=None):
+    """Snapshot pages that cache_bytes buys on ladder lad: one byte budget for cached prefixes in place of a page count. None: STATE_PAGES. A pack that declares no slot bytes
+    cannot price a budget: no pages."""
+    u = cache_unit(lad)
+    return int(cache_bytes // u[0]) if cache_bytes is not None and u and u[0] else STATE_PAGES if cache_bytes is None else 0
+
+
+def fit(lad, cache_bytes, free, pool_blocks=None, margin=1024 * MIB, what="pack", tokens=None, host_free=None):
     """(pool_blocks or None, resident bytes) for opening the ladder lad on a device with free bytes, keeping margin bytes (overhead(m, sku)):
-    resident = the union of the ladder's device weight parts + fixed regions + slot bytes * (slots + state_pages) + block bytes * pool_blocks,
+    resident = the union of the ladder's device weight parts + fixed regions + slot bytes * (slots + cache_pages(lad, cache_bytes)) + block bytes * pool_blocks,
     from each bucket's manifest `resident` (host-resident state_groups are checked against host_free, never charged to device VRAM).
     pool_blocks None: the largest pool that fits (None when the pack's full pool does, or the pack has no paged KV). tokens: a pool
     pinned in tokens instead (serve --kv-pool-tokens), as the blocks that hold them; refused where the ladder declares no paged KV.
@@ -1158,20 +1187,8 @@ def fit(lad, state_pages, free, pool_blocks=None, margin=1024 * MIB, what="pack"
     need(tokens is None or all(rs), f"{what}: the pack declares no KV block size, so a pool of {tokens} tokens cannot be sized")
     if not all(rs) or (free is None and tokens is None):
         return pool_blocks, None
-    roles = [b.get("role") for b in lad]
-    if "drafter" in roles and "target" in roles:
-        ti = max((j for j, r in enumerate(rs) if roles[j] == "target" and r["block"]), default=roles.index("target"))
-        di = roles.index("drafter")
-        tr, dr = rs[ti], rs[di]
-        slots = tr["slots"]
-        slot_b = tr["slot"] + dr["slot"]
-        blk = tr["block"] + dr["block"]
-        rows = tr["block_rows"] or dr["block_rows"]
-        maxctx = lad[ti]["maxctx"]
-    else:
-        i = max((j for j, r in enumerate(rs) if r["block"]), default=len(rs) - 1)   # the pool's owner: the last paged bucket (a prefill bucket after it pages nothing)
-        top = rs[i]
-        slots, slot_b, blk, rows, maxctx = top["slots"], top["slot"], top["block"], top["block_rows"], lad[i]["maxctx"]
+    slots, slot_b, blk, rows, maxctx = _geom(lad, rs)
+    state_pages = cache_pages(lad, cache_bytes)
     if tokens is not None:
         need(blk and rows, f"{what}: keeps no paged KV pool, so a pool of {tokens} tokens does not apply")
         pool_blocks = -(-tokens // rows)

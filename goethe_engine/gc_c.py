@@ -279,11 +279,11 @@ def forced(m, dev, bid):
 
 class GcBackend:
     def __init__(self, pack, weights, *, B=None, ctx=None, contract=None, sku=None, pool_blocks=None, pool_tokens=None,
-                 drafter_weights=None, policy=None, trusted=None, device=-1, state_pages=4,
+                 drafter_weights=None, policy=None, trusted=None, device=-1, cache_bytes=None,
                  numerics="invariant", act="auto", kv="auto", store=None, plen=None, price=None, allow_broken=False, bucket=None,
                  seqs=None, index=None, cells=True, spec=None):
         """bucket: open exactly this manifest bucket id (verification: a batch bucket with its ladder, a stream bucket alone, a prefill
-        bucket beside the narrowest batch ladder of its contract; with drafter weights, the pair whose target it is) instead of selecting; spec: with drafter weights, open the spec entry of that name (pack check proves each). store: the pack 4 blob store (P.open_store). plen: the prompt length the handle serves (picks among priced prefill buckets). state_pages: snapshot pages a page pack (no paged KV) or a bounded paged pack gets for its prefix cache.
+        bucket beside the narrowest batch ladder of its contract; with drafter weights, the pair whose target it is) instead of selecting; spec: with drafter weights, open the spec entry of that name (pack check proves each). store: the pack 4 blob store (P.open_store). plen: the prompt length the handle serves (picks among priced prefill buckets). cache_bytes: one byte budget for the prefix cache of a page pack (no paged KV) or a bounded paged pack: its snapshot pages, each a slot of bytes, held with the KV blocks of the prefixes they end (None: P.STATE_PAGES pages; 0: none).
         seqs: the concurrency the caller pins (its max_num_seqs; None: the pair's lanes). pool_tokens: the KV pool pinned in tokens (serve
         --kv-pool-tokens) instead of the largest that fits; refused where it does not fit (pack.fit). index: a directory with a signed pack index
         (index.json, index.sig). A pair's spec cell (pack check's record beside the pack, else the index entry of this manifest and arch)
@@ -297,7 +297,7 @@ class GcBackend:
         self.cells = (pack, index, trusted) if cells else None
         try:
             while True:
-                self._open(weights, B, ctx, contract, sku, pool_blocks, drafter_weights, policy, device, state_pages, (numerics, act, kv), plen,
+                self._open(weights, B, ctx, contract, sku, pool_blocks, drafter_weights, policy, device, cache_bytes, (numerics, act, kv), plen,
                            price, allow_broken, bucket, seqs, spec)
                 if self.spec:
                     self._warm_round()
@@ -348,7 +348,7 @@ class GcBackend:
                       if e["manifest_sha256"] == self.stage.manifest_sha256 and e["arch"] == t["requires"]["arch"]), None)
         return c
 
-    def _open(self, weights, B, ctx, contract, sku, pool_blocks, drafter_weights, policy, device, state_pages, req, plen=None, price=None, allow_broken=False, bucket=None, seqs=None, spec=None):
+    def _open(self, weights, B, ctx, contract, sku, pool_blocks, drafter_weights, policy, device, cache_bytes, req, plen=None, price=None, allow_broken=False, bucket=None, seqs=None, spec=None):
         lim = P.ctx_limit(self.stage.manifest, ctx)       # a model limit refuses a longer context before anything loads
         self.device = device
         self.spec = drafter_weights is not None
@@ -369,7 +369,7 @@ class GcBackend:
                 for t, d, pol, name in pairs:
                     try:
                         P.need(B <= P.lanes(t), f"the pair serves {P.lanes(t)} stream(s), {B} lanes asked")
-                        pb, res = P.fit([t, d], state_pages, free, pool_blocks, self.launch_ws + P.overhead(m, t["sku"]), t["id"], tokens=self.pool_tokens, host_free=hf)
+                        pb, res = P.fit([t, d], cache_bytes, free, pool_blocks, self.launch_ws + P.overhead(m, t["sku"]), t["id"], tokens=self.pool_tokens, host_free=hf)
                     except P.PackError as e:
                         why.append(f"{name}: {e}")
                         continue
@@ -385,14 +385,14 @@ class GcBackend:
                         B, want = n, P.wanted(*req, single=n == 1)
                         break
                     self.spec_name = name
-                    got.update(ids=[t["id"], d["id"]], pol=pol, lad=[t], pf=None, fit=(pb, res), cell=cell)
+                    got.update(ids=[t["id"], d["id"]], pol=pol, lad=[t], pf=None, fit=(pb, res), cell=cell, priced=[t, d])
                     return t, [t, d], t
                 else:
                     P.need(bucket is None and spec is None, f"no pair {spec or f'of target {bucket}'} opens: " + ("; ".join(why) or "the pack has none for this device"))
                     self.spec, self.spec_note = False, "speculative decoding off: " + ("; ".join(why) or "the pack has no pair for this device")
             if bucket is not None:
                 lad, pf = forced(m, dev, bucket)
-                P.fit(lad + ([pf] if pf else []), state_pages, free, pool_blocks, self.launch_ws + P.overhead(m, lad[0]["sku"]), lad[0]["id"], tokens=self.pool_tokens, host_free=hf)
+                P.fit(lad + ([pf] if pf else []), cache_bytes, free, pool_blocks, self.launch_ws + P.overhead(m, lad[0]["sku"]), lad[0]["id"], tokens=self.pool_tokens, host_free=hf)
                 load = lad + ([pf] if pf else [])
                 got.update(ids=[x["id"] for x in load], pol=None, lad=lad, pf=pf)
                 return (pf or lad[-1]), load, lad[-1]
@@ -408,7 +408,7 @@ class GcBackend:
                 return b, P.ladder(m, b), P.prefill(m, b, plen)   # prefill: a prompt chunk of W tokens a launch (ignored on a paged pack)
             # the requested batch, then the narrower batch buckets: the widest whose weights, slots, pool, scratch and host rows fit is opened
             widths = [B] + sorted({x["ncol"] for x in m["buckets"] if x["batch"] and x["role"] == "target" and 1 < x["ncol"] < B}, reverse=True)
-            b, lad, pf = P.open_fit(at, m, ctx, lambda bl: P.fit(bl, state_pages, free, pool_blocks, self.launch_ws + P.overhead(m, bl[0]["sku"]), bl[0]["id"], tokens=self.pool_tokens, host_free=hf), widths)
+            b, lad, pf = P.open_fit(at, m, ctx, lambda bl: P.fit(bl, cache_bytes, free, pool_blocks, self.launch_ws + P.overhead(m, bl[0]["sku"]), bl[0]["id"], tokens=self.pool_tokens, host_free=hf), widths)
             load = lad + ([pf] if pf else [])
             got.update(ids=[x["id"] for x in load], pol=None, lad=lad, pf=pf)
             return b, load, lad[-1]
@@ -417,16 +417,18 @@ class GcBackend:
         m, b, lad, pf, ids, pol = br.m, br.bucket, got["lad"], got["pf"], got["ids"], got["pol"]
         self.m, self.bucket, self.ladder, self.pf = m, b, lad, pf
         if (b.get("spec_caps") or {}).get("checkpoints") == "none":
-            state_pages = 0   # a bucket that declares no checkpoints gets no snapshot pages: nothing restores its state
+            cache_bytes = 0   # a bucket that declares no checkpoints gets no snapshot pages: nothing restores its state
         if self.spec_note:
             self._say(self.spec_note)
         pol_s = (policy or self._policy(pol)) if self.spec else None
         if pol_s and "accept=" not in pol_s and (b.get("spec_caps") or {}).get("default_accept") == "rejection":
             pol_s += ",accept=rejection"   # a tolerance pair's own declaration: no env var or flag needed to turn it on
+        priced = got.get("priced") or lad + ([pf] if pf else [])
+        state_pages = P.cache_pages(priced, cache_bytes)   # the byte budget as the pages the runtime opens; one slot of bytes each
         if self.spec:
             pool_blocks, self.resident = got["fit"]
         else:   # weights, slots and the smallest pool must fit the device; no pool_blocks: the largest that fits
-            pool_blocks, self.resident = P.fit(lad + ([pf] if pf else []), state_pages, free, pool_blocks, self.launch_ws + P.overhead(m, b["sku"]), b["id"], tokens=self.pool_tokens, host_free=hf)
+            pool_blocks, self.resident = P.fit(lad + ([pf] if pf else []), cache_bytes, free, pool_blocks, self.launch_ws + P.overhead(m, b["sku"]), b["id"], tokens=self.pool_tokens, host_free=hf)
         self.loaded = [x for x in m["buckets"] if x["id"] in ids]
         hb = P.host_fit(self.loaded, hf, b["id"])
         libpath = br.lib
@@ -445,6 +447,7 @@ class GcBackend:
         self._ck(self.L.gc_layout_get(h, C.byref(lo)))
         self.layout = lo
         self.paged = bool(lo.flags & L_PAGED)
+        self.cache_unit = P.cache_unit(priced)   # (slot bytes, block bytes): what the engine's one eviction ranking weighs
         self.state_pages = lo.state_pages   # snapshot pages: ids num_blocks ..., only copy_blocks addresses them
         self.bounded = bool(lo.flags & L_BOUNDED)   # window ring or recurrent state in the sequence's slot: a prefix is not shareable by block
         declared(lo, self.loaded, self.paged, hb, P.semver(m["abi"])[1], self.L.gc_abi_version() & 0xFFFF)

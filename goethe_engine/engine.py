@@ -81,7 +81,7 @@ class Engine:
             for k, n in self.caps["taps"].items():
                 at[k], off = range(off, off + n), off + n
             self.cols = np.array([c for k in need for c in at[k]])
-        self.kv = KVManager(g.num_blocks, g.block_size, cfg.prefix_cache, pages, bounded)
+        self.kv = KVManager(g.num_blocks, g.block_size, cfg.prefix_cache, pages, bounded, *(getattr(backend, "cache_unit", None) or (1, 1)))
         self.sched = Scheduler(cfg, self.kv, drafter, bool(self.width), backend.vocab_size, max(1, self.width))
         self.inbox, self.live, self.counter = deque(), {}, 0
         self.m = dict(steps=0, prompt_tokens=0, generation_tokens=0, prefix_hit_tokens=0, aborted=0, errors=0,
@@ -453,7 +453,7 @@ class Engine:
         try:
             if copies:
                 self._copy(copies)
-            if self.kv.bsnaps:
+            if self.kv.bounded and self.kv.snaps:
                 for it in items:
                     if it.seq.restore is not None:
                         self.backend.restore_state(it.seq.restore, it.seq.sid)

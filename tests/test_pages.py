@@ -186,11 +186,11 @@ def test_bounded_cache_evicts_snapshots_and_never_leaks_blocks():
     for b in range(1, 9):
         e.add_request(b, prompt(14, b), P(max_tokens=4))
         run(e)
-    assert len(e.kv.bsnaps.keys) == 1
+    assert len(e.kv.snaps.keys) == 1
     e.kv.check([])
     free = len(e.kv.pool.free)
-    while e.kv.bsnaps.keys:
-        e.kv.bsnaps.evict_one()
+    while e.kv.snaps.keys:
+        e.kv.snaps.evict_one()
     assert len(e.kv.pool.free) == 40 and free < 40
 
 

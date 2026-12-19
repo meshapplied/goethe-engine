@@ -205,7 +205,7 @@ class Scheduler:
                         self.invalid += 1
                         continue
                     trees[s.sid] = t.fit(cfg.spec_k, s.limit - s.nout - 1)
-        snaps, cap = bool(kv.snaps or kv.bsnaps), cfg.long_prefill_token_threshold
+        snaps, cap = bool(kv.snaps), cfg.long_prefill_token_threshold
         i, empty, spec_round = 0, _EMPTY_TREE, self.spec_round and len(running) not in (cfg.spec_off or ())
         reserve = kv.reserve
         while i < len(running) and budget > 0:

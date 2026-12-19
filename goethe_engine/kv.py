@@ -1,9 +1,9 @@
 """Paged KV bookkeeping. BlockPool follows vLLM v1 block_pool (ref counts), RadixCache follows SGLang radix_cache
 (prefix tree, LRU leaf eviction) at block granularity, KVManager follows vLLM v1 kv_cache_manager (allocate, CoW, free).
 A page pack's block is a whole sequence page (KV rows, window ring, recurrent state): the same allocator, with StateCache
-as its prefix cache."""
+as its prefix cache. A cached prefix endpoint (state page + KV blocks) is one unit in StateCache, one ranking over both kinds."""
 import heapq
-from collections import OrderedDict, deque
+from collections import deque
 from operator import eq
 
 
@@ -166,12 +166,16 @@ class _SnapshotNode:
         self.edge, self.parent, self.children, self.entry = edge, parent, {}, None
 
 
-class _SnapshotCache:
-    """Exact-position snapshots: compressed token edges share prefixes, and the LRU contains only nodes with snapshots."""
+class StateCache:
+    """Prefix endpoints at exact token positions over one byte pool. An endpoint is one unit: its state page (slots first .. first + n - 1)
+    and the KV blocks it holds (none on a page pack, where the page is the whole sequence). Compressed token edges share prefixes.
+    Eviction ranks units by bytes freed times staleness: a block still held by a sequence frees nothing, so a unit only pays for what
+    leaving it returns; a hot unit outlives colder ones of either size. Evicting a unit frees its page and its blocks together."""
 
-    def __init__(self, first, n):
+    def __init__(self, first, n, pool=None, slot_b=1, blk_b=1):
         self.first, self.n, self.free = first, n, list(range(first + n - 1, first - 1, -1))
-        self.root, self.keys, self.ver = _SnapshotNode(deque(), None), OrderedDict(), 0
+        self.pool, self.slot_b, self.blk_b = pool, slot_b, blk_b
+        self.root, self.keys, self.ver, self.tick = _SnapshotNode(deque(), None), {}, 0, 0   # keys: node -> [slot, blocks, last use]
 
     def _walk(self, tokens, end):
         """Return the last full edge, the next partial edge if any, and the best snapshot. O(tokens compared), O(1) space."""
@@ -191,26 +195,33 @@ class _SnapshotCache:
                 best, pos = node, i
         return node, i, child, best, pos
 
+    def _touch(self, entry):
+        self.tick += 1
+        entry[2] = self.tick
+
     def match(self, tokens, touch=True):
-        """(entry, pos) of the longest snapshot of tokens[:-1]; leave the last token for the next step."""
+        """(entry [slot, blocks, last], pos) of the longest snapshot of tokens[:-1]; leave the last token for the next step."""
         end = len(tokens) - 1
         if end < 0:
             return None, 0
         _, _, _, best, pos = self._walk(tokens, end)
         if best.entry is not None and touch:
-            self.keys.move_to_end(best)
+            self._touch(best.entry)
         return best.entry, pos
 
-    def _put(self, tokens, blocks=None):
-        """Insert in O(len(tokens)); mark the new entry before eviction so pruning cannot remove its node."""
+    def put(self, tokens, blocks=()):
+        """The slot to save the state that followed tokens into (the unit takes a ref on blocks), or None if cached already or there is
+        no slot. Insert in O(len(tokens)); mark the new entry before eviction so pruning cannot remove its node."""
         if self.n <= 0:
             return None
         end = len(tokens)
         node, i, child, _, _ = self._walk(tokens, end)
         if i == end and node.entry is not None:
-            self.keys.move_to_end(node)
+            self._touch(node.entry)
             return None
-        entry = [None, list(blocks) if blocks is not None else ()]
+        entry = [None, list(blocks), 0]
+        for b in entry[1]:
+            self.pool.incref(b)
         if child is not None:
             j = i
             for tok in child.edge:
@@ -227,15 +238,27 @@ class _SnapshotCache:
             node = leaf
         node.entry = entry
         if not self.free:
-            self._reclaim()
+            self._release(self._evict())
         entry[0] = self.free.pop()
+        self._touch(entry)
         self.keys[node] = entry
         self.ver += 1
-        return entry
+        return entry[0]
 
-    def _evict(self):
-        """Pop the LRU in O(1), then drop a dead leaf and merge at most one unary edge, moving the shorter edge."""
-        node, entry = self.keys.popitem(last=False)
+    def _evict(self, blocks=False):
+        """Pop the unit with the most bytes freed x staleness (blocks: only one that frees a block), then drop a dead leaf and merge at
+        most one unary edge, moving the shorter edge. O(units + their blocks): units <= state pages, a handful."""
+        ref, best, top = self.pool.ref if self.pool else (), None, 0
+        for node, e in self.keys.items():
+            n = sum(ref[b] == 1 for b in e[1])
+            if blocks and not n:
+                continue
+            score = (self.slot_b + self.blk_b * n) * (self.tick - e[2] + 1)
+            if score > top:
+                best, top = node, score
+        if best is None:
+            return None
+        node, entry = best, self.keys.pop(best)
         node.entry = None
         if node.parent is not None and not node.children:
             parent = node.parent
@@ -252,11 +275,22 @@ class _SnapshotCache:
             child.parent.children[child.edge[0]] = child
         return entry
 
-    def _reclaim(self):
-        self.free.append(self._evict()[0])
+    def _release(self, entry):
+        if entry[1]:
+            self.pool.decref(*entry[1])
+        self.free.append(entry[0])
+
+    def evict_one(self, blocks=False):
+        """Evict the best unit; False when none qualifies."""
+        entry = self._evict(blocks)
+        if entry is None:
+            return False
+        self.ver += 1
+        self._release(entry)
+        return True
 
     def check(self):
-        """Check radix shape, tree/LRU membership and exact slot ownership. O(n log n) time, O(n) space."""
+        """Check radix shape, tree/index membership and exact slot ownership. O(n log n) time, O(n) space."""
         tree, stack = {}, [self.root]
         assert self.root.parent is None and not self.root.edge, "invalid snapshot root"
         while stack:
@@ -268,55 +302,19 @@ class _SnapshotCache:
             for tok, child in node.children.items():
                 assert child.parent is node and child.edge and child.edge[0] == tok, "invalid snapshot edge"
                 stack.append(child)
-        assert tree == self.keys, "snapshot tree and LRU differ"
+        assert tree == self.keys, "snapshot tree and index differ"
         assert sorted(self.free + [e[0] for e in tree.values()]) == list(range(self.first, self.first + self.n)), \
             "snapshot slot leaked or twice owned"
-
-
-class StateCache(_SnapshotCache):
-    """Whole-page snapshots in spare pages first .. first + n - 1, copied back on an exact-position hit."""
-
-    def match(self, tokens, touch=True):
-        entry, pos = super().match(tokens, touch)
-        return entry[0] if entry is not None else None, pos
-
-    def put(self, tokens):
-        """The spare page to save the state that followed tokens into, or None if cached already or there is no slot."""
-        entry = self._put(tokens)
-        return entry[0] if entry is not None else None
-
-
-class BoundedCache(_SnapshotCache):
-    """Bounded-state snapshots in slots 0 .. n - 1; a hit also shares the KV blocks held by the snapshot."""
-
-    def __init__(self, pool, n):
-        super().__init__(0, n)
-        self.pool = pool
-
-    def evict_one(self):
-        snap, blocks = self._evict()
-        self.ver += 1
-        self.pool.decref(*blocks)
-        self.free.append(snap)
-
-    _reclaim = evict_one
-
-    def put(self, tokens, blocks):
-        """The snapshot slot to save the state that followed tokens into, or None if cached already or there is no slot."""
-        entry = self._put(tokens, blocks)
-        if entry is None:
-            return None
-        for b in entry[1]:
-            self.pool.incref(b)
-        return entry[0]
+        assert len({e[2] for e in tree.values()}) == len(tree) and all(0 < e[2] <= self.tick for e in tree.values()), "bad use ticks"
 
 
 class KVManager:
-    def __init__(self, num_blocks, bs, prefix_cache=True, state_pages=0, bounded=False):
-        self.bs, self.pool = bs, BlockPool(num_blocks)
+    def __init__(self, num_blocks, bs, prefix_cache=True, state_pages=0, bounded=False, slot_bytes=1, block_bytes=1):
+        """slot_bytes, block_bytes: what a state page and a KV block cost, the weights of the unit ranking (equal: bytes unknown)."""
+        self.bs, self.pool, self.bounded = bs, BlockPool(num_blocks), bounded
         self.cache = RadixCache(self.pool, bs) if prefix_cache and not state_pages else None
-        self.snaps = StateCache(num_blocks, state_pages) if prefix_cache and state_pages and not bounded else None
-        self.bsnaps = BoundedCache(self.pool, state_pages) if prefix_cache and state_pages and bounded else None
+        self.snaps = StateCache(0 if bounded else num_blocks, state_pages, self.pool if bounded else None, slot_bytes, block_bytes) \
+            if prefix_cache and state_pages else None
 
     def match(self, tokens, touch=False):
         """Cached blocks for a prompt; the last token is never cached, its step gives the next token."""
@@ -324,14 +322,12 @@ class KVManager:
 
     def hit(self, tokens):
         """Prompt tokens the prefix cache would serve."""
-        if self.bsnaps:
-            return self.bsnaps.match(tokens, False)[1]
         return self.snaps.match(tokens, False)[1] if self.snaps else len(self.match(tokens)) * self.bs
 
     def probe(self, seq):
         """hit(seq.tokens), kept on the sequence until a snapshot cache's set or the sequence's tokens change: a waiting request is ordered
         every step, and a snapshot match scans tokens along the matching path."""
-        c = self.bsnaps or self.snaps
+        c = self.snaps
         if c is None:
             return self.hit(seq.tokens)
         key = (c.ver, len(seq.tokens))
@@ -344,18 +340,13 @@ class KVManager:
             seq.blocks, seq.tpages, seq.computed = [], 0, 0
             seq.blocks_ver += 1
             return
-        if self.bsnaps:
-            e, seq.computed = self.bsnaps.match(seq.tokens)
+        if self.snaps:   # a page pack's unit holds no blocks: its page is copied into the sequence's at reserve
+            e, seq.computed = self.snaps.match(seq.tokens)
             seq.blocks, seq.tpages = (list(e[1]) if e else []), 0
             seq.blocks_ver += 1
             for b in seq.blocks:
                 self.pool.incref(b)
             seq.restore = e[0] if e else None
-            return
-        if self.snaps:
-            seq.restore, seq.computed = self.snaps.match(seq.tokens)
-            seq.blocks, seq.tpages = [], 0
-            seq.blocks_ver += 1
             return
         seq.blocks = self.match(seq.tokens, touch=True)
         seq.blocks_ver += 1
@@ -377,8 +368,8 @@ class KVManager:
         short = len(cow) + fresh - len(pool.free)
         if short > 0 and self.cache:
             self.cache.evict(short)
-        while short > 0 and self.bsnaps and self.bsnaps.keys and len(cow) + fresh > len(pool.free):
-            self.bsnaps.evict_one()
+        while self.snaps and len(cow) + fresh > len(pool.free) and self.snaps.evict_one(blocks=True):
+            pass
         if len(cow) + fresh > len(pool.free):
             return None
         pairs = []
@@ -391,7 +382,7 @@ class KVManager:
             blocks += pool.take(fresh)
         if cow or fresh:
             seq.blocks_ver += 1
-        if seq.restore is not None and self.snaps:
+        if seq.restore is not None and self.snaps and not self.bounded:
             pairs.append((seq.restore, blocks[0]))
             seq.restore = None
         return pairs
@@ -399,17 +390,18 @@ class KVManager:
     def snapshot(self, seq):
         """Copies (page, spare) that save the sequence's page at its computed position, if that is worth a snapshot; a bounded
         pack's op is ("save", sid, slot): the state to a snapshot slot, the entry holding the blocks that cover the rows."""
-        if self.bsnaps:
-            n = seq.computed
-            snap = self.bsnaps.put(seq.tokens[:n], seq.blocks[:-(-n // self.bs)]) if seq.blocks and n else None
-            return [] if snap is None else [("save", seq.sid, snap)]
-        spare = self.snaps.put(seq.tokens[:seq.computed]) if self.snaps and seq.blocks and seq.computed else None
-        return [] if spare is None else [(seq.blocks[0], spare)]
+        n = seq.computed
+        if not (self.snaps and seq.blocks and n):
+            return []
+        slot = self.snaps.put(seq.tokens[:n], seq.blocks[:-(-n // self.bs)] if self.bounded else ())
+        if slot is None:
+            return []
+        return [("save", seq.sid, slot)] if self.bounded else [(seq.blocks[0], slot)]
 
     def commit(self, seq):
         """Index the full blocks of the computed rows; adopt the tree's block where another sequence indexed it first.
         A page pack snapshots a prompt at its checkpoint, else at its last token (a prompt step ends there), and returns the copies to run."""
-        if self.snaps or self.bsnaps:
+        if self.snaps:
             return self.snapshot(seq) if seq.computed == (seq.params.checkpoint or seq.nprompt - 1) else []
         if not self.cache:
             return []
@@ -452,12 +444,10 @@ class KVManager:
             assert len(nd.pages) == len(nd.blocks)
             for b in nd.blocks:
                 want[b] += 1
-        for e in self.bsnaps.keys.values() if self.bsnaps else []:
+        for e in self.snaps.keys.values() if self.snaps else []:
             for b in e[1]:
                 want[b] += 1
         assert want == self.pool.ref, "ref counts do not match owners"
         assert sorted(self.pool.free) == [b for b, r in enumerate(want) if r == 0], "free list mismatch"
-        if self.bsnaps:
-            self.bsnaps.check()
         if self.snaps:
             self.snaps.check()

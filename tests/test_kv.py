@@ -1,6 +1,6 @@
 import pytest
 
-from goethe_engine.kv import BlockPool, BoundedCache, KVManager, StateCache
+from goethe_engine.kv import BlockPool, KVManager, StateCache
 from goethe_engine.scheduler import Sequence
 from goethe_engine.sampling import SamplingParams
 
@@ -152,8 +152,8 @@ def test_a_release_is_one_pool_call_that_frees_only_the_last_refs():
 def test_a_waiting_requests_snapshot_hit_is_kept_until_the_snapshots_or_its_tokens_change(bounded, monkeypatch):
     """probe equals hit after every change (a new snapshot, an evicted one, more tokens) and matches only after one."""
     kv = KVManager(16, 4, state_pages=2, bounded=bounded)
-    c, calls = kv.bsnaps or kv.snaps, []
-    put = (lambda t: c.put(t, [])) if bounded else c.put
+    c, calls = kv.snaps, []
+    put = c.put
     real = c.match
     monkeypatch.setattr(c, "match", lambda *a, **k: calls.append(1) or real(*a, **k))
     s = seq(list(range(1, 12)))
@@ -169,16 +169,13 @@ def test_a_waiting_requests_snapshot_hit_is_kept_until_the_snapshots_or_its_toke
 @pytest.fixture(params=[False, True], ids=["page", "bounded"])
 def snapshots(request):
     bounded = request.param
-    c = BoundedCache(BlockPool(0), 4) if bounded else StateCache(10, 4)
-
-    def put(tokens):
-        return c.put(tokens, []) if bounded else c.put(tokens)
+    c = StateCache(0, 4, BlockPool(0)) if bounded else StateCache(10, 4)
 
     def match(tokens, touch=False):
         entry, pos = c.match(tokens, touch)
-        return (entry[0] if bounded and entry is not None else entry), pos
+        return (entry[0] if entry is not None else None), pos
 
-    return c, put, match
+    return c, c.put, match
 
 
 def test_snapshot_radix_splits_and_matches_only_through_the_penultimate_token(snapshots):
@@ -224,9 +221,10 @@ def test_snapshot_radix_lru_prunes_leaves_and_compacts_unary_edges(snapshots):
 
 def test_snapshot_radix_handles_empty_keys_and_no_slots():
     c = StateCache(10, 1)
-    assert c.put([]) == 10 and c.match([]) == (None, 0) and c.match([1]) == (10, 0)
-    assert c.put([1, 2]) == 10 and c.match([1]) == (None, 0)
-    assert c.put([1]) == 10 and c.match([1, 2]) == (10, 1)
+    slot = lambda t: (lambda e, pos: (e and e[0], pos))(*c.match(t))
+    assert c.put([]) == 10 and slot([]) == (None, 0) and slot([1]) == (10, 0)
+    assert c.put([1, 2]) == 10 and slot([1]) == (None, 0)
+    assert c.put([1]) == 10 and slot([1, 2]) == (10, 1)
     c.check()
     empty = StateCache(10, 0)
     assert empty.put([1]) is None and empty.ver == 0
@@ -236,13 +234,13 @@ def test_snapshot_radix_handles_empty_keys_and_no_slots():
 def test_bounded_snapshot_eviction_releases_only_its_refs():
     pool = BlockPool(2)
     shared, old = pool.take(2)
-    c = BoundedCache(pool, 2)
+    c = StateCache(0, 2, pool)
     assert c.put([1], [shared, old]) == 0
     assert c.put([1, 2], [shared]) == 1
     assert c.put([1], [shared]) is None and pool.ref == [3, 2] and c.ver == 2
     c.match([1, 2, 3])  # make the longer entry newer again
     pool.decref(old)
-    c.evict_one()
+    assert c.evict_one(blocks=True)   # only the first unit frees a block: the other's one is shared
     assert pool.ref == [2, 0] and pool.free == [old]
     assert c.free == [0] and c.ver == 3
     entry, pos = c.match([1, 2, 3], False)
@@ -252,12 +250,12 @@ def test_bounded_snapshot_eviction_releases_only_its_refs():
 
 @pytest.mark.parametrize(("damage", "message"), [
     ("slot", "slot leaked or twice owned"),
-    ("index", "tree and LRU differ"),
+    ("index", "tree and index differ"),
     ("edge", "invalid snapshot edge"),
     ("dead", "uncompressed snapshot edge"),
 ])
 def test_snapshot_check_rejects_broken_radix_and_slots(damage, message):
-    c = BoundedCache(BlockPool(0), 2)
+    c = StateCache(0, 2, BlockPool(0))
     slot = c.put([1, 2], [])
     leaf = c.root.children[1]
     if damage == "slot":
@@ -272,3 +270,120 @@ def test_snapshot_check_rejects_broken_radix_and_slots(damage, message):
         c.free.append(slot)
     with pytest.raises(AssertionError, match=message):
         c.check()
+
+
+def cache(kv, tokens, sid):
+    """A sequence prefilled to its snapshot point (the engine's commit path), then released: its prefix endpoint stays cached."""
+    s = seq(tokens, sid)
+    kv.attach(s)
+    pairs = kv.reserve(s, len(tokens))
+    if pairs is not None:
+        s.restore, s.computed = None, len(tokens) - 1
+        kv.commit(s)
+    kv.release(s)
+    return pairs is not None
+
+
+@pytest.mark.parametrize("bounded", [False, True])
+def test_a_hot_prefix_survives_cold_ones_under_slot_pressure(bounded):
+    kv = KVManager(40, 4 if bounded else 40, state_pages=3, bounded=bounded)
+    hot = list(range(100, 109))
+    assert cache(kv, hot, 1)
+    for i in range(20):
+        assert cache(kv, [i, i + 1, i + 2, i + 3, 7, 7, 7, 7, 7], 2 + i)   # every one needs a page: a cold unit goes each time
+        s = seq(hot, 99)
+        kv.attach(s)   # the hot prefix is used between the cold ones
+        assert s.computed == 8, i
+        kv.release(s)
+        kv.check([])
+    assert kv.hit(hot) == 8 and len(kv.snaps.keys) == 3
+
+
+def test_a_hot_prefix_survives_cold_ones_under_block_pressure_and_a_shared_unit_is_not_a_victim():
+    kv = KVManager(12, 4, state_pages=8, bounded=True)   # 8 pages, but 12 blocks: the blocks run out first
+    hot = list(range(100, 109))   # 2 blocks
+    assert cache(kv, hot, 1)
+    for i in range(10):
+        assert cache(kv, [i, i + 1, i + 2, i + 3, 7, 7, 7, 7, 7], 2 + i)
+        s = seq(hot, 99)
+        kv.attach(s)
+        assert s.computed == 8
+        kv.release(s)
+        kv.check([])
+    assert kv.hit(hot) == 8 and len(kv.snaps.keys) < 8
+    # a running sequence holds the hot unit's blocks: evicting it would free none, so it is never taken for blocks
+    s = seq(hot, 98)
+    kv.attach(s)
+    assert kv.reserve(s, 9) is not None and kv.reserve(seq(list(range(50, 59)), 97), 400) is None
+    assert kv.hit(hot) == 8
+    kv.release(s)
+
+
+def test_one_ranking_weighs_bytes_a_unit_frees():
+    """A unit with more blocks of its own frees more bytes: of two equally stale units the bigger one goes first."""
+    kv = KVManager(30, 4, state_pages=4, bounded=True, slot_bytes=10, block_bytes=10)
+    assert cache(kv, list(range(1, 10)), 1) and cache(kv, list(range(50, 55)), 2)   # 2 blocks, then 1
+    kv.snaps.keys[next(n for n, e in kv.snaps.keys.items() if len(e[1]) == 1)][2] = \
+        kv.snaps.keys[next(n for n, e in kv.snaps.keys.items() if len(e[1]) == 2)][2]   # equally stale
+    kv.snaps.tick += 3
+    assert kv.snaps.evict_one() and kv.hit(list(range(1, 10))) == 0 and kv.hit(list(range(50, 55))) == 4
+
+
+@pytest.mark.parametrize("kind", ["radix", "page", "bounded"])
+@pytest.mark.parametrize("seed", range(12))
+def test_random_admit_evict_match_keeps_every_invariant_and_leaks_nothing(kind, seed):
+    import random
+    rnd = random.Random(seed)
+    nb, bs = (10, 64) if kind == "page" else (14, 4)
+    kv = KVManager(nb, bs, state_pages=0 if kind == "radix" else rnd.randint(1, 4), bounded=kind == "bounded",
+                   slot_bytes=rnd.randint(1, 5), block_bytes=rnd.randint(1, 5))
+    if kv.snaps:
+        release = kv.snaps._release
+
+        def watch(entry):   # a unit dies whole: its page and every block it holds go in one call
+            refs = [kv.pool.ref[b] for b in entry[1]]
+            assert entry[0] not in kv.snaps.free and all(r >= 1 for r in refs)
+            release(entry)
+            assert entry[0] in kv.snaps.free
+        kv.snaps._release = watch
+    live, sid = [], 0
+    base = [rnd.randrange(3) for _ in range(40)]
+    for _ in range(300):
+        op = rnd.choice(["admit", "admit", "run", "run", "finish", "probe", "pressure"])
+        if op == "admit" and len(live) < (nb if kind == "page" else 4):
+            sid += 1
+            s = seq(base[:rnd.randint(2, 40)] + [rnd.randrange(3) for _ in range(rnd.randint(0, 3))], sid)
+            kv.attach(s)
+            s.restore = None if kind == "bounded" else s.restore
+            pairs = kv.reserve(s, s.nprompt)
+            if pairs is None or (kind == "page" and not s.blocks):
+                kv.release(s)
+            else:
+                live.append(s)
+        elif op == "run" and live:
+            s = rnd.choice(live)
+            s.computed = s.nprompt - 1
+            kv.commit(s)
+        elif op == "finish" and live:
+            kv.release(live.pop(rnd.randrange(len(live))))
+        elif op == "probe":
+            t = base[:rnd.randint(1, 40)]
+            s = seq(t, 0)
+            assert kv.probe(s) == kv.hit(t) <= len(t) - 1
+        elif op == "pressure" and kind != "page":
+            s = seq([rnd.randrange(3, 9) for _ in range(rnd.randint(8, 30))], 0)
+            kv.attach(s)
+            if kv.reserve(s, s.nprompt) is not None:
+                live.append(s)
+            else:
+                kv.release(s)
+        kv.check(live)
+    for s in live:
+        kv.release(s)
+    kv.check([])
+    while kv.snaps and kv.snaps.keys:
+        assert kv.snaps.evict_one()
+    while kv.cache and kv.cache.evict(nb):
+        pass
+    kv.check([])
+    assert len(kv.pool.free) == nb and (not kv.snaps or len(kv.snaps.free) == kv.snaps.n)
