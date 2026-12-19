@@ -482,6 +482,7 @@ class GcBackend:
         self.accepts = (dflt,) + tuple(a for a in sc.get("accept") or () if per_item and a != dflt) if self.spec else None
         self.reject_bit = W_REJECT if per_item else 0
         self.numerics = numerics_of(m, b)
+        self.prefill_rows, self.prefill_invariant = pf and pf["prefill"], P.prefill_invariant(b)   # the scheduler's canonical prefill schedule
         self.stats = dict(steps=0)
         self.spec_off = rounds_off(got.get("cell"), self.max_seqs) if self.spec else frozenset()   # validated by the pick above
         if self.spec_off:

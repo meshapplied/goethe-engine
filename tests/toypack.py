@@ -116,7 +116,7 @@ def toy_pack(d, key, lib, *, spec=False, runtime="gc-c", abi="3.0.0", arch="sm_1
         return dict(id=i, role=role, variant=variant, sku="mock", contract="K1", ncol=nc, batch=batch, maxctx=256,
                     weights=int(role == "drafter") if wi is None else wi, spec_caps=caps, files=alt_files if variant == "alt" else files, lib="libgck.so", plan="plan.json",
                     io=io, tune={}, requires=req, variant_of=None, klass=None, variants=[],
-                    determinism="batch_invariant", act="a8", kv="f16")
+                    prefill_invariant=True, determinism="batch_invariant", act="a8", kv="f16")
     bs = [bucket("target.mock.K1.2.256", "target", 2), bucket("target.mock.K1.8.256", "target", 8)]
     sp = []
     if spec:
@@ -158,4 +158,4 @@ def day1(m):
         if b["role"] == "target":
             b["spec_caps"] = dict(dict(max_nodes=1, max_beam=1, round_step=False, state_restore=False, checkpoints="none"),
                                   paged_kv=b["id"] not in pairs, **(b.get("spec_caps") or {}))
-            b.update(invariant_over=P.invariant_over(b), io=dict(b.get("io") or {}, bounds={}), **({} if "state_groups" in b else {"kv_groups": [dict(g) for g in KV1]}))
+            b.update(prefill_invariant=True, invariant_over=P.invariant_over(b), io=dict(b.get("io") or {}, bounds={}), **({} if "state_groups" in b else {"kv_groups": [dict(g) for g in KV1]}))
