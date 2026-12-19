@@ -13,7 +13,7 @@ from toypack import DRAFT, TARGET, gguf
 
 CAPS = dict(verify_widths=[], verify=["linear", "tree"], tree_mask=True, taps=[dict(node="result_norm", n=4)], recurrent_commit=[],
             accept=[], drafter_roles=[])
-AXES = dict(determinism="batch_invariant", act="a8", kv="f16", spec_caps=CAPS, io=None, variant_of=None, klass=None, variants=[])
+AXES = dict(prefill_invariant=True, determinism="batch_invariant", act="a8", kv="f16", spec_caps=CAPS, io=None, variant_of=None, klass=None, variants=[])
 
 
 def spec_dir(d, lib, measured=None):

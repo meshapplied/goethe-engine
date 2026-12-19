@@ -143,7 +143,7 @@ def test_pair_selection_fit_and_flat_pack_for_batched_spec(tmp_path, key, mockli
     open(os.path.join(d, "plan.json"), "w").write("{}")
     caps = dict(verify_widths=[4], verify=["linear"], tree_mask=False, taps=[], recurrent_commit=[],
                 accept=["exact"], drafter_roles=["walk"])
-    axes = dict(determinism="batch_invariant", act="a8", kv="f16", spec_caps=caps, io=None, variant_of=None, klass=None, variants=[])
+    axes = dict(prefill_invariant=True, determinism="batch_invariant", act="a8", kv="f16", spec_caps=caps, io=None, variant_of=None, klass=None, variants=[])
     res_t1 = dict(wset="q4", weights=1024, fixed=0, scratch=0, slot=64, slots=1, block=16, block_rows=4)
     res_t4 = dict(wset="q4", weights=1024, fixed=0, scratch=0, slot=64, slots=4, block=16, block_rows=4)
     res_d = dict(wset="d", weights=512, fixed=0, scratch=0, slot=32, slots=1, block=0, block_rows=0)
@@ -194,12 +194,12 @@ def test_pair_selection_fit_and_flat_pack_for_batched_spec(tmp_path, key, mockli
 def test_pack_check_verifies_batched_spec_pass_and_fail(monkeypatch):
     def make_fake_model(corrupt_batch, seqs=4, corrupt_greedy=0, **typed):
         b1 = dict(id="target.mock.K1.4v.256", role="target", contract="K1", sku="mock", ncol=4, batch=False, maxctx=256,
-                  determinism="batch_invariant", act="a8", kv="f16", requires=dict(arch="sm_120a"), spec_caps=dict(state_restore=False))
+                  prefill_invariant=True, determinism="batch_invariant", act="a8", kv="f16", requires=dict(arch="sm_120a"), spec_caps=dict(state_restore=False))
         b4 = dict(id="target.mock.K1.4b4v.256", role="target", contract="K1", sku="mock", ncol=4, batch=True, maxctx=256,
-                  determinism="batch_invariant", act="a8", kv="f16", requires=dict(arch="sm_120a"), spec_caps=dict(state_restore=False))
+                  prefill_invariant=True, determinism="batch_invariant", act="a8", kv="f16", requires=dict(arch="sm_120a"), spec_caps=dict(state_restore=False))
         b4.update(typed)
         bd = dict(id="drafter.mock.K1.1.256", role="drafter", contract="K1", sku="mock", ncol=1, batch=False, maxctx=256,
-                  determinism="batch_invariant", act="a8", kv="f16", requires=dict(arch="sm_120a"), spec_caps=dict())
+                  prefill_invariant=True, determinism="batch_invariant", act="a8", kv="f16", requires=dict(arch="sm_120a"), spec_caps=dict())
         manifest = dict(
             buckets=[b1, b4, bd],
             runtime=dict(kind="gc-c", version=1),
@@ -270,7 +270,7 @@ def test_pack_check_verifies_batched_spec_pass_and_fail(monkeypatch):
 def test_pack_check_proves_every_spec_entry_of_a_target(monkeypatch):
     # two entries on one target (one per draft count): the loader opens the first, pack check opens the second by its name and refuses it
     t = dict(id="target.mock.K1.4v.256", role="target", contract="K1", sku="mock", ncol=4, batch=False, maxctx=256,
-             determinism="batch_invariant", act="a8", kv="f16", requires=dict(arch="sm_120a"), spec_caps=dict(state_restore=False))
+             prefill_invariant=True, determinism="batch_invariant", act="a8", kv="f16", requires=dict(arch="sm_120a"), spec_caps=dict(state_restore=False))
     d = dict(t, id="drafter.mock.K1.1.256", role="drafter", ncol=1, spec_caps=dict())
     m = dict(buckets=[t, d], runtime=dict(kind="gc-c", version=1),
              spec=[dict(name=n, target=t["id"], drafter=d["id"], policy=dict(kind="ar", K=k)) for n, k in (("ar:3", "3"), ("ar:5", "5"))])

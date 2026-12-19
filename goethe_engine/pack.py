@@ -244,6 +244,12 @@ def invariant_over(b):
                            ("chained_rounds", sc.get("round_step") is True)) if on and c]
 
 
+def prefill_invariant(b):
+    """True when target bucket b declares prefill_invariant (a sequence's KV bytes after prefill do not depend on the rows beside it in the step) at
+    a determinism other than tolerance; absent or false: the engine runs its prefill chunks on the canonical aligned, isolated schedule."""
+    return b.get("prefill_invariant") is True and b.get("determinism") != "tolerance"
+
+
 def day_one(b, pv6=False):
     """The fields a bucket declares from minor 5 (3.5, 4.5), each written by the builder (absent is never read as supported): platform and mesh; on a target
     bucket every spec_caps key, invariant_over (its known values exactly invariant_over(b): a narrower coverage is a later minor),
@@ -262,6 +268,7 @@ def day_one(b, pv6=False):
     inv, want = b.get("invariant_over"), invariant_over(b)
     need(_strs(inv) and len(set(inv)) == len(inv) and sorted(x for x in inv if x in INVARIANT_OVER) == sorted(want),
          f"{w} invariant_over {inv!r} must be {want}: what its determinism covers as this engine runs it")
+    need(isinstance(b.get("prefill_invariant", False), bool), f"{w} prefill_invariant is a boolean (optional, absent = false)")
     need("bounds" in (b.get("io") or {}), f"{w} io.bounds is required ({{}}: only the parameter schema's ranges)")
     need(pv6 or "kv_groups" in b, f"{w} kv_groups is required ([] for a bucket without KV)")
 

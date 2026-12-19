@@ -35,6 +35,7 @@ class FakeBackend:
     wrong ancestor or an uncommitted path changes tokens."""
 
     max_seqs = 1 << 20
+    prefill_invariant = True   # mixed steps: the scheduler tests read them; the canonical schedule has its own tests
     caps = dict(tree=True, taps={"result_norm": 4})
 
     def __init__(self, num_blocks=64, bs=4, vocab=V):
@@ -209,6 +210,7 @@ class FakeBounded:
     restored state, or a wrong block table, changes the run."""
 
     paged, bounded, prefix_cache, caps = True, True, True, {}
+    prefill_invariant = True   # the snapshot tests batch prompts per step
 
     def __init__(self, num_blocks=64, bs=4, seqs=4, spare=2, vocab=V):
         self.geometry = KVGeometry(bs, num_blocks, 1, 1, 1)

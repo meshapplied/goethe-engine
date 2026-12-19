@@ -184,7 +184,7 @@ device), and a target template every `spec_caps` key (`verify`, `tree_mask`, `ve
 `recurrent_commit`, `accept`, `round_step`, `state_restore`, `paged_kv`, `checkpoints` none | turn | block; false, `[]`, 1 or none where it
 has none), `invariant_over` (what its determinism covers: `[]` at tolerance, else `chunk`, `batch` when `lanes` > 1, `restore` when it
 checkpoints, `chained_rounds` with `round_step`), `io.bounds` (`{param: {minimum, exclusiveMinimum, maximum}}` narrowing `io.params`;
-a pack with a bound lists `io_bounds` in `requires`) and `kv_groups` (`[{layers, kv_heads, head_dim, dtype, scale, window, ring_rows,
+a pack with a bound lists `io_bounds` in `requires`), an optional boolean `prefill_invariant` (true: a sequence's KV and state after prefill do not depend on the rows beside it in a step, so prefill chunks share steps with other rows; absent or false: the engine prefills in chunks ending at multiples of the prefill bucket's rows from the sequence's start or cached-prefix end, each chunk alone in its step, alternating whole steps with decodes; ignored at tolerance) and `kv_groups` (`[{layers, kv_heads, head_dim, dtype, scale, window, ring_rows,
 bytes_per_token}]`, each attention layer in one group; `[]` without KV), each checked against the runtime's layout when it opens. From
 minor 6 every template writes `state_groups` instead (`[]` for none): one row per state its handle keeps, `{name, addressing, residency,
 format, layers, bytes}` with addressing `paged` (per token in the KV pool, `ratio` tokens a row: 1 for K and V, more for a compressed

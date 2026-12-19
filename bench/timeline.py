@@ -26,6 +26,7 @@ class Nop:
     """A CPU backend that returns zero logits (or, sampling on the device, token 1 per wanted row) after device_us of sleep (a stand-in
     device): the engine's own cost, alone."""
     caps = {}
+    prefill_invariant = True   # no rows to disturb: the timeline keeps mixed steps
 
     def __init__(self, ctx, vocab=1024, bs=16, seqs=8, device_us=0, device_sample=False):
         self.geometry, self.vocab_size, self.max_len, self.max_seqs = KVGeometry(bs, seqs * (ctx // bs + 2), 1, 1, 1), vocab, ctx, seqs
