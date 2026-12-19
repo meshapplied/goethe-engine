@@ -18,7 +18,6 @@ def reqs():
 
 def gen(be):
     e = Engine(be, Config())
-    out = []
     for i, (p, sp) in enumerate(reqs()):
         e.add_request(i, p, sp)
     res = {}
