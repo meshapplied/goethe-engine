@@ -17,6 +17,7 @@ import math
 import os
 import platform
 import queue
+import signal
 import sys
 import threading
 import time
@@ -173,7 +174,7 @@ class Server:
         self.seq2seq = hasattr(engine, "frames")
         self.media = hasattr(engine, "text") and hasattr(engine, "transcribe")      # MediaRunner: a media model (audio into a decoder)
         self.lock, self.glock, self.instruction = threading.Lock(), threading.Lock(), None   # glock: the grammar compiler's build only
-        self.pending, self.wake, self.stop, self.dead = {}, threading.Event(), False, None
+        self.pending, self.wake, self.stop, self.dead, self.active = {}, threading.Event(), False, None, 0   # active: POSTs being answered
         self.created = int(time.time())
         self.receipt = None
         self.hist = {k: [[0] * (len(b) + 1), 0.0] for k, b in HIST.items()}   # per bucket (the last: above every bound), sum
@@ -431,6 +432,16 @@ class Handler(BaseHTTPRequestHandler):
         self._error(ApiError(404, f"no route {path}", "not_found_error"))
 
     def do_POST(self):
+        with self.srv.lock:
+            self.srv.active += 1
+        try:
+            self._post()
+            self.wfile.flush()   # the answer is out before a draining shutdown counts it done
+        finally:
+            with self.srv.lock:
+                self.srv.active -= 1
+
+    def _post(self):
         path = self.path.split("?")[0]
         try:
             n = int(self.headers.get("Content-Length") or 0)
@@ -663,7 +674,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     o = q.get(timeout=wait)
                 except queue.Empty:
-                    if s.dead:
+                    if s.dead and not s.thread.is_alive():   # dead with a live loop: draining, this request still finishes
                         o = None
                     elif deadline is not None and time.monotonic() >= deadline:
                         raise ApiError(504, f"request timed out after {s.request_timeout:g}s", "server_error", code="timeout")
@@ -1265,6 +1276,9 @@ def make_server(args):
     return httpd, s
 
 
+DRAIN_S = 30   # longest a shutdown waits for requests in flight (goethe's supervisor kills after its own grace)
+
+
 def main(argv):
     args = parser().parse_args(argv)
     try:
@@ -1272,9 +1286,16 @@ def main(argv):
     except EngineError as e:   # the pack, the device or a flag refuses: one line, never a traceback
         sys.exit(f"goethe-engine: {'pack ' if isinstance(e, Refused) else ''}REFUSED: {e}")
     print(f"goethe-engine serving {s.name} on http://{args.host}:{httpd.server_address[1]}", file=sys.stderr, flush=True)
+    signal.signal(signal.SIGTERM, lambda *a: threading.Thread(target=httpd.shutdown, daemon=True).start())   # shutdown waits for this thread
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
-    finally:
+    finally:   # drain: no new connections, new requests and /health get 503, requests in flight finish (at most DRAIN_S)
+        httpd.server_close()
+        with s.lock:
+            s.dead = s.dead or "shutting down"
+        end = time.monotonic() + DRAIN_S
+        while s.active and time.monotonic() < end:
+            time.sleep(0.05)
         s.stop = True

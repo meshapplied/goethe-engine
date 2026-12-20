@@ -1084,3 +1084,39 @@ def test_defaults_bound_the_queue_and_idle_sockets(monkeypatch):
     finally:
         httpd.shutdown()
         s2.stop = True
+
+
+def test_sigterm_drains_the_request_in_flight_then_exits(tmp_path):
+    """SIGTERM stops accepting, lets a started stream finish to [DONE] and a queued request get its answer, then the process exits 0."""
+    import os
+    import signal
+    import subprocess
+    import sys
+    script = tmp_path / "slow.py"
+    script.write_text("import sys, time\nfrom goethe_engine import serve\nmake = serve.make_server\n"
+                      "def slow(args):\n    httpd, s = make(args)\n    st = s.engine.step\n"
+                      "    s.engine.step = lambda: (time.sleep(0.05), st())[1]\n    return httpd, s\n"
+                      "serve.make_server = slow\nserve.main(sys.argv[1:])\n")
+    p = subprocess.Popen([sys.executable, str(script), "--ref", "--port", "0", "--context-length", "128", "--max-running-requests", "1"],
+                         stderr=subprocess.PIPE, text=True,
+                         env=dict(os.environ, PYTHONPATH=os.path.dirname(os.path.dirname(serve.__file__))))
+    try:
+        port = int(re.search(r":(\d+)$", p.stderr.readline().strip()).group(1))
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/completions", headers={"Content-Type": "application/json"},
+                                     data=json.dumps(dict(prompt="hi", max_tokens=40, temperature=0, stream=True)).encode())
+        r = urllib.request.urlopen(req, timeout=30)
+        assert r.readline().startswith(b"data: ")
+        queued = []   # waits over a second for the one lane: no token is no reason to fail it while draining
+        t = threading.Thread(target=lambda: queued.append(call(f"http://127.0.0.1:{port}", "/v1/completions",
+                                                               dict(prompt="hi", max_tokens=2, temperature=0), key=None)))
+        t.start()
+        time.sleep(0.3)
+        p.send_signal(signal.SIGTERM)
+        rest = r.read().decode()
+        assert rest.rstrip().endswith("data: [DONE]") and '"finish_reason": "length"' in rest
+        t.join(20)
+        assert queued and queued[0][0] == 200, queued
+        assert p.wait(timeout=20) == 0
+    finally:
+        p.kill()
+        p.wait()
