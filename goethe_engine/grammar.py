@@ -2,6 +2,8 @@
 
 Matcher: mask() -> bool tensor [vocab] of allowed next tokens; accept(tok) -> bool; done() -> bool.
 Compiler: compile(kind, spec) -> object with new_matcher(). kind is "json_schema", "regex", "ebnf" or "json"."""
+import functools
+
 import numpy as np
 import torch
 
@@ -14,19 +16,16 @@ class XGrammarCompiler:
         info = (xgr.TokenizerInfo(vocab, vocab_size=self.vocab_size, stop_token_ids=list(eos_ids) or None) if isinstance(vocab, list) else
                 xgr.TokenizerInfo.from_huggingface(vocab, vocab_size=self.vocab_size, stop_token_ids=list(eos_ids) or None))
         self.c = xgr.GrammarCompiler(info)
-        self.cache = {}
+        self.compile = functools.lru_cache(64)(self._compile)   # specs come from clients: keep the 64 most recently used
 
-    def compile(self, kind, spec):
-        key = (kind, spec)
-        if key not in self.cache:
-            c = self.c
-            try:
-                g = {"json_schema": lambda: c.compile_json_schema(spec), "regex": lambda: c.compile_regex(spec),
-                     "ebnf": lambda: c.compile_grammar(spec), "json": c.compile_builtin_json_grammar}[kind]()
-            except Exception as e:
-                raise ValueError(f"grammar does not compile: {e}") from e
-            self.cache[key] = _Compiled(self.xgr, g, self.vocab_size)
-        return self.cache[key]
+    def _compile(self, kind, spec):
+        c = self.c
+        try:
+            g = {"json_schema": lambda: c.compile_json_schema(spec), "regex": lambda: c.compile_regex(spec),
+                 "ebnf": lambda: c.compile_grammar(spec), "json": c.compile_builtin_json_grammar}[kind]()
+        except Exception as e:
+            raise ValueError(f"grammar does not compile: {e}") from e
+        return _Compiled(self.xgr, g, self.vocab_size)
 
 
 class _Compiled:

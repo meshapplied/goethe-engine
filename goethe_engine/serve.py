@@ -240,17 +240,16 @@ class Server:
         return "\n".join(out) + "\n"
 
     def _max_inflight(self):
-        if self.max_waiting_requests is None:
-            return None
         cap = getattr(getattr(self.engine, "cfg", None), "max_num_seqs", None) or 1
-        return cap + self.max_waiting_requests
+        cap *= len(getattr(self.engine, "engines", ())) or 1   # data parallel: every replica runs its own lanes
+        return cap + (self.max_waiting_requests or 4 * cap)   # default: 4 waiting per lane, so a burst gets 429s, not an unbounded queue
 
     def submit(self, prompt, params, **kw):
         rid, q, limit = uuid.uuid4().hex, queue.Queue(), self._max_inflight()
         with self.lock:
             if self.dead:
                 raise ApiError(503, f"engine stopped: {self.dead}", "server_error")
-            if limit is not None and len(self.pending) >= limit:
+            if len(self.pending) >= limit:
                 raise ApiError(429, "server overloaded: too many waiting requests", "server_error", code="server_overloaded")
             self.pending[rid] = q
         try:
@@ -364,11 +363,12 @@ class Handler(BaseHTTPRequestHandler):
     # token in one segment, so a relay that holds a small segment until the previous one is acknowledged (an ssh tunnel) costs no round
     # trip, and a kept-alive connection no delayed-ACK stall (40 ms per streamed request on loopback, measured).
     wbufsize, disable_nagle_algorithm, hold, srv = 1 << 16, True, False, None
+    timeout = 60   # seconds a socket read or write may block: a silent or stalled client cannot hold a thread forever
 
     def handle(self):
         try:
             super().handle()
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
             pass   # the client went away: between requests on a kept-alive connection, or before the last flush
 
     def log_message(self, *a):
@@ -1219,7 +1219,7 @@ def parser():
     ap.add_argument("--context-length", type=int)
     ap.add_argument("--max-running-requests", type=int)
     ap.add_argument("--max-waiting-requests", type=positive, metavar="N",
-                    help="maximum requests waiting beyond running capacity before rejecting with HTTP 429")
+                    help="maximum requests waiting beyond running capacity before rejecting with HTTP 429 (default: 4 x running)")
     ap.add_argument("--request-timeout", type=positive_float, metavar="S",
                     help="per-request wall timeout in seconds before cancelling and returning HTTP 504")
     ap.add_argument("--max-num-batched-tokens", type=positive, help="tokens one engine step runs at most (prefill chunks and decodes; default 2048)")

@@ -61,3 +61,13 @@ def test_bad_grammar_is_a_value_error_and_xgrammar_is_swappable():
         e.add_request("a", [1], P(grammar=("regex", "(")))
     with pytest.raises(ValueError):
         Engine(FakeBackend(), Config()).add_request("a", [1], P(grammar=("regex", "a")))
+
+
+def test_the_compiled_grammar_cache_is_bounded():
+    """Schemas come from clients: distinct ones evict the least recently used instead of growing the cache without bound."""
+    c = XGrammarCompiler(VOCAB, [EOS], V)
+    first = c.compile("json_schema", SCHEMA)
+    assert c.compile("json_schema", SCHEMA) is first
+    for i in range(80):
+        c.compile("json_schema", json.dumps({"type": "object", "properties": {f"k{i}": {"type": "integer"}}}))
+    assert c.compile.cache_info().currsize <= 64

@@ -1059,3 +1059,28 @@ def test_a_device_fault_fails_every_pending_request_once_and_turns_health_503():
     with pytest.raises(serve.ApiError) as e:
         s.submit([1, 2, 3], P(max_tokens=2))
     assert e.value.status == 503
+
+
+def test_defaults_bound_the_queue_and_idle_sockets(monkeypatch):
+    """Without flags (goethe passes none) a burst beyond running + 4 x running waiting gets 429, and a connection that sends nothing
+    is closed after Handler.timeout instead of holding a thread forever."""
+    import socket
+    from conftest import FakeBackend
+    from goethe_engine import Config, Engine, SamplingParams as P
+    s = serve.Server(Engine(FakeBackend(), Config(max_num_seqs=2)), None, "m", 64)   # loop not started: nothing drains
+    for _ in range(2 + 4 * 2):
+        s.submit([1, 2, 3], P(max_tokens=2))
+    with pytest.raises(serve.ApiError) as e:
+        s.submit([1, 2, 3], P(max_tokens=2))
+    assert e.value.status == 429 and e.value.code == "server_overloaded"
+    monkeypatch.setattr(serve.Handler, "timeout", 0.3)
+    httpd, s2 = serve.make_server(serve.parser().parse_args(["--ref", "--port", "0", "--context-length", "64"]))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        c = socket.create_connection(("127.0.0.1", httpd.server_address[1]), timeout=5)
+        t = time.monotonic()
+        assert c.recv(1) == b"" and time.monotonic() - t < 3   # the server hung up on the silent client
+        c.close()
+    finally:
+        httpd.shutdown()
+        s2.stop = True
