@@ -53,7 +53,7 @@ def test_prefix_affinity_and_least_loaded_fallback():
     for k in range(3):   # idle fleet: only the radix hit tells the replicas apart
         r.add_request(f"b{k}", shared + [41 + k], P(max_tokens=2))
         drain(r)
-    assert [e.counter for e in r.engines] == [4 if i == home else 0 for i in range(3)]
+    assert [next(e.ids) - 1 for e in r.engines] == [4 if i == home else 0 for i in range(3)]
     assert r.engines[home].m["prefix_hit_tokens"] >= 3 * 16
     assert r.route(prompt(9, 30)) != home or home == 0   # no hit anywhere: least loaded, lowest index (home is 0 only if it ties)
     r.check()
@@ -84,7 +84,7 @@ def test_balanced_load_and_duplicate_ids():
         r = rs(4, Gated)
         for i in range(8):
             r.add_request(i, prompt(6, 11 * i), P(max_tokens=3))
-        assert [e.counter for e in r.engines] == [2, 2, 2, 2]
+        assert [next(e.ids) - 1 for e in r.engines] == [2, 2, 2, 2]
         with pytest.raises(ValueError, match="duplicate"):
             r.add_request(0, prompt(6), P(max_tokens=3))
         g.set()

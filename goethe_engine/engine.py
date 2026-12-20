@@ -1,5 +1,6 @@
 """The engine: add_request / abort / step, token level. Sampling, stop rules, grammar masks and speculative
 acceptance live here; scheduling in scheduler.py, KV bookkeeping in kv.py, GPU work behind Backend."""
+import itertools
 import random
 from collections import deque
 from dataclasses import dataclass, field, replace
@@ -84,7 +85,7 @@ class Engine:
         self.kv = KVManager(g.num_blocks, g.block_size, cfg.prefix_cache, pages, bounded, *(getattr(backend, "cache_unit", None) or (1, 1)))
         self.sched = Scheduler(cfg, self.kv, drafter, bool(self.width), backend.vocab_size, max(1, self.width),
                            getattr(backend, "prefill_rows", None), bool(getattr(backend, "prefill_invariant", False)))
-        self.inbox, self.live, self.counter = deque(), {}, 0
+        self.inbox, self.live, self.ids = deque(), {}, itertools.count(1)   # next() is atomic: handler threads add, the loop thread forks
         self.m = dict(steps=0, prompt_tokens=0, generation_tokens=0, prefix_hit_tokens=0, aborted=0, errors=0,
                       spec_drafted=0, spec_accepted=0, spec_invalid=0, spec_rounds=0)
         self._out = {}
@@ -142,9 +143,9 @@ class Engine:
             if not self.grammar:
                 raise ValueError("no grammar compiler configured")
             compiled = self.grammar.compile(*params.grammar)
-        self.counter += 1
+        sid = next(self.ids)
         seed = params.seed if params.seed is not None else random.getrandbits(63)
-        seq = Sequence(self.counter, rid, 0, prompt, params, self.counter, seed,
+        seq = Sequence(sid, rid, 0, prompt, params, sid, seed,
                        compiled.new_matcher() if compiled else None, limit)
         seq.compiled = compiled
         self.live[rid] = [seq]
@@ -488,8 +489,8 @@ class Engine:
     def _fork(self, s):
         out = []
         for i in range(1, s.params.n):
-            self.counter += 1
-            c = Sequence(self.counter, s.rid, i, s.tokens, s.params, self.counter, mix(s.seed, i),
+            sid = next(self.ids)
+            c = Sequence(sid, s.rid, i, s.tokens, s.params, sid, mix(s.seed, i),
                          s.compiled.new_matcher() if s.compiled else None, s.limit)
             c.compiled, c.hit, c.prefilled = s.compiled, s.hit, s.prefilled
             self.kv.fork(s, c)
