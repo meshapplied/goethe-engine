@@ -51,3 +51,23 @@ def test_measured_launch_memory_retries_the_wider_ladder_once(tmp_path, key, moc
         assert err.count("the 8-column ladder cannot launch") == 2 and "launch memory measured 1.00 GB on the 2-column ladder" in err
     finally:
         be.close()
+
+
+def test_a_device_fault_stops_the_engine_and_oom_fails_only_its_batch(tmp_path, key, mocklib, monkeypatch):
+    """A non-OOM GC_E_DEVICE (a sticky CUDA fault) is a typed DeviceFault out of Engine.step (serve then turns /health 503); an
+    out-of-memory step only fails its batch and the engine serves on."""
+    from goethe_engine.errors import DeviceFault
+    from goethe_engine.sampling import SamplingParams
+    pack, w, _ = toy_pack(str(tmp_path), key, mocklib)
+    with api.open(pack, w, B=8, sku="mock", trusted=(key.kid,)) as m:
+        e = m.runner
+        monkeypatch.setenv("GCK_MOCK_LAUNCH_MAX", "0")
+        e.add_request("oom", [1, 2, 3], SamplingParams(max_tokens=2, temperature=0))
+        outs = e.step()
+        assert [(o.rid, o.finish_reason) for o in outs] == [("oom", "error")] and "out of memory" in outs[0].error
+        monkeypatch.delenv("GCK_MOCK_LAUNCH_MAX")
+        assert m.generate([[1, 2, 3]], 3) == [fake_greedy([1, 2, 3], 3)]
+        monkeypatch.setenv("GCK_MOCK_DEVICE_FAULT", "1")
+        e.add_request("bad", [1, 2, 3], SamplingParams(max_tokens=2, temperature=0))
+        with pytest.raises(DeviceFault, match="illegal memory access"):
+            e.step()

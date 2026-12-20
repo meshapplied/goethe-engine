@@ -191,8 +191,10 @@ class Server:
                     if q is not None:
                         q.put(o)
         except BaseException as e:   # the engine is gone: every waiting request fails, /health turns 503
-            self.dead = f"{type(e).__name__}: {e}"
-            for q in list(self.pending.values()):
+            with self.lock:   # submit checks dead under it: no request joins pending after this snapshot
+                self.dead = f"{type(e).__name__}: {e}"
+                qs = list(self.pending.values())
+            for q in qs:
                 q.put(None)
 
     def grammar(self):
@@ -246,6 +248,8 @@ class Server:
     def submit(self, prompt, params, **kw):
         rid, q, limit = uuid.uuid4().hex, queue.Queue(), self._max_inflight()
         with self.lock:
+            if self.dead:
+                raise ApiError(503, f"engine stopped: {self.dead}", "server_error")
             if limit is not None and len(self.pending) >= limit:
                 raise ApiError(429, "server overloaded: too many waiting requests", "server_error", code="server_overloaded")
             self.pending[rid] = q

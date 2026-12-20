@@ -1038,3 +1038,24 @@ def test_a_pack_receipt_names_what_the_open_knows_and_nothing_else(tmp_path):
     (tmp_path / "p.gcpack.check.json").write_bytes(b"{}")
     be.record = lambda p: {"pairs": 1}
     assert serve.make_receipt(be, N(numerics="tolerance", pack=str(tmp_path / "p.gcpack")))["check"] == hashlib.sha256(b"{}").hexdigest()
+
+
+def test_a_device_fault_fails_every_pending_request_once_and_turns_health_503():
+    """A sticky device fault (DeviceFault from the backend) stops the engine loop: each pending request gets one error, /health is 503
+    and a later request is refused with 503 instead of queueing on a dead engine, so a supervisor restarts the process."""
+    from conftest import FakeBackend
+    from goethe_engine import Config, Engine, SamplingParams as P
+    from goethe_engine.errors import DeviceFault
+
+    class Faulty(FakeBackend):
+        def step(self, work):
+            raise DeviceFault("gc call failed (-4): an illegal memory access was encountered")
+
+    s = serve.Server(Engine(Faulty(), Config(max_num_seqs=4)), None, "m", 64)
+    s.thread.start()
+    qs = [s.submit([1, 2, 3], P(max_tokens=2))[1] for _ in range(3)]
+    assert [q.get(timeout=5) for q in qs] == [None] * 3 and all(q.empty() for q in qs)
+    assert "illegal memory access" in s.dead and not s.thread.is_alive()
+    with pytest.raises(serve.ApiError) as e:
+        s.submit([1, 2, 3], P(max_tokens=2))
+    assert e.value.status == 503

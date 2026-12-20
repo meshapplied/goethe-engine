@@ -14,6 +14,7 @@ import numpy as np
 
 from . import index as I, pack as P, sign
 from .backend import KVGeometry, Work as W
+from .errors import DeviceFault
 from .pack_backend import caps_of_bucket, numerics_of
 from .spec import rounds_off
 
@@ -517,6 +518,8 @@ class GcBackend:
             why = (self.L.gc_last_error(self.h) or b'').decode()
             if rc == E_DEVICE and "out of memory" in why:
                 raise P.OutOfMemory(f"gc call failed ({rc}): {why}")
+            if rc == E_DEVICE:   # any other device failure (a CUDA fault) may be sticky: the handle is not trusted again
+                raise DeviceFault(f"gc call failed ({rc}): {why}")
             raise RuntimeError(f"gc call failed ({rc}): {why}")
 
     def _say(self, note):

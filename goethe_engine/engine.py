@@ -8,7 +8,7 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 
 from .backend import Work
-from .errors import InvalidParameter, UnsupportedParameter
+from .errors import DeviceFault, InvalidParameter, UnsupportedParameter
 from .kv import KVManager
 from .sampling import SamplingParams, allowed_mask, dist, logprobs, mix, sample
 from .scheduler import Config, Item, Scheduler, Sequence, _EMPTY_TREE, strict
@@ -360,6 +360,8 @@ class Engine:
         try:
             logits, feats = self._validate(work, total_want, self.backend.step_wait(handle))
         except Exception as e:
+            if isinstance(e, DeviceFault):   # the handle is poisoned, not the batch: stop the engine (serve: 503)
+                raise
             if self._inflight:
                 try:
                     self._drain_inflight()
@@ -419,6 +421,8 @@ class Engine:
                     self._inflight_sids = {it.seq.sid for it in n_items}
                 except Exception as e:
                     self._inflight, self._inflight_sids = None, set()
+                    if isinstance(e, DeviceFault):   # the handle is poisoned, not the batch: stop the engine (serve: 503)
+                        raise
                     try:
                         self.backend.step_wait(handle)
                     except Exception:
@@ -475,6 +479,8 @@ class Engine:
             self.m["steps"] += 1
             logits, feats = self._validate(work, total_want, self.backend.step(work))
         except Exception as e:
+            if isinstance(e, DeviceFault):   # the handle is poisoned, not the batch: stop the engine (serve: 503)
+                raise
             if self._inflight:
                 try:
                     self._drain_inflight()
