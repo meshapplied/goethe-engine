@@ -840,3 +840,31 @@ def test_a_target_alone_chosen_at_open_narrows_its_ladder_when_the_widest_cannot
     with Model(pack, w, drafter=dw, B=1, sku="mock", trusted=(key.kid,), config=dict(max_num_seqs=8)) as mo:
         assert (mo.backend.spec, mo.backend.bucket["id"]) == (False, "target.mock.K1.2.256")
     assert capfd.readouterr().err.count("its target alone serves them") == 1
+
+
+@pytest.mark.parametrize("per_item", [True, False])
+def test_an_explicit_open_policy_accept_is_the_handles_default(tmp_path, key, mocklib, monkeypatch, per_item):
+    """The pack declares default_accept rejection but the caller opens with policy accept=exact. A pre-1.4 runtime runs the policy's
+    rule whatever the engine asks, so the handle must advertise it (else it says rejection while exact runs, and refuses exact);
+    a 1.4 runtime reads GC_W_REJECT per item, so an unset request must follow the policy too."""
+    from goethe_engine import gc_c
+    from goethe_engine.api import Model
+    monkeypatch.setenv("GCK_MOCK_SPEC", "sample")
+    if not per_item:
+        monkeypatch.setenv("GCK_MOCK_ACCEPT_POLICY", "1")
+        bind = gc_c.bind
+        def bind13(path):
+            L = bind(path)
+            L.gc_abi_version = lambda: 1 << 16 | 3
+            return L
+        monkeypatch.setattr(gc_c, "bind", bind13)
+    flags, item_flags = [], GcBackend._item_flags
+    monkeypatch.setattr(GcBackend, "_item_flags", lambda self, w, dev_tok: flags.append(item_flags(self, w, dev_tok)) or flags[-1])
+    p, w, dw = rejection_pack(tmp_path, key, mocklib)
+    prompt, kw = list(range(1, 9)), dict(max_tokens=16, temperature=1.0, seed=5)
+    with Model(p, w, numerics="tolerance", sku="mock", trusted=(key.kid,)) as mo:
+        ref = mo.generate([prompt], **kw)[0]
+    with Model(p, w, drafter=dw, numerics="tolerance", sku="mock", trusted=(key.kid,), policy="ar:3,accept=exact") as mo:
+        assert mo.backend.accepts == (("exact", "rejection") if per_item else ("exact",))
+        flags.clear()
+        assert request(mo, prompt, kw) == ref and not any(f & gc_c.W_REJECT for f in flags)
