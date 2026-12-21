@@ -2,6 +2,7 @@
 acceptance live here; scheduling in scheduler.py, KV bookkeeping in kv.py, GPU work behind Backend."""
 import itertools
 import random
+import time
 from collections import deque
 from dataclasses import dataclass, field, replace
 
@@ -89,6 +90,7 @@ class Engine:
         self.m = dict(steps=0, prompt_tokens=0, generation_tokens=0, prefix_hit_tokens=0, aborted=0, errors=0,
                       spec_drafted=0, spec_accepted=0, spec_invalid=0, spec_rounds=0)
         self._out = {}
+        self.stepped, self.step_s = time.monotonic(), None   # when the last step finished (serve's watchdog); the smoothed device step time
         self._sp, self.spec_window = {}, deque(maxlen=64)    # per live sequence [rounds, accepted, drafted]; the last 64 finished requests
         self._dev_sample = bool(getattr(backend, "device_sample", False))
         self._dev_bitmask = bool(getattr(backend, "device_bitmask", False))
@@ -285,6 +287,12 @@ class Engine:
 
     def step(self):
         """One scheduler step and one backend call. Returns the outputs (token deltas, finishes) of the step."""
+        try:
+            return self._step()
+        finally:
+            self.stepped = time.monotonic()
+
+    def _step(self):
         if self.inbox:
             self._drain()
         items, copies = self.sched.schedule()
@@ -311,7 +319,11 @@ class Engine:
                         self.backend.restore_state(it.seq.restore, it.seq.sid)
                         it.seq.restore = None
             self.m["steps"] += 1
-            logits, feats = self._validate(work, total_want, self.backend.step(work))
+            t0 = time.perf_counter()
+            res = self.backend.step(work)
+            dt = time.perf_counter() - t0
+            self.step_s = dt if self.step_s is None else 0.9 * self.step_s + 0.1 * dt
+            logits, feats = self._validate(work, total_want, res)
         except Exception as e:
             if isinstance(e, DeviceFault):   # the handle is poisoned, not the batch: stop the engine (serve: 503)
                 raise
@@ -549,9 +561,16 @@ class Engine:
 
     def metrics(self):
         g, p = self.backend.geometry, self.kv.pool
-        return dict(self.m, running=len(self.sched.running), waiting=len(self.sched.waiting),
-                    preemptions=self.sched.preemptions, kv_blocks_total=g.num_blocks, kv_blocks_free=len(p.free),
-                    kv_tree_blocks=sum(len(n.blocks) for n in self.kv.cache.nodes()) if self.kv.cache else 0)
+        rounds = list(self.spec_window) + list(self._sp.values())   # the last 64 finished requests and the live ones: [rounds, accepted, drafted]
+        drafted = sum(r[2] for r in rounds)
+        out = dict(self.m, running=len(self.sched.running), waiting=len(self.sched.waiting),
+                   preemptions=self.sched.preemptions, kv_blocks_total=g.num_blocks, kv_blocks_free=len(p.free),
+                   kv_tree_blocks=sum(len(n.blocks) for n in self.kv.cache.nodes()) if self.kv.cache else 0)
+        if drafted:
+            out["spec_acceptance"] = sum(r[1] for r in rounds) / drafted   # accepted drafts per drafted, recent window
+        if self.step_s is not None:
+            out["step_seconds"] = self.step_s                              # smoothed wall time of one backend step
+        return out
 
     def check(self):
         self.kv.check(self.sched.running + self.sched.waiting + [])

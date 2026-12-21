@@ -7,6 +7,9 @@ import queue
 import threading
 
 
+MEANS = ("spec_acceptance", "step_seconds")   # Engine.metrics keys that are levels of one replica, not counts
+
+
 class ReplicaSet:
     def __init__(self, engines):
         if not engines:
@@ -90,7 +93,12 @@ class ReplicaSet:
 
     def metrics(self):
         ms = [e.metrics() for e in self.engines]
-        return {k: sum(m[k] for m in ms) for k in ms[0]}
+        out = {k: sum(m[k] for m in ms) for k in ms[0] if k not in MEANS}
+        for k in MEANS:   # ratios and times: the mean of the replicas that have one
+            v = [m[k] for m in ms if k in m]
+            if v:
+                out[k] = sum(v) / len(v)
+        return out
 
     def check(self):
         for e in self.engines:
