@@ -154,7 +154,7 @@ def test_a_pair_that_declares_state_restore_serves_a_turn_from_its_prefix_bit_eq
     t2 = t1 + reply + [3, 1, 4, 1, 5]
     ps = [P(max_tokens=8), P(max_tokens=8, temperature=0.7, seed=1), P(max_tokens=8, repetition_penalty=1.4)]
     for sp in ps:
-        hit0, steps0 = warm.metrics()["prefix_hit_tokens"], warm.metrics()["spec_rounds"]
+        hit0 = warm.metrics()["prefix_hit_tokens"]
         got = warm.generate([(t2, sp)])[0]
         assert warm.metrics()["prefix_hit_tokens"] - hit0 >= len(t1), "turn 2 restored turn 1's state"
         assert got == cold.generate([(t2, sp)])[0]
