@@ -310,3 +310,38 @@ def test_long_prefill_token_threshold_rejects_invalid_values(bad):
     cfg.long_prefill_token_threshold = bad
     with pytest.raises(ValueError):
         Engine(FakeBackend(), cfg)
+
+
+def test_concurrent_adds_and_forks_get_unique_sids():
+    """serve's handler threads call add_request while the loop thread forks n>1 children: every sequence gets its own sid (one state slot)."""
+    import sys
+    import threading
+    from goethe_engine import scheduler
+    eng, _ = make(blocks=4096, bs=4, max_num_seqs=64)
+    seen, init = [], scheduler.Sequence.__init__
+
+    def record(self, sid, *a):
+        seen.append(sid)
+        init(self, sid, *a)
+
+    adding, old = True, sys.getswitchinterval()
+
+    def loop():
+        while adding or eng.has_work():
+            eng.step()
+
+    scheduler.Sequence.__init__, _ = record, sys.setswitchinterval(1e-6)
+    try:
+        lt = threading.Thread(target=loop)
+        ts = [threading.Thread(target=lambda i=i: [eng.add_request(f"{i}-{j}", prompt(4), P(max_tokens=2, n=2, temperature=1))
+                                                   for j in range(300)]) for i in range(8)]
+        for t in [lt, *ts]:
+            t.start()
+        for t in ts:
+            t.join()
+        adding = False
+        lt.join()
+    finally:
+        scheduler.Sequence.__init__ = init
+        sys.setswitchinterval(old)
+    assert len(seen) == 4800 and len(set(seen)) == len(seen) and not eng.live

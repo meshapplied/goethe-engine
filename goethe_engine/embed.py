@@ -14,6 +14,7 @@ import threading
 import numpy as np
 
 from . import pack as P
+from .errors import DeviceFault
 from .gc_c import OPEN_NO_CHECK, OpenParams, StepIn, Work, arr
 
 L_EMBED = 1 << 4
@@ -105,7 +106,10 @@ class GcEmbed:
 
     def _ck(self, rc):
         if rc < 0:
-            raise RuntimeError(f"gc call failed ({rc}): {(self.L.gc_last_error(self.h) or b'').decode()}")
+            why = (self.L.gc_last_error(self.h) or b'').decode()
+            if rc == -4 and "out of memory" not in why:   # GC_E_DEVICE: a CUDA fault may be sticky, the handle is not trusted again
+                raise DeviceFault(f"gc call failed ({rc}): {why}")
+            raise RuntimeError(f"gc call failed ({rc}): {why}")
 
     def embed(self, items, norm=True):
         """float32 [len(items), dim]: the pooled row of each token list (L2 normalized when norm)."""

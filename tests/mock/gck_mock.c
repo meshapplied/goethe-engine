@@ -525,6 +525,7 @@ static int unpack_items(gc_handle *h, const gc_step_in *in, item_view *iv, uint3
 static int exec_step(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
   if (!h || !in || !o) return GC_E_ARG;
   h->cost = 0;
+  if (getenv("GCK_MOCK_DEVICE_FAULT")) return fail(h, GC_E_DEVICE, "an illegal memory access was encountered");   /* a sticky CUDA fault */
   if (h->spec) return spec_step(h, in, o);
 #ifndef GC_MOCK_ABI_12
   if (in->size >= sizeof(gc_step_in) && in->pad_cols > 4096) return fail(h, GC_E_ARG, "pad_cols above max_cols");

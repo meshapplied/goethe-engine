@@ -63,7 +63,7 @@ Exit 1: pack or flag refused, or `--pack`/`--weights` missing without `--ref`.
   (pack 4 blob store, default `$GOETHE_BLOB_STORE`), `--index DIR` (the signed pack index, `index.json` and `index.sig`: its entry's
   spec cell stands in where the pack has no pack check record), `--tokenizer DIR`, `--instruction TEXT` (media models), `--device N`, `--dp N` (data parallel: N replicas on devices 0 .. N-1, routed by cached prefix then load)
 - `--host H`, `--port P`, `--api-key K`, `--served-model-name S`, `--context-length N`, `--max-running-requests N`,
-  `--max-waiting-requests N` (reject excess waiting requests with HTTP 429; default unbounded),
+  `--max-waiting-requests N` (reject excess waiting requests with HTTP 429; default 4 x running),
   `--request-timeout S` (per-request wall timeout in seconds before cancelling and returning HTTP 504; default unbounded),
   `--max-num-batched-tokens N` (tokens one engine step runs at most, prefill chunks and decodes; default 2048),
   `--long-prefill-token-threshold N` (cap one long prompt's prefill chunk per step so decodes and short prompts share the step; default uncapped)

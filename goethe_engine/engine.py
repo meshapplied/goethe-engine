@@ -1,5 +1,6 @@
 """The engine: add_request / abort / step, token level. Sampling, stop rules, grammar masks and speculative
 acceptance live here; scheduling in scheduler.py, KV bookkeeping in kv.py, GPU work behind Backend."""
+import itertools
 import random
 from collections import deque
 from dataclasses import dataclass, field, replace
@@ -7,7 +8,7 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 
 from .backend import Work
-from .errors import InvalidParameter, UnsupportedParameter
+from .errors import DeviceFault, InvalidParameter, UnsupportedParameter
 from .kv import KVManager
 from .sampling import SamplingParams, allowed_mask, dist, logprobs, mix, sample
 from .scheduler import Config, Item, Scheduler, Sequence, _EMPTY_TREE, strict
@@ -84,7 +85,7 @@ class Engine:
         self.kv = KVManager(g.num_blocks, g.block_size, cfg.prefix_cache, pages, bounded, *(getattr(backend, "cache_unit", None) or (1, 1)))
         self.sched = Scheduler(cfg, self.kv, drafter, bool(self.width), backend.vocab_size, max(1, self.width),
                            getattr(backend, "prefill_rows", None), bool(getattr(backend, "prefill_invariant", False)))
-        self.inbox, self.live, self.counter = deque(), {}, 0
+        self.inbox, self.live, self.ids = deque(), {}, itertools.count(1)   # next() is atomic: handler threads add, the loop thread forks
         self.m = dict(steps=0, prompt_tokens=0, generation_tokens=0, prefix_hit_tokens=0, aborted=0, errors=0,
                       spec_drafted=0, spec_accepted=0, spec_invalid=0, spec_rounds=0)
         self._out = {}
@@ -142,9 +143,9 @@ class Engine:
             if not self.grammar:
                 raise ValueError("no grammar compiler configured")
             compiled = self.grammar.compile(*params.grammar)
-        self.counter += 1
+        sid = next(self.ids)
         seed = params.seed if params.seed is not None else random.getrandbits(63)
-        seq = Sequence(self.counter, rid, 0, prompt, params, self.counter, seed,
+        seq = Sequence(sid, rid, 0, prompt, params, sid, seed,
                        compiled.new_matcher() if compiled else None, limit)
         seq.compiled = compiled
         self.live[rid] = [seq]
@@ -359,6 +360,8 @@ class Engine:
         try:
             logits, feats = self._validate(work, total_want, self.backend.step_wait(handle))
         except Exception as e:
+            if isinstance(e, DeviceFault):   # the handle is poisoned, not the batch: stop the engine (serve: 503)
+                raise
             if self._inflight:
                 try:
                     self._drain_inflight()
@@ -418,6 +421,8 @@ class Engine:
                     self._inflight_sids = {it.seq.sid for it in n_items}
                 except Exception as e:
                     self._inflight, self._inflight_sids = None, set()
+                    if isinstance(e, DeviceFault):   # the handle is poisoned, not the batch: stop the engine (serve: 503)
+                        raise
                     try:
                         self.backend.step_wait(handle)
                     except Exception:
@@ -474,6 +479,8 @@ class Engine:
             self.m["steps"] += 1
             logits, feats = self._validate(work, total_want, self.backend.step(work))
         except Exception as e:
+            if isinstance(e, DeviceFault):   # the handle is poisoned, not the batch: stop the engine (serve: 503)
+                raise
             if self._inflight:
                 try:
                     self._drain_inflight()
@@ -488,8 +495,8 @@ class Engine:
     def _fork(self, s):
         out = []
         for i in range(1, s.params.n):
-            self.counter += 1
-            c = Sequence(self.counter, s.rid, i, s.tokens, s.params, self.counter, mix(s.seed, i),
+            sid = next(self.ids)
+            c = Sequence(sid, s.rid, i, s.tokens, s.params, sid, mix(s.seed, i),
                          s.compiled.new_matcher() if s.compiled else None, s.limit)
             c.compiled, c.hit, c.prefilled = s.compiled, s.hit, s.prefilled
             self.kv.fork(s, c)

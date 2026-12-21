@@ -17,6 +17,7 @@ import math
 import os
 import platform
 import queue
+import signal
 import sys
 import threading
 import time
@@ -25,7 +26,7 @@ from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import numerics_kw as NK, pack as P_
-from .errors import EngineError, InvalidParameter, Refused
+from .errors import DeviceFault, EngineError, InvalidParameter, Refused
 from .replicas import ReplicaSet
 from .tokenizer import ByteTokenizer, HFTokenizer, Turn, calls, kinds
 
@@ -173,7 +174,7 @@ class Server:
         self.seq2seq = hasattr(engine, "frames")
         self.media = hasattr(engine, "text") and hasattr(engine, "transcribe")      # MediaRunner: a media model (audio into a decoder)
         self.lock, self.glock, self.instruction = threading.Lock(), threading.Lock(), None   # glock: the grammar compiler's build only
-        self.pending, self.wake, self.stop, self.dead = {}, threading.Event(), False, None
+        self.pending, self.wake, self.stop, self.dead, self.active = {}, threading.Event(), False, None, 0   # active: POSTs being answered
         self.created = int(time.time())
         self.receipt = None
         self.hist = {k: [[0] * (len(b) + 1), 0.0] for k, b in HIST.items()}   # per bucket (the last: above every bound), sum
@@ -191,9 +192,16 @@ class Server:
                     if q is not None:
                         q.put(o)
         except BaseException as e:   # the engine is gone: every waiting request fails, /health turns 503
-            self.dead = f"{type(e).__name__}: {e}"
-            for q in list(self.pending.values()):
+            with self.lock:   # submit checks dead under it: no request joins pending after this snapshot
+                self.dead = f"{type(e).__name__}: {e}"
+                qs = list(self.pending.values())
+            for q in qs:
                 q.put(None)
+
+    def fault(self, e):
+        """a device fault outside the engine loop (embedding, media): /health turns 503 and new requests are refused, so a supervisor restarts."""
+        with self.lock:
+            self.dead = self.dead or f"{type(e).__name__}: {e}"
 
     def grammar(self):
         """The engine's grammar compiler, built once from the tokenizer (O(vocab)) on the first request that needs one."""
@@ -238,15 +246,16 @@ class Server:
         return "\n".join(out) + "\n"
 
     def _max_inflight(self):
-        if self.max_waiting_requests is None:
-            return None
         cap = getattr(getattr(self.engine, "cfg", None), "max_num_seqs", None) or 1
-        return cap + self.max_waiting_requests
+        cap *= len(getattr(self.engine, "engines", ())) or 1   # data parallel: every replica runs its own lanes
+        return cap + (self.max_waiting_requests or 4 * cap)   # default: 4 waiting per lane, so a burst gets 429s, not an unbounded queue
 
     def submit(self, prompt, params, **kw):
         rid, q, limit = uuid.uuid4().hex, queue.Queue(), self._max_inflight()
         with self.lock:
-            if limit is not None and len(self.pending) >= limit:
+            if self.dead:
+                raise ApiError(503, f"engine stopped: {self.dead}", "server_error")
+            if len(self.pending) >= limit:
                 raise ApiError(429, "server overloaded: too many waiting requests", "server_error", code="server_overloaded")
             self.pending[rid] = q
         try:
@@ -360,11 +369,12 @@ class Handler(BaseHTTPRequestHandler):
     # token in one segment, so a relay that holds a small segment until the previous one is acknowledged (an ssh tunnel) costs no round
     # trip, and a kept-alive connection no delayed-ACK stall (40 ms per streamed request on loopback, measured).
     wbufsize, disable_nagle_algorithm, hold, srv = 1 << 16, True, False, None
+    timeout = 60   # seconds a socket read or write may block: a silent or stalled client cannot hold a thread forever
 
     def handle(self):
         try:
             super().handle()
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
             pass   # the client went away: between requests on a kept-alive connection, or before the last flush
 
     def log_message(self, *a):
@@ -427,6 +437,16 @@ class Handler(BaseHTTPRequestHandler):
         self._error(ApiError(404, f"no route {path}", "not_found_error"))
 
     def do_POST(self):
+        with self.srv.lock:
+            self.srv.active += 1
+        try:
+            self._post()
+            self.wfile.flush()   # the answer is out before a draining shutdown counts it done
+        finally:
+            with self.srv.lock:
+                self.srv.active -= 1
+
+    def _post(self):
         path = self.path.split("?")[0]
         try:
             n = int(self.headers.get("Content-Length") or 0)
@@ -469,7 +489,10 @@ class Handler(BaseHTTPRequestHandler):
             self._complete(body, path.endswith("chat/completions"))
         except ApiError as e:
             self._error(e)
-        except (BrokenPipeError, ConnectionResetError):
+        except DeviceFault as e:   # embedding / media runners call the device on this thread: the handle is poisoned, stop serving
+            self.srv.fault(e)
+            self._error(ApiError(503, f"engine stopped: {self.srv.dead}", "server_error"))
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
             pass
 
     # --- embeddings
@@ -494,6 +517,8 @@ class Handler(BaseHTTPRequestHandler):
             res = s.engine.submit(items, norm=r["normalize"] and "dimensions" not in r).get()
         except P_.PackError as e:
             raise ApiError(400, str(e), code=e.code)
+        if isinstance(res, DeviceFault):
+            raise res
         if isinstance(res, BaseException):
             raise ApiError(500, f"{type(res).__name__}: {res}", "server_error")
         if "dimensions" in r:
@@ -659,7 +684,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     o = q.get(timeout=wait)
                 except queue.Empty:
-                    if s.dead:
+                    if s.dead and not s.thread.is_alive():   # dead with a live loop: draining, this request still finishes
                         o = None
                     elif deadline is not None and time.monotonic() >= deadline:
                         raise ApiError(504, f"request timed out after {s.request_timeout:g}s", "server_error", code="timeout")
@@ -727,7 +752,7 @@ class Handler(BaseHTTPRequestHandler):
                     b["prompt_logprobs"] = [None] + [{str(i): dict(logprob=x, decoded_token=s.tok.decode([i])) for i, x in [(t, lp)] + top}
                                                      for t, (lp, top) in zip(prompt[1:], (plp or [None])[1:])]   # decoded_token}} of it and the top n
                 self._json(200, b)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):   # gone, or stalled past Handler.timeout: free the engine's work
             s.cancel(rid)
             self.close_connection = True
         except ApiError as e:
@@ -1215,7 +1240,7 @@ def parser():
     ap.add_argument("--context-length", type=int)
     ap.add_argument("--max-running-requests", type=int)
     ap.add_argument("--max-waiting-requests", type=positive, metavar="N",
-                    help="maximum requests waiting beyond running capacity before rejecting with HTTP 429")
+                    help="maximum requests waiting beyond running capacity before rejecting with HTTP 429 (default: 4 x running)")
     ap.add_argument("--request-timeout", type=positive_float, metavar="S",
                     help="per-request wall timeout in seconds before cancelling and returning HTTP 504")
     ap.add_argument("--max-num-batched-tokens", type=positive, help="tokens one engine step runs at most (prefill chunks and decodes; default 2048)")
@@ -1261,6 +1286,9 @@ def make_server(args):
     return httpd, s
 
 
+DRAIN_S = 30   # longest a shutdown waits for requests in flight (goethe's supervisor kills after its own grace)
+
+
 def main(argv):
     args = parser().parse_args(argv)
     try:
@@ -1268,9 +1296,16 @@ def main(argv):
     except EngineError as e:   # the pack, the device or a flag refuses: one line, never a traceback
         sys.exit(f"goethe-engine: {'pack ' if isinstance(e, Refused) else ''}REFUSED: {e}")
     print(f"goethe-engine serving {s.name} on http://{args.host}:{httpd.server_address[1]}", file=sys.stderr, flush=True)
+    signal.signal(signal.SIGTERM, lambda *a: threading.Thread(target=httpd.shutdown, daemon=True).start())   # shutdown waits for this thread
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
-    finally:
+    finally:   # drain: no new connections, new requests and /health get 503, requests in flight finish (at most DRAIN_S)
+        httpd.server_close()
+        with s.lock:
+            s.dead = s.dead or "shutting down"
+        end = time.monotonic() + DRAIN_S
+        while s.active and time.monotonic() < end:
+            time.sleep(0.05)
         s.stop = True

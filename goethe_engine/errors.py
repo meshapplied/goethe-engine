@@ -18,6 +18,11 @@ class OutOfMemory(Refused):
     code = "oom"
 
 
+class DeviceFault(EngineError, RuntimeError):
+    """The device failed outside out-of-memory (a CUDA fault): the handle cannot be trusted, so the engine stops and serve reports 503."""
+    code = "device_fault"
+
+
 class UnsupportedParameter(EngineError, ValueError):
     code = "unsupported_parameter"
 

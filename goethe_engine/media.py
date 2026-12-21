@@ -14,6 +14,7 @@ import struct
 import numpy as np
 
 from . import pack as P
+from .errors import DeviceFault
 
 CHUNK_TEXT, CHUNK_AUDIO = 0, 1
 E_CAPACITY = -7
@@ -111,7 +112,10 @@ class GcMedia:
 
     def _ck(self, rc):
         if rc < 0:
-            raise RuntimeError(f"gcm call failed ({rc}): {(self.L.gcm_last_error(self.h) or b'').decode()}")
+            why = (self.L.gcm_last_error(self.h) or b'').decode()
+            if rc == -4 and "out of memory" not in why:   # GCM_E_DEVICE: a CUDA fault may be sticky, the handle is not trusted again
+                raise DeviceFault(f"gcm call failed ({rc}): {why}")
+            raise RuntimeError(f"gcm call failed ({rc}): {why}")
 
     def tokenize(self, prompt):
         """[(kind, ids or None)]: the text chunks' ids and a placeholder per media item, in prompt order."""
