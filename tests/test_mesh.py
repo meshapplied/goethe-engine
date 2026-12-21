@@ -3,6 +3,7 @@ import pytest
 
 from conftest import FakeBackend
 from goethe_engine import Config, Engine, SamplingParams as P, pack as PK, registry as R
+from goethe_engine.errors import DeviceFault
 from goethe_engine.mesh import MeshBackend, MeshDivergence
 from goethe_engine.replicas import ReplicaSet
 from test_platforms import FAKE_DEV, fake, fake_pack  # noqa: F401  (fixture)
@@ -49,20 +50,21 @@ def test_a_diverging_rank_is_refused_only_with_consensus():
     bad = MeshBackend([FakeBackend(64, 4), FakeBackend(64, 4), Drift(64, 4)], consensus=True)
     e = Engine(bad, Config())
     e.add_request("x", [1, 2, 3], P(max_tokens=4))
-    outs = e.step()   # the engine turns the refused step into an error finish for its sequences
-    assert [o.finish_reason for o in outs if o.finished] == ["error"] and "MeshDivergence" in outs[-1].error
+    with pytest.raises(DeviceFault, match="ranks sampled different tokens"):   # the group is not trusted after: the engine stops (503)
+        e.step()
     assert isinstance(bad.dead, MeshDivergence)
-    with pytest.raises(RuntimeError, match="dead"):   # the group is not trusted after
+    with pytest.raises(DeviceFault, match="dead"):
         bad.copy_blocks([(1, 2)])
 
 
-def test_one_rank_error_fails_every_call_after_all_ranks_returned():
+def test_one_rank_error_kills_the_mesh_and_stops_the_engine_after_all_ranks_returned():
+    """A dead mesh fails every call after, so its engine stops (serve: /health 503) instead of failing each request it takes."""
     m = mesh(3)
     m.ranks[2].fail = True
     e = Engine(m, Config())
     e.add_request("x", [1, 2, 3], P(max_tokens=4))
-    outs = e.step()
-    assert [o.finish_reason for o in outs if o.finished] == ["error"] and "boom" in outs[-1].error
+    with pytest.raises(DeviceFault, match="boom"):
+        e.step()
     assert len(m.ranks[0].steps) == len(m.ranks[1].steps) == 1   # the healthy ranks ran the step too
 
 

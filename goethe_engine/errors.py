@@ -23,6 +23,15 @@ class DeviceFault(EngineError, RuntimeError):
     code = "device_fault"
 
 
+class RequestFault(EngineError):
+    """A step failed for these sequences' own reason, before it ran anything (their input does not encode): they fail, the rest run again."""
+    code = "request_fault"
+
+    def __init__(self, msg, sids):
+        super().__init__(msg)
+        self.sids = frozenset(sids)
+
+
 class UnsupportedParameter(EngineError, ValueError):
     code = "unsupported_parameter"
 

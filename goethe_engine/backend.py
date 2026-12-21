@@ -47,7 +47,9 @@ class Backend(Protocol):
         at position pos + depth(i) (spec.depths) and attends to rows < pos and to its ancestors' rows.
         If every item is greedy the backend may instead return one token list per item: want tokens (the argmax of
         each wanted row), or for a spec item 1 .. spec_width tokens (a round: the engine takes them as accepted drafts).
-        If any item has feats: returns (rows, feats), feats [sum(len(tokens) of feats items), sum(tap widths)]."""
+        If any item has feats: returns (rows, feats), feats [sum(len(tokens) of feats items), sum(tap widths)].
+        A failure: errors.RequestFault(sids) when it is those sequences' own and nothing ran (they fail, the rest run again), DeviceFault
+        when the handle is not trusted again (the engine stops), anything else fails the step's sequences. A token -1: that item has none."""
 
     def copy_blocks(self, pairs: list) -> None:
         """KV rows of block src into block dst, for each (src, dst)."""

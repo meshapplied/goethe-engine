@@ -158,3 +158,33 @@ def test_a_transcription_samples_only_where_pack_check_proved_it(tmp_path, key, 
     finally:
         httpd.shutdown()
         s.stop = True
+
+
+def test_a_gc_transcription_encodes_its_audio_on_the_async_step_and_a_bad_one_fails_alone(tmp_path, key, mocklib, monkeypatch):
+    """The mock runtime steps asynchronously (GC_L_ASYNC): each sequence's frames are still encoded before its first step, so other
+    audio gives other tokens; an encode that fails is that request's error (RequestFault: the step ran nothing), the others run."""
+    import numpy as np
+    from goethe_engine import sign
+    from goethe_engine.api import Model
+    monkeypatch.setattr(sign, "TRUSTED_KEY_IDS", (key.kid,))
+    pack, w = seq2seq_pack(tmp_path, key, mocklib, monkeypatch)
+    f1 = np.array([[(i * 5 + j) % 7 / 7 for j in range(3)] for i in range(6)], np.float32)
+    f2 = f1[::-1].copy()
+    with Model(pack, w, sku="mock", B=2) as mo:
+        r = mo.runner
+        assert r._async
+        one = lambda f: run(r, [("x", [1, 2], f, 6)])["x"]
+        a, b = one(f1), one(f2)
+        assert a != b
+        enc = mo.backend.encode
+        def encode(sid, frames):
+            if frames is f2:
+                raise RuntimeError("frames do not encode")
+            enc(sid, frames)
+        mo.backend.encode = encode
+        for rid, f in (("bad", f2), ("ok", f1)):
+            r.add_request(rid, [1, 2], SamplingParams(max_tokens=6, temperature=0), frames=f)
+        outs = [o for _ in iter(r.has_work, False) for o in r.step()]
+        fin = {o.rid: o for o in outs if o.finished}
+        assert fin["bad"].finish_reason == "error" and "frames do not encode" in fin["bad"].error
+        assert fin["ok"].finish_reason == "length" and [t for o in outs if o.rid == "ok" for t in o.token_ids] == a
