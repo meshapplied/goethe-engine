@@ -1253,9 +1253,9 @@ def parser():
                                                                  "its projector, then its text model)")
     ap.add_argument("--instruction", help="media models: the transcription instruction when the pack's bucket declares none (io.instruction)")
     ap.add_argument("--tokenizer", metavar="DIR", help="Hugging Face tokenizer dir (default: the weights' dir)")
-    ap.add_argument("--numerics", choices=NK.CHOICES, default="invariant",
-                    help="reference: bitwise llama.cpp, one stream; invariant: independent of the batch (invariant-hp: 16-bit "
-                         "activations); tolerance: deterministic until a tolerance bucket exists; old names exact | deterministic warn")
+    ap.add_argument("--numerics", choices=NK.CHOICES, default=NK.DEFAULT,
+                    help="the least a request accepts; the fastest bucket meeting it runs. tolerance (default): KL-bounded, an invariant bucket "
+                         "meets it; invariant: independent of the batch (invariant-hp: 16-bit activations); reference: bitwise llama.cpp, one stream")
     ap.add_argument("--act", choices=("auto", "a8", "a16"), default="auto", help="activation precision of deterministic buckets")
     ap.add_argument("--kv", choices=("auto", *P_.KV_AXIS), default="auto", help="KV cache dtype (auto: f16 when the pack has it, else its fp8 or fp4)")
     ap.add_argument("--kv-pool-tokens", type=int, metavar="N", help="KV pool size in tokens instead of all free device memory (a pack's "

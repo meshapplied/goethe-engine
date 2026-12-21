@@ -12,7 +12,7 @@ import json
 import os
 import sys
 
-from . import pack as P, params as P_, registry as R
+from . import numerics_kw as NK, pack as P, params as P_, registry as R
 from .errors import UnsupportedParameter
 
 KIND = {"decoder": "generate", "embedding": "embed", "encoder-decoder": "transcribe", "media": "transcribe"}
@@ -54,7 +54,7 @@ class Model:
     """A pack (a file, or [base, overlays...]) opened on one device for its task kind. B, ctx, plen, numerics, act, kv, drafter, pool_tokens
     (the KV pool in tokens; default the largest that fits): decoder handles only. config: scheduler Config fields over the defaults the backend implies (its max_len, prefix cache, max_seqs cap)."""
 
-    def __init__(self, pack, weights, *, drafter=None, B=1, ctx=None, plen=None, numerics="invariant", act="auto", kv="auto", device=-1,
+    def __init__(self, pack, weights, *, drafter=None, B=1, ctx=None, plen=None, numerics=NK.DEFAULT, act="auto", kv="auto", device=-1,
                  sku=None, trusted=None, store=None, config=None, eos_ids=(), pool_tokens=None, **kw):
         self.type = R.pack_type(pack)
         self.kind = KIND[self.type]

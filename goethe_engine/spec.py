@@ -304,3 +304,14 @@ def rounds_off(cell, n):
         raise ValueError(f"spec cell {cell!r}: b ascending positive sizes, on_tok_s and off_tok_s one number each")
     at = lambda k: min(bisect_left(b, k), len(b) - 1)
     return frozenset(k for k in range(1, n + 1) if off[at(k)] > on[at(k)])
+
+
+def cell_rate(cell, n):
+    """Tokens/s pack check measured at n sequences, the better of rounds on and off (the pair runs the faster); 0 without a cell. A malformed
+    cell raises like rounds_off."""
+    if not cell:
+        return 0
+    rounds_off(cell, n)
+    b = cell["b"]
+    i = min(bisect_left(b, n), len(b) - 1)
+    return max(cell["on_tok_s"][i], cell["off_tok_s"][i])

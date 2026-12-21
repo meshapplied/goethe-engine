@@ -269,16 +269,14 @@ a check fails.
     goethe-engine pack check model.gcpack --weights ./model ./model/mtp.safetensors --cells
 ### Numerics tiers
 
-`--numerics` on `serve`, `pack verify` and `pack need` (default `invariant`). A tier picks the buckets whose measured contract matches.
+`--numerics` on `serve`, `pack verify` and `pack need` (default `tolerance`). A tier is the least a request accepts: every bucket that meets it may serve, and the fastest (priced `step_us`; a pair by `pack check`'s measured tokens/s) runs. The receipt's `tier` names the bucket that ran, which can be stricter than the request.
 
 | Tier | Contract |
 |---|---|
-| `invariant` | batch-invariant: a request's output does not depend on the batch it runs in |
-| `invariant-hp` | batch-invariant with 16-bit activations |
-| `reference` | bitwise llama.cpp validation tier, one stream, only on request |
-| `tolerance` | KL-bounded: tolerance buckets if the pack has them, else `invariant` |
-| `fast` | same as `tolerance` |
-| `exact`, `deterministic` | deprecated names of `reference`, `invariant`; warn on stderr |
+| `tolerance` | KL-bounded; tolerance, invariant and reference buckets all meet it. Default |
+| `invariant` | opt-in: batch-invariant, a request's output does not depend on the batch it runs in |
+| `invariant-hp` | opt-in: batch-invariant with 16-bit activations |
+| `reference` | opt-in: bitwise llama.cpp validation tier, one stream |
 
 ## Docs
 
