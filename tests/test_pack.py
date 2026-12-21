@@ -843,3 +843,11 @@ def test_manifest_schema_describes_the_packs_the_loader_reads(tmp_path, key, moc
         assert params.errors(sch, m, "m") == []
     bad = dict(m, buckets=[dict(m["buckets"][0], files={"lib": "nothex"})])
     assert any("must match" in e for e in params.errors(sch, bad, "m"))
+
+
+def test_device_refuses_an_empty_nvidia_smi_answer(monkeypatch):
+    """nvidia-smi exiting 0 with nothing on stdout (no such device id) is a typed refusal, not an IndexError."""
+    import subprocess
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout="", stderr=""))
+    with pytest.raises(P.PackError, match="nvidia-smi"):
+        P.device(0)

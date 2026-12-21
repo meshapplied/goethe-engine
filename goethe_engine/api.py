@@ -13,7 +13,7 @@ import os
 import sys
 
 from . import numerics_kw as NK, pack as P, params as P_, registry as R
-from .errors import UnsupportedParameter
+from .errors import Refused, UnsupportedParameter
 
 KIND = {"decoder": "generate", "embedding": "embed", "encoder-decoder": "transcribe", "media": "transcribe"}
 
@@ -45,7 +45,10 @@ def files(weights):
             out.append(w)
             continue
         ix = os.path.join(w, "model.safetensors.index.json")
-        names = set(json.load(io.open(ix))["weight_map"].values()) if os.path.isfile(ix) else [f for f in os.listdir(w) if f.endswith(".safetensors")]
+        try:
+            names = set(json.load(io.open(ix))["weight_map"].values()) if os.path.isfile(ix) else [f for f in os.listdir(w) if f.endswith(".safetensors")]
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            raise Refused(f"{ix}: not a safetensors index ({type(e).__name__}: {e})")
         out += sorted(os.path.join(w, f) for f in names)
     return out
 
@@ -117,12 +120,23 @@ class Model:
         out = {}
         for i, p in enumerate(prompts):
             r.add_request(i, list(p), sp)
+        for o in self._outputs(range(len(prompts))):
+            out.setdefault((o.rid, o.index), []).extend(o.token_ids)
+        return [out.get((i, 0), []) for i in range(len(prompts))]
+
+    def _outputs(self, rids):
+        """The runner's outputs until it idles. A failed request (device error, no valid token) is raised, never an empty or partial
+        result, once the rest of rids are aborted: the next call starts on an idle runner."""
+        r = self.runner
         while r.has_work():
             for o in r.step():
-                if o.finish_reason == "error":         # a failed step (device error, no valid token) is raised, never an empty result
+                if o.finish_reason == "error":
+                    for rid in rids:
+                        r.abort(rid)
+                    while r.has_work():
+                        r.step()
                     raise RuntimeError(f"request {o.rid}: {o.error or 'error'}")
-                out.setdefault((o.rid, o.index), []).extend(o.token_ids)
-        return [out.get((i, 0), []) for i in range(len(prompts))]
+                yield o
 
     def embed(self, items, normalize=True, **params):
         """float32 rows of token lists (spec/params/embed.schema.json): dimensions keeps the leading components (then normalizes),
@@ -149,11 +163,7 @@ class Model:
             return self.runner.transcribe(media, prompt, r["max_new_tokens"])
         from .sampling import SamplingParams
         self.runner.add_request(0, prompt, SamplingParams(max_tokens=r["max_new_tokens"]), frames=media)
-        out = []
-        while self.runner.has_work():
-            for o in self.runner.step():
-                out.extend(o.token_ids)
-        return out
+        return [t for o in self._outputs([0]) for t in o.token_ids]
 
     def close(self):
         self.backend.close()
