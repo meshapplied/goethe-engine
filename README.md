@@ -74,6 +74,7 @@ Exit 1: pack or flag refused, or `--pack`/`--weights` missing without `--ref`.
 - `--kv-pool-tokens N`: the KV pool holds N tokens instead of filling the device's free memory; needs a `--context-length` of at most
   N (one request at the served context), refused when it does not fit the free memory or the pack keeps no paged pool
 - `--mode rl`: the rl mode (below); one decoder engine, so no `--dp`, no embedding or speech model
+- `--rl-weights-dir DIR`: with `--mode rl`, the one directory `POST /v1/rl/weights` reads files from (unset: none)
 - `--ref`, `--ref-type decoder|embedding|encoder-decoder`
 
     goethe-engine serve --pack model.gcpack --weights model.gguf --numerics invariant
@@ -299,10 +300,11 @@ computes for it. It is the engine's own primitives, switched on together; off, t
   Every request's final `stats` carries `policy`.
 - Cost: nothing when off (the checks are `None` tests per request, none per token). On, one O(vocabulary) float64 log-softmax per sampled token on the host (`bench/timeline.py --ref|--nop --mode rl`):
   about 0.4 ms a token at a 152k vocabulary on one core, and the row has to come back to the host, so a device that samples without logits loses that path.
-- HTTP: every choice carries `logprobs` without asking, `x_goethe_receipt` carries `policy` (and `system_fingerprint` follows it; each earlier receipt still resolves at `/v1/receipts/rcpt_<id>`), and
-  `max_tokens: 0` with `prompt_logprobs` scores the prompt. `POST /v1/rl/weights` `{"weights": "FILE" | ["FILE", ...]}` (the server's own files; the API key applies) runs the update above and answers
-  `{"policy": {"version", "sha256"}, "receipt": "rcpt_<id>"}` once it ran; 400 `refused` when the weights do not match the model or the backend cannot update. The route exists only in this mode (else 404). A request that
-  finishes while an update runs may carry the newer policy in its receipt header; its tokens are the older policy's (`stats.policy` over the API is exact).
+- HTTP: every choice carries `logprobs` without asking, `x_goethe_receipt` carries the `policy` the request ran on (its `stats.policy`, whatever update ran since; `system_fingerprint` follows it;
+  the 64 receipts before the current one still resolve at `/v1/receipts/rcpt_<id>`), and `max_tokens: 0` with `prompt_logprobs` (`n` 1) scores the prompt. `POST /v1/rl/weights`
+  `{"weights": "FILE" | ["FILE", ...]}` reads files only inside `--rl-weights-dir DIR` (a name relative to it, or an absolute path inside it; unset: every update is `refused`; the API key applies),
+  runs the update above and answers `{"policy": {"version", "sha256"}, "receipt": "rcpt_<id>"}` once it ran; 400 `refused` when a path is outside the directory, the file is no tensor mapping,
+  the weights do not match the model or the backend cannot update; 503 when the device faults. The route exists only in this mode (else 404). Updates answered in any order leave the newest policy's receipt served.
 
 ### Numerics tiers
 

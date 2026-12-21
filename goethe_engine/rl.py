@@ -10,7 +10,7 @@ from dataclasses import replace
 
 from . import numerics_kw as NK
 from .sampling import SamplingParams
-from .errors import DeviceFault, InvalidParameter, Refused, UnsupportedParameter
+from .errors import DeviceFault, EngineError, InvalidParameter, Refused, UnsupportedParameter
 
 # parameter -> the value that leaves the sampling distribution the model's own softmax, the one whose log the mode returns
 OWN = dict(temperature=1.0, top_p=1.0, top_k=0, min_p=0.0, repetition_penalty=1.0, presence_penalty=0.0, frequency_penalty=0.0, logit_bias=(),
@@ -121,8 +121,10 @@ class Update:
         except DeviceFault as x:
             self.error = x
             raise   # the handle is poisoned: the engine stops, and the waiter sees the fault
-        except Exception as x:
+        except EngineError as x:
             self.error = x
+        except Exception as x:   # a file that is no tensor mapping, a backend's own bug: refused typed, never an untyped crash in the waiter
+            self.error = Refused(f"weights refused: {type(x).__name__}: {x}")
         finally:
             self.done.set()
 
