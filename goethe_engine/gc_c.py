@@ -20,7 +20,7 @@ from .pack_backend import caps_of_bucket, numerics_of
 from .spec import cell_rate, rounds_off
 
 ABI_MAJOR, ABI_MINOR = 1, 0   # 1.1 adds state_pages, 1.2 embed/seq2seq, 1.3 device sample/bitmask/async/flat, 1.4 per-item accept, 1.5 edits,
-# 1.6 image rows and rope positions, 1.7 GC_KV_FP4_E4M3_B16, 1.8 the mesh blob of gc_open_params (a tp / ep rank)
+# 1.6 image rows and rope positions, 1.7 GC_KV_FP4_E4M3_B16, 1.8 the mesh blob of gc_open_params (a tp / ep rank), 1.9 a mesh open slices weights
 OK, E_DEVICE, E_CAPACITY = 0, -4, -7
 OPEN_SPEC, OPEN_NO_CHECK = 1, 2
 L_PAGED, L_DEVICE_ARGMAX, L_SPEC, L_BOUNDED = 1, 2, 4, 8
@@ -296,7 +296,7 @@ class GcBackend:
         (index.json, index.sig). A pair's spec cell (pack check's record beside the pack, else the index entry of this manifest and arch)
         opens its target alone instead where it measured the pair slower at every count up to that concurrency, else the pair, whose
         rounds turn off per step where it measured them slower; cells=False reads none (pack check's own handles)."""
-        self.mesh_blob = mesh_blob   # this rank's gcmesh blob (bytes) or None: handed to gc_open, which needs ABI 1.8
+        self.mesh_blob = mesh_blob   # this rank's gcmesh blob (bytes) or None: handed to gc_open, which needs ABI 1.9
         if B is None:
             B = 1 if drafter_weights is not None else 8
         self.h = self.stage = None
@@ -451,8 +451,8 @@ class GcBackend:
         paths = ws + ([None] + dws if self.spec and dws else [])     # groups: the target's files, a NULL, a drafter's (the runtime finds tensors by name)
         keep = [arr(C.c_char_p, [None if w is None else os.fsencode(w) for w in paths]), arr(C.c_char_p, [i.encode() for i in ids])]
         blob = C.create_string_buffer(self.mesh_blob, len(self.mesh_blob)) if self.mesh_blob else None
-        if blob and self.L.gc_abi_version() & 0xFFFF < 8:
-            raise P.PackError("this runtime speaks gc.h < 1.8: it cannot open a tp / ep rank (no mesh blob)")
+        if blob and self.L.gc_abi_version() & 0xFFFF < 9:   # 1.8 reads the blob but loads whole weights: a rank must hold its slice only
+            raise P.PackError("this runtime speaks gc.h < 1.9: it cannot slice a rank's weights by the pack's plan (gc_open_params.mesh), so it cannot open a tp / ep rank")
         p = OpenParams(C.sizeof(OpenParams) if blob else OPEN_PARAMS_17, OPEN_NO_CHECK | (OPEN_SPEC if self.spec else 0), os.fsencode(self.stage.dir),
                        keep[0], len(paths), device, keep[1], len(ids), pool_blocks or 0,
                        pol_s.encode() if pol_s else None, None, state_pages,

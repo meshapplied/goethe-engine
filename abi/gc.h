@@ -30,7 +30,7 @@ extern "C" {
 #endif
 
 #define GC_ABI_MAJOR 1
-#define GC_ABI_MINOR 8
+#define GC_ABI_MINOR 9
 #define GC_ABI_VERSION ((GC_ABI_MAJOR << 16) | GC_ABI_MINOR)
 
 #if defined(__GNUC__)
@@ -75,7 +75,14 @@ typedef struct gc_open_params {
   uint32_t state_pages;         /* 1.1: snapshot pages to add to a page pack (see gc_layout.state_pages); 0 = none */
   const void *mesh;             /* 1.8: this rank's mesh blob ("gcmesh 1" text: algo/proto, "tp RANK RANKS ID"); NULL = not a mesh pack. A
                                    caller whose size stops before this field (the 1.7 struct) has none */
-  uint32_t mesh_len;            /* 1.8: blob bytes, 1..4096; a pointer without a length, or the reverse, is GC_E_ARG */
+  uint32_t mesh_len;            /* 1.8: blob bytes, 1..4096; a pointer without a length, or the reverse, is GC_E_ARG.
+                                   1.9: with a blob the library loads this rank's slice of the weights, never the whole: every rank gets the same
+                                   `weights` (the full files), and for each weight the pack's collective plan splits (plan.wsplit: name ->
+                                   [axis, [[lo, hi] per rank]]) the library reads rank RANK's [lo, hi) along that axis (a row range is a contiguous
+                                   piece, a K split strided); a weight not in wsplit is replicated. A range outside the tensor, or a plan whose
+                                   rank count differs from the blob's, is GC_E_WEIGHTS at open. The plan ships in the pack dir beside the rank
+                                   program (its file name is the pack ABI's). A 1.8 library reads the blob but loads whole weights: the engine
+                                   refuses to open a tp / ep rank on it (gc_abi_version() < 1.9) */
 } gc_open_params;
 
 /* Returns the library's ABI version: MAJOR << 16 | MINOR. */

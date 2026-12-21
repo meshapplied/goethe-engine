@@ -181,3 +181,45 @@ def test_no_nccl_is_a_typed_refusal(monkeypatch):
     monkeypatch.setattr(M.C, "CDLL", lambda n: (_ for _ in ()).throw(OSError(n)))
     with pytest.raises(NotImplementedError, match="NCCL"):
         M.unique_id()
+
+
+def test_model_opens_a_tp_mesh_in_lockstep(fake, tmp_path, key, mocklib, monkeypatch):  # noqa: F811
+    from goethe_engine import api
+    ids = []
+    monkeypatch.setitem(R.PLATFORMS, "fake", R.Platform(RankBackend, lambda i: dict(FAKE_DEV), lambda i: 1 << 40, lambda: True,
+                                                        max_devices=2, lockstep=True, mesh_id=lambda p, m: ids.append(m) or "%0256d" % len(ids)))
+    pack, w, _ = fake_pack(tmp_path, key, mocklib)
+    m = api.Model(pack, w, mesh=R.Mesh((0, 1), {"tp": 2}), platform="fake", trusted=(key.kid,))
+    be = m.backend
+    assert isinstance(be, MeshBackend) and ids == [R.Mesh((0, 1), {"tp": 2})]   # one id for the group
+    assert [(r.rank, r.device, r.blob) for r in be.ranks] == [(0, 0, blob(0, 1)), (1, 1, blob(1, 1))]
+    out = m.generate([[1, 2, 3], [4, 5]], 5)
+    assert all(len(o) == 5 for o in out) and be.ranks[0].steps and be.ranks[0].steps == be.ranks[1].steps   # the same Work on both ranks
+    m.backend.close()
+    with pytest.raises(ValueError, match="span 2 devices, 1 given"):   # fewer devices than ranks
+        R.Mesh((0,), {"tp": 2})
+    with pytest.raises(PK.PackError, match="no bucket for platform fake, mesh {'tp': 4}"):   # the pack has no rank programs of this mesh
+        api.Model(pack, w, mesh=R.Mesh((0, 1, 2, 3), {"tp": 4}), platform="fake", trusted=(key.kid,))
+    with pytest.raises(PK.PackError, match="mesh or device"):
+        api.Model(pack, w, mesh=R.Mesh((0, 1), {"tp": 2}), device=1, platform="fake", trusted=(key.kid,))
+
+
+def test_a_runtime_that_does_not_slice_weights_is_refused(tmp_path, key, mocklib, monkeypatch):
+    from conftest import toy_pack
+    from goethe_engine import gc_c, mesh as M
+    pack, w, _ = toy_pack(str(tmp_path), key, mocklib)
+    real = gc_c.bind
+    def old(path):
+        L = real(path)
+        L.gc_abi_version = lambda: 1 << 16 | 8   # a 1.8 runtime reads the blob but loads whole weights
+        return L
+    monkeypatch.setattr(gc_c, "bind", old)
+    with pytest.raises(PK.PackError, match="slice"):
+        gc_c.GcBackend(pack, w, sku="mock", trusted=(key.kid,), B=2, rank=0, mesh_blob=M.rank_blob("tp", 0, 2, "0" * 256))
+
+
+def test_serve_tp_flag_is_a_mesh():
+    from goethe_engine import serve
+    assert serve.mesh_of(tp=2, dp=1, device=-1) == R.Mesh((0, 1), {"tp": 2})
+    assert serve.mesh_of(tp=2, dp=2, device=-1, replica=1) == R.Mesh((2, 3), {"tp": 2})
+    assert serve.mesh_of(tp=1, dp=1, device=3) == R.Mesh.single(3)

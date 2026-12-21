@@ -237,7 +237,7 @@ def open_replicas(pack, weights, mesh, **kw):
     if set(mesh.key) - {"dp"} and not (set(mesh.key) <= {"dp", "tp", "ep"} and PLATFORMS[kw.get("platform") or platform_of(pack)].lockstep):
         raise NotImplementedError(f"mesh {mesh.axes}: only the dp axis is implemented; tp/pp/ep/sp over {mesh.size} devices is not")
     r = mesh.size // mesh.axes.get("dp", 1)
-    return [open_backend(pack, weights, mesh=Mesh(mesh.devices[i:i + r], rest) if r > 1 else Mesh.single(mesh.devices[i]), **kw)
+    return [open_backend(pack, weights, mesh=Mesh(mesh.devices[i:i + r], rest), **kw)
             for i in range(0, mesh.size, r)]
 
 
