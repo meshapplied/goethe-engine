@@ -1,11 +1,13 @@
 """Pure torch reference: a tiny GQA transformer (optionally with recurrent layers) run one token at a time, so a row is
 bitwise independent of batching, chunking, paging and tree shape; a backend over it with tree verify, path commit and
 taps; and drafters as ordinary small models (draft LM, EAGLE head / MTP module, Medusa heads)."""
+import hashlib
 import math
 
 import torch
 
 from .backend import KVGeometry
+from .errors import Refused
 from .spec import depths, path
 
 KV_DT = {"f16": torch.float16, "fp8": torch.float8_e4m3fn}
@@ -29,6 +31,10 @@ class RefModel:
         for l in self.rec:
             self.layers[l].update(a=w(d, d), b=w(d, d))
         self.inv = (10000.0 ** (-torch.arange(0, self.dh, 2).float() / self.dh)).to(device)
+
+    def state(self):
+        """name -> tensor of every weight (the tensors themselves: a drafter that shares emb and head keeps sharing them)."""
+        return {"emb": self.emb, "head": self.head, **{f"layers.{l}.{k}": t for l, w in enumerate(self.layers) for k, t in w.items()}}
 
     def _rope(self, x, p):
         a = self.inv * p
@@ -92,6 +98,26 @@ class TorchBackend:
         """Its request parameters as a pack declares them (io.params): the default names, and a grammar over the logits it returns."""
         from .params import schema
         return {"io": {"params": schema("generate")["default_declared"] + ["structured"]}}
+
+    def update_weights(self, weights):
+        """Copy weights (a name -> tensor mapping, or one torch.save file in a list) into the loaded model, in place, and return their sha256.
+        All or nothing: the names, shapes and dtypes must be exactly the loaded model's, else Refused and nothing changes."""
+        if isinstance(weights, (list, tuple)):
+            if len(weights) != 1:
+                raise Refused("the reference model updates from one torch file or a name -> tensor mapping")
+            weights = torch.load(weights[0], weights_only=True)
+        cur = self.m.state()
+        bad = [k for k in sorted(set(cur) | set(weights)) if k not in cur or k not in weights
+               or (tuple(cur[k].shape), cur[k].dtype) != (tuple(weights[k].shape), weights[k].dtype)]
+        if bad:
+            raise Refused("weights do not match the loaded model (name, shape, dtype): " + ", ".join(
+                f"{k} {tuple(weights[k].shape) if k in weights else 'missing'} {weights[k].dtype if k in weights else ''}".strip()
+                + (f" vs {tuple(cur[k].shape)} {cur[k].dtype}" if k in cur else " not in the model") for k in bad[:4]))
+        h = hashlib.sha256()
+        for k in sorted(cur):
+            cur[k].copy_(weights[k])
+            h.update(f"{k}{tuple(cur[k].shape)}{cur[k].dtype}".encode() + cur[k].detach().cpu().contiguous().numpy().tobytes())
+        return h.hexdigest()
 
     def _slots(self, blocks):
         bs = self.geometry.block_size

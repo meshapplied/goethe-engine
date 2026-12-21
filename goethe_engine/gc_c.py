@@ -15,7 +15,7 @@ import numpy as np
 
 from . import index as I, numerics_kw as NK, pack as P, sign
 from .backend import KVGeometry, Work as W
-from .errors import DeviceFault
+from .errors import DeviceFault, Refused
 from .pack_backend import caps_of_bucket, numerics_of
 from .spec import cell_rate, rounds_off
 
@@ -1037,6 +1037,11 @@ class GcBackend:
         self._own()
         self._ck(self.L.gc_copy_blocks(self.h, arr(C.c_uint32, [s for s, _ in pairs]),
                                        arr(C.c_uint32, [d for _, d in pairs]), len(pairs)))
+
+    @property
+    def update_weights(self):
+        """The optional in-place weight update (Backend port): refused, typed, until a runtime ships gc.h's proposed gc_update_weights."""
+        raise Refused("gc-c: no in-place weight update: no runtime exports gc.h's proposed gc_update_weights yet; reopen the pack")
 
     def release(self, sid):
         if hasattr(self, "_blk_cache"):

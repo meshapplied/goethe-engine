@@ -422,6 +422,13 @@ class KVManager:
         seq.tpages = nf
         return []
 
+    def flush(self):
+        """Drop every cached prefix (nothing running): rows computed with other weights must never be served."""
+        if self.cache:
+            self.cache.evict(len(self.pool.ref))
+        while self.snaps and self.snaps.evict_one():
+            pass
+
     def release(self, seq):
         self.pool.decref(*seq.blocks)
         seq.blocks, seq.computed, seq.tpages, seq.restore = [], 0, 0, None

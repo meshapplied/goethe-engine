@@ -101,3 +101,77 @@ def test_rl_mode_refuses_a_tolerance_backend_typed(det, ok):
 
 def test_rl_mode_takes_the_logprobs_row_from_the_host_even_where_the_device_can_make_it():
     assert "logprobs" in ref_engine(Tier)._dev_params and tier_engine("exact")._dev_params == {"min_p"}
+
+
+import torch
+
+
+def step_until(e, job):
+    while not job.done.is_set():
+        e.step()
+    return job.result()
+
+
+def weights(seed):
+    return {k: t.clone() for k, t in RefModel(seed=seed).state().items()}
+
+
+def test_a_weight_update_drains_what_is_queued_swaps_in_place_and_bumps_the_policy():
+    e, prompt = ref_engine(mode="rl"), [3, 9, 27, 5, 11, 2, 7, 13, 4]
+    old = run(ref_engine(seed=0), "a", prompt, max_tokens=5, temperature=1.0, seed=3)
+    new = run(ref_engine(seed=1), "a", prompt, max_tokens=5, temperature=1.0, seed=3)
+    assert old.token_ids != new.token_ids
+    first = run(e, "a", prompt, max_tokens=5, temperature=1.0, seed=3)           # leaves cached prefix blocks under the old weights
+    assert e.kv.cache.nodes() != [e.kv.cache.root]
+    e.add_request("b", prompt, SP(max_tokens=5, temperature=1.0, seed=3))          # in flight when the update arrives: finishes on version 0
+    job = e.update_weights(weights(1))
+    e.add_request("c", prompt, SP(max_tokens=5, temperature=1.0, seed=3))          # queued behind it: runs on version 1
+    seen, p = {}, None
+    while e.has_work():
+        for o in e.step():
+            seen.setdefault(o.rid, []).extend(o.token_ids)
+            if o.finished:
+                seen[o.rid + "v"] = o.stats["policy"]["version"]
+    p = job.result()
+    assert first.token_ids == seen["b"] == old.token_ids and seen["c"] == new.token_ids
+    assert (seen["bv"], seen["cv"], p["version"], e.policy) == (0, 1, 1, p) and len(p["sha256"]) == 64
+    assert e.kv.pool.free and e.kv.cache.nodes() != [e.kv.cache.root]              # c cached its own prefix, under the new weights
+    e.check()
+    again = step_until(e, e.update_weights(weights(1)))                              # same weights: a new version, the same hash
+    assert (again["version"], again["sha256"]) == (2, p["sha256"])
+    assert step_until(e, e.update_weights(weights(0)))["sha256"] != p["sha256"] and RefModel(seed=0).state()["emb"].equal(e.backend.m.emb)
+
+
+def test_a_mismatched_update_is_refused_typed_and_changes_nothing():
+    e = ref_engine(mode="rl")
+    w = weights(1)
+    for bad, what in ((dict(w, extra=torch.zeros(1)), "extra"), ({k: v for k, v in w.items() if k != "emb"}, "emb"),
+                      (dict(w, emb=w["emb"][:-1]), "emb"), (dict(w, head=w["head"].half()), "head")):
+        job = e.update_weights(bad)
+        e.step()
+        with pytest.raises(Refused, match=what):
+            job.result(1)
+    assert e.policy["version"] == 0 and e.backend.m.emb.equal(RefModel(seed=0).emb)
+
+
+def test_a_weight_update_needs_the_mode_and_a_backend_that_has_one():
+    with pytest.raises(Refused, match="policy"):
+        ref_engine().update_weights(weights(1))
+    class NoUpdate(TorchBackend):
+        update_weights = None
+    with pytest.raises(Refused, match="in place"):
+        ref_engine(NoUpdate, mode="rl").update_weights(weights(1))
+
+
+def test_gc_c_refuses_a_weight_update_typed_until_the_runtime_ships_gc_update_weights():
+    from goethe_engine.gc_c import GcBackend
+    class NoOpen(GcBackend):
+        __del__ = lambda self: None   # no handle was opened
+
+    be = NoOpen.__new__(NoOpen)
+    with pytest.raises(Refused, match="gc_update_weights"):
+        be.update_weights
+    e = ref_engine(mode="rl")
+    e.backend = be
+    with pytest.raises(Refused, match="gc_update_weights"):
+        e.update_weights({})

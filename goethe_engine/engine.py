@@ -9,7 +9,7 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 
 from .backend import Work
-from .errors import DeviceFault, InvalidParameter, UnsupportedParameter
+from .errors import DeviceFault, InvalidParameter, Refused, UnsupportedParameter
 from .kv import KVManager
 from .sampling import SamplingParams, allowed_mask, dist, logprobs, mix, sample
 from .scheduler import Config, Item, Scheduler, Sequence, _EMPTY_TREE, strict
@@ -166,6 +166,18 @@ class Engine:
         self.live[rid] = [seq]
         self.inbox.append(("add", seq))
 
+    def update_weights(self, weights):
+        """Swap the backend's weights in place between steps (rl mode): returns a job (rl.Update) that runs once the requests already
+        queued have finished, while the ones queued later wait; job.result() is the new policy {version, sha256} or the refusal."""
+        if self.policy is None:
+            raise Refused("update_weights: this engine does not version a policy (Engine(mode=\"rl\"))")
+        if getattr(self.backend, "update_weights", None) is None:   # a backend with a refusal of its own (gc-c) raises it on access
+            raise Refused("this backend cannot update its weights in place")
+        from .rl import Update
+        job = Update(weights)
+        self.inbox.append(("idle", job))
+        return job
+
     def abort(self, rid):
         """Idempotent; unknown or finished ids are ignored. Safe to call from another thread."""
         self.inbox.append(("abort", rid))
@@ -196,6 +208,11 @@ class Engine:
             op, x = self.inbox.popleft()
             if op == "add":
                 self.sched.add(x)
+            elif op == "idle":   # a barrier: x(engine) runs once nothing is in flight or waiting; what was queued after it waits for it
+                if self._inflight or self.sched.running or self.sched.waiting:
+                    self.inbox.appendleft((op, x))
+                    break
+                x(self)
             elif op == "warm":
                 try:
                     self.warm()
