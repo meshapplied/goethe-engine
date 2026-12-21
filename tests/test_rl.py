@@ -298,3 +298,19 @@ def test_http_without_the_mode_has_no_weight_route_and_no_unasked_logprobs():
     finally:
         httpd.shutdown()
         s.stop = True
+
+
+def test_rl_mode_with_a_host_drafter_keeps_every_logprob_and_exact_acceptance():
+    """Speculation in rl mode: drafts verified by tree rows, accepted exactly; the check passes bit for bit and the drafter did work."""
+    from goethe_engine.ref import DraftLM
+    from hostdraft import TreeDrafter
+    m = RefModel()
+    e = Engine(TorchBackend(m, 64, 4), Config(max_model_len=64, spec_k=4, prefix_cache=False), drafter=TreeDrafter(DraftLM(m), "chain"), mode="rl")
+    r = rl.check(e, tokens=8)
+    assert r["ok"] and not any(r["max_abs"].values()), r
+    e.add_request("x", [1, 2, 3, 4], SP(max_tokens=8, temperature=1.0, seed=5))
+    while e.has_work():
+        e.step()
+    assert e.m["spec_drafted"] > 0 and e.m["spec_accepted"] > 0
+    with pytest.raises(UnsupportedParameter):
+        e.add_request("y", [1, 2, 3], SP(temperature=1.0, accept="rejection"))
