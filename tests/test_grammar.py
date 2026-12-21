@@ -7,7 +7,7 @@ pytest.importorskip("xgrammar")
 from conftest import FakeBackend, V, toks, run
 from goethe_engine import Config, Engine, SamplingParams as P
 from goethe_engine.grammar import XGrammarCompiler
-from goethe_engine.spec import NgramDrafter
+from hostdraft import NgramDrafter
 
 CH = list(' {}":,-0123456789abcdefghijklmnopqrstuvwxyz')
 VOCAB = CH + ["true", "false", "null", '{"', '":', "ab", "12", "x1", "--", "ok"][:V - 1 - len(CH)]
