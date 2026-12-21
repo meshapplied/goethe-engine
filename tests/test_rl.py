@@ -314,3 +314,51 @@ def test_rl_mode_with_a_host_drafter_keeps_every_logprob_and_exact_acceptance():
     assert e.m["spec_drafted"] > 0 and e.m["spec_accepted"] > 0
     with pytest.raises(UnsupportedParameter):
         e.add_request("y", [1, 2, 3], SP(temperature=1.0, accept="rejection"))
+
+
+from goethe_engine.errors import DeviceFault
+
+
+def test_an_abort_queued_behind_a_weight_update_is_honoured_at_once():
+    """critic 1.1: the update's barrier holds new work, not aborts (a client gone, a request timeout)."""
+    e = ref_engine(mode="rl")
+    e.add_request("long", [3, 9, 27], SP(max_tokens=50, temperature=1.0, seed=1, ignore_eos=True))
+    e.step()
+    job = e.update_weights(weights(0))
+    e.abort("long")
+    n = 0
+    while e.has_work():
+        n += sum(len(o.token_ids) for o in e.step())
+    assert n <= 2 and job.result(0)["version"] == 1 and e.metrics()["aborted"] == 1
+
+
+def test_a_device_fault_during_an_update_is_the_job_s_error_never_a_null_policy():
+    """critic 1.2: the engine stops on the fault, and whoever waits on the job sees it, not success with policy None."""
+    class Boom(TorchBackend):
+        def update_weights(self, w):
+            raise DeviceFault("xid 79")
+    e = ref_engine(Boom, mode="rl")
+    job = e.update_weights({})
+    with pytest.raises(DeviceFault):
+        e.step()
+    with pytest.raises(DeviceFault, match="xid 79"):
+        job.result(0)
+    assert e.policy["version"] == 0
+
+
+def test_a_score_refuses_n_above_one_typed():
+    """critic 1.4: a score has one answer; n=2 waited forever for a second."""
+    with pytest.raises(InvalidParameter) as x:
+        ref_engine().add_request("s", [3, 9, 27, 5], SP(max_tokens=0, prompt_logprobs=0, n=2, temperature=1.0))
+    assert x.value.param == "n"
+
+
+def test_serve_bounds_every_request_by_default():
+    from goethe_engine import serve
+    assert 0 < serve.parser().parse_args(["--ref"]).request_timeout < float("inf")
+
+
+def test_http_a_score_with_n_two_answers_400_at_once(rl_srv):
+    base, _ = rl_srv
+    st, e = call(base, "/v1/completions", dict(prompt="hello", max_tokens=0, prompt_logprobs=0, n=2, temperature=1))
+    assert st == 400 and e["error"]["param"] == "n", e

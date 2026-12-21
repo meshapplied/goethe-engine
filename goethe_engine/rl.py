@@ -102,8 +102,9 @@ class Update:
             sha = e.backend.update_weights(self.weights)   # verifies before it copies: a refusal leaves the old weights
             e.kv.flush()
             e.policy = self.policy = dict(version=e.policy["version"] + 1, sha256=sha)
-        except DeviceFault:
-            raise   # the handle is poisoned: the engine stops (waiters see it dead)
+        except DeviceFault as x:
+            self.error = x
+            raise   # the handle is poisoned: the engine stops, and the waiter sees the fault
         except Exception as x:
             self.error = x
         finally:

@@ -126,6 +126,8 @@ class Engine:
             raise ValueError("prompt does not fit max_model_len")
         if not params.max_tokens and len(prompt) < 2:
             raise ValueError("max_tokens 0 scores the prompt: it needs at least two tokens")
+        if not params.max_tokens and params.n > 1:
+            raise InvalidParameter("max_tokens 0 scores the prompt: it has one answer, n must be 1", "n")
         acc = params.accept or self.accepts[0]   # a device pair's rounds accept per request what its runtime serves (accepts)
         if params.temperature > 0 and (acc not in self.accepts if self.width else acc == "rejection" and not self.caps["logits"]):
             raise UnsupportedParameter(f"accept {acc!r} refused: " + (f"this pair's device rounds accept {', '.join(self.accepts)}" if self.width else
@@ -210,6 +212,9 @@ class Engine:
                 self.sched.add(x)
             elif op == "idle":   # a barrier: x(engine) runs once nothing is in flight or waiting; what was queued after it waits for it
                 if self._inflight or self.sched.running or self.sched.waiting:
+                    for o, rid in list(self.inbox):   # an abort is not work: it stops what is live now, not after the barrier
+                        if o == "abort":
+                            self._abort(rid)
                     self.inbox.appendleft((op, x))
                     break
                 x(self)
@@ -219,8 +224,11 @@ class Engine:
                 finally:
                     x.set()
             else:
-                for s in list(self.live.get(x, [])):
-                    self._finish(s, "abort")
+                self._abort(x)
+
+    def _abort(self, rid):
+        for s in list(self.live.get(rid, [])):
+            self._finish(s, "abort")
 
     def _emit(self, s, toks, reason=None, error=None, lp=None):
         o = self._out.get(s.sid)

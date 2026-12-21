@@ -1331,8 +1331,8 @@ def parser():
     ap.add_argument("--max-running-requests", type=int)
     ap.add_argument("--max-waiting-requests", type=positive, metavar="N",
                     help="maximum requests waiting beyond running capacity before rejecting with HTTP 429 (default: 4 x running)")
-    ap.add_argument("--request-timeout", type=positive_float, metavar="S",
-                    help="per-request wall timeout in seconds before cancelling and returning HTTP 504")
+    ap.add_argument("--request-timeout", type=positive_float, metavar="S", default=3600.0,
+                    help="per-request wall timeout in seconds before cancelling and returning HTTP 504 (default 3600: no handler waits forever)")
     ap.add_argument("--max-num-batched-tokens", type=positive, help="tokens one engine step runs at most (prefill chunks and decodes; default 2048)")
     ap.add_argument("--long-prefill-token-threshold", type=positive,
                     help="cap one long prompt's prefill chunk per step so decodes and short prompts share the step (default: uncapped)")
