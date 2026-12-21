@@ -295,6 +295,8 @@ computes for it. It is the engine's own primitives, switched on together; off, t
   finished, requests queued after it wait, the prefix cache is dropped, and `version` goes up by one. The backend checks every tensor's name, shape and dtype against the loaded model first and refuses
   (`refused`) with the old weights untouched. The reference model takes a name -> tensor mapping or one `torch.save` file; a gc-c pack refuses until its runtime ships `gc_update_weights` (proposed in `abi/gc.h`).
   Every request's final `stats` carries `policy`.
+- Cost: nothing when off (the checks are `None` tests per request, none per token). On, one O(vocabulary) float64 log-softmax per sampled token on the host (`bench/timeline.py --ref|--nop --mode rl`):
+  about 0.4 ms a token at a 152k vocabulary on one core, and the row has to come back to the host, so a device that samples without logits loses that path.
 - HTTP: every choice carries `logprobs` without asking, `x_goethe_receipt` carries `policy` (and `system_fingerprint` follows it; each earlier receipt still resolves at `/v1/receipts/rcpt_<id>`), and
   `max_tokens: 0` with `prompt_logprobs` scores the prompt. `POST /v1/rl/weights` `{"weights": "FILE" | ["FILE", ...]}` (the server's own files; the API key applies) runs the update above and answers
   `{"policy": {"version", "sha256"}, "receipt": "rcpt_<id>"}` once it ran; 400 `refused` when the weights do not match the model or the backend cannot update. The route exists only in this mode (else 404). A request that

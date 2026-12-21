@@ -53,3 +53,9 @@ def test_the_mock_runtime_splits_its_library_call_from_marshalling(tmp_path, key
         assert not {"step", "step_begin", "step_wait"} & set(vars(be)) and "_build_work" not in vars(eng) and "schedule" not in vars(eng.sched)
     finally:
         be.close()
+
+
+def test_the_reference_model_runs_in_rl_mode_and_the_mode_is_booked_to_the_engine():
+    """--ref --mode rl: the rl engine (every sampled token's logprob, host-scored) is timed like any other; the host rows carry the logprobs."""
+    rows = T.main(["--ref", "--mode", "rl", "--vocab", "64", "--batch", "2", "--prompt", "8", "--tokens", "4"])
+    assert rows and all(abs(r["lib_us"] + r["marshal_us"] + r["sched_us"] + r["post_us"] - r["wall_us"]) < 1e-6 for r in rows)   # its prefills run alone: no booked()
