@@ -466,7 +466,7 @@ class Engine:
                 for s in list(self.sched.waiting):
                     self._finish(s, "error", "cannot be scheduled")
             return self._flush()
-        work, _ = self._build_work(items)
+        work, total_want = self._build_work(items)
         try:
             if copies:
                 self._copy(copies)
@@ -475,7 +475,7 @@ class Engine:
                     if it.seq.restore is not None:
                         self.backend.restore_state(it.seq.restore, it.seq.sid)
                         it.seq.restore = None
-            if self._async and "step" not in self.backend.__dict__:
+            if self._async and "step" not in self.backend.__dict__ and len(self._groups(items, work)) == 1:   # host-logit rows step apart (sync)
                 handle = self.backend.step_begin(work)
                 if self._can_chain(items, work, handle[1]):
                     try:
