@@ -9,6 +9,7 @@ import pytest
 from goethe_engine import Config, Engine, KVGeometry, SamplingParams, build as B, pack as P
 from goethe_engine.backend import Work
 from goethe_engine.gc_c import GcBackend, W_SPEC
+from rtrules import refuse
 from toypack import DRAFT, TARGET, gguf
 
 
@@ -33,12 +34,13 @@ class FakeBatchedSpecBackend:
         return int(v)
 
     def step(self, work):
+        refuse(work)
         self.step_sizes.append(len(work))
         out = []
         bs = self.geometry.block_size
         for w in work:
             cap = len(w.blocks) * bs
-            if w.spec and w.bitmask is not None:   # a masked round: its first allowed token only
+            if not w.spec and w.want and w.bitmask is not None:   # a masked plain row: its first allowed token only
                 out.append([next(i for i in range(self.vocab_size) if int(w.bitmask[i >> 5]) >> (i & 31) & 1)])
             elif w.spec:
                 self.seen_block_caps.append((w.pos, cap))

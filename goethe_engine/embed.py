@@ -13,7 +13,7 @@ import threading
 
 import numpy as np
 
-from . import pack as P
+from . import numerics_kw as NK, pack as P
 from .errors import DeviceFault
 from .gc_c import OPEN_NO_CHECK, OpenParams, StepIn, Work, arr
 
@@ -57,7 +57,7 @@ def encode_buckets(m):
 class GcEmbed:
     """An encode bucket of a gc-c pack: gc_open on that one bucket, gc_embed per launch."""
 
-    def __init__(self, pack, weights, *, device=-1, contract=None, sku=None, trusted=None, store=None, numerics="invariant", price=None, allow_broken=False, **_):
+    def __init__(self, pack, weights, *, device=-1, contract=None, sku=None, trusted=None, store=None, numerics=NK.DEFAULT, price=None, allow_broken=False, **_):
         self.h = self.stage = None
         self.stage = P.stage(pack, trusted=trusted, defer=True, store=store)
         try:

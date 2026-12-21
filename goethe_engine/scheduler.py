@@ -99,6 +99,12 @@ def strict(s):
     return s.params.accept == "rejection" and s.params.temperature > 0
 
 
+def plain(s):
+    """A row the runtime cannot run as a speculative round (rt.cu: a round is device picks, no bitmask): a grammar, or a parameter only the
+    host sampler or a device row applies. It runs as a plain row beside the rounds."""
+    return s.grammar is not None or bool(s.params.host_params)
+
+
 PLP_BYTES = 64 << 20   # host bytes of prompt_logprobs rows (float32 x vocab) one sequence brings back per step
 
 
@@ -253,7 +259,7 @@ class Scheduler:
                     t = t.cut(lim - need)
                     nt = len(t.tokens)
                 n = lim
-            spec = spec_round and rem == 1 and s.computed + self.spec_width <= cfg.max_model_len
+            spec = spec_round and rem == 1 and s.computed + self.spec_width <= cfg.max_model_len and not plain(s)
             res_n = self.spec_width if spec else n
             while (pairs := reserve(s, s.computed + res_n)) is None:
                 if nt and not strict(s):

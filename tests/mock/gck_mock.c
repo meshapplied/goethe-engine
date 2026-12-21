@@ -249,6 +249,12 @@ GC_API int gc_open(const gc_open_params *p, gc_handle **out) {
   return GC_OK;
 }
 
+/* The most tokens one step runs (rt.cu: tokens > maxcols is ARG); GCK_MOCK_MAX_COLS narrows it. */
+static uint32_t max_cols(void) {
+  const char *e = getenv("GCK_MOCK_MAX_COLS");
+  return e ? (uint32_t)atoi(e) : 4096;
+}
+
 static uint32_t spec_lanes(void) {
   const char *e = getenv("GCK_MOCK_SPEC_LANES");
   int n = e ? atoi(e) : 1;
@@ -265,6 +271,7 @@ GC_API int gc_layout_get(gc_handle *h, gc_layout *o) {
 #ifndef GC_MOCK_ABI_12
   if (h->spec && getenv("GCK_MOCK_SPEC")) l.flags |= GC_L_DEVICE_SAMPLE;
   l.flags |= GC_L_ASYNC;
+  if (h->spec) l.flags |= GC_L_DEVICE_BITMASK;   /* rt.cu: a pair's plain rows take a bitmask */
   if (!h->spec) {
     l.flags |= GC_L_DEVICE_SAMPLE | GC_L_DEVICE_BITMASK | GC_L_FLAT | GC_L_DEVICE_MIN_P | GC_L_DEVICE_PENALTY | GC_L_DEVICE_BIAS |
                GC_L_DEVICE_LOGPROBS | GC_L_MEDIA_IMAGE;
@@ -279,7 +286,7 @@ GC_API int gc_layout_get(gc_handle *h, gc_layout *o) {
   }
 #endif
   l.vocab = VOCAB;
-  l.max_cols = 4096;
+  l.max_cols = max_cols();
   l.layers = 1;
   l.kv_heads = 1;
   l.head_dim = 1;
@@ -335,60 +342,6 @@ static seqent *seq_of(gc_handle *h, uint64_t sid, int make) {
 static double decode_cost(uint32_t items) {
   const char *e = getenv("GCK_MOCK_DECODE_US");
   return items && e ? atol(e) * 1e-6 * (getenv("GCK_MOCK_SERIAL_DECODE") ? items : 1) : 0;
-}
-
-static int spec_step(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
-  const char *mode = getenv("GCK_MOCK_SPEC");   /* sample or reject: a seeded draw per row, a GC_W_REJECT round rejection samples from a
-                                                  drafter (reject_p: broken residual); argmax: ignores GC_W_SAMPLE; unset: refuses it */
-  if (!in->n_work || in->n_work > spec_lanes() || !in->work) return fail(h, GC_E_UNSUPPORTED, "spec pack runs up to its lanes");
-  uint32_t r = 0, rounds = 0;
-  for (uint32_t i = 0; i < in->n_work; i++) {
-    const gc_work *w = in->work[i];
-    int samp = (w->flags & GC_W_SAMPLE) && mode && (!strcmp(mode, "sample") || !strncmp(mode, "reject", 6));
-    int rej = samp && (w->flags & GC_W_SPEC) && (getenv("GCK_MOCK_ACCEPT_POLICY") ? h->policy_reject : (w->flags & GC_W_REJECT) != 0);
-    if (!((w->flags & GC_W_GREEDY) || ((w->flags & GC_W_SAMPLE) && mode))) return fail(h, GC_E_UNSUPPORTED, "spec pack runs greedy sequences");
-    seqent *e = seq_of(h, w->sid, 1);
-    if (!e) return fail(h, GC_E_STATE, "no free slot");
-    int at = (int)(e - h->seqs);
-    int32_t *buf = h->buf[at];
-    uint32_t pos = w->pos;
-    const int32_t *tok = w->tokens;
-    if (w->flags & GC_W_PREV_TOKEN) {   /* the round's token and position are the slot's: pos is only a lower bound */
-      if (w->n_tokens != 1 || !e->has_last || pos > h->nbuf[at]) return fail(h, GC_E_STATE, "prev_token requires prior device token");
-      tok = &e->last_tok;
-      pos = h->nbuf[at];
-    }
-    uint64_t step = w->step_idx + (pos - w->pos);   /* spec_caps.round_step: the step at the device position */
-    if (pos > h->nbuf[at] || pos + w->n_tokens > SPECCTX) return fail(h, GC_E_STATE, "position not contiguous");
-    memmove(buf + pos, tok, w->n_tokens * 4);
-    h->nbuf[at] = pos + w->n_tokens;
-    o->counts[i] = 0;
-    if (!w->want) continue;
-    uint64_t hh = 7;
-    uint32_t n = h->nbuf[at];
-    for (uint32_t p = 0; p < n; p++) hh = fold(hh, buf[p], p);
-    hh ^= h->bad | (!(w->flags & GC_W_SPEC) && w->n_tokens == 1 && getenv("GCK_MOCK_PLAIN_BAD"));   /* a pair whose decode without a round is wrong */
-    uint32_t k = (w->flags & GC_W_SPEC) ? 1 + (++h->rounds) % SPECW : 1;
-    rounds += (w->flags & GC_W_SPEC) != 0;
-    if (o->tokens_cap < r + k) { o->n_rows = r + k; return fail(h, GC_E_CAPACITY, "tokens_cap"); }
-    for (uint32_t j = 0; j < k; j++) {
-      float lg[VOCAB];
-      for (int v = 0; v < VOCAB; v++) lg[v] = rowv(hh, v);
-      int t = rej ? reject_row(lg, w->temperature, w->seed, step + j, !strcmp(mode, "reject_p"))
-            : samp ? sample_row(lg, NULL, 0, w->temperature, w->top_p, w->top_k, 0.0f, w->seed, step + j) : argmax_masked(lg, NULL, 0);
-      o->tokens[r + j] = t;
-      hh = fold(hh, t, n + j);
-    }
-    if (w->flags & GC_W_SPEC)
-      for (uint32_t j = 0; j + 1 < k; j++) buf[h->nbuf[at]++] = o->tokens[r + j];
-    e->last_tok = o->tokens[r + k - 1];
-    e->has_last = e->last_tok >= 0;
-    o->counts[i] = k;
-    r += k;
-  }
-  o->n_rows = r;
-  h->cost = decode_cost(rounds);
-  return GC_OK;
 }
 
 typedef struct {
@@ -522,6 +475,106 @@ static int unpack_items(gc_handle *h, const gc_step_in *in, item_view *iv, uint3
   return GC_OK;
 }
 
+/* The refusals of rt.cu step_ (brazer gc/rt/rt.cu, "validate before any launch"), in its order and codes: a flat input; items past the lanes;
+ * feats or prev-token items; a round that is not one anchor, one wanted token, device picks and no bitmask; a non-chain verify; a bad
+ * block table; tokens out for an item neither greedy nor sampled; a bitmask item without its words; a sequence in a round and another item. */
+static int spec_check(gc_handle *h, const gc_step_in *in, const item_view *iv, uint32_t n, int host) {
+  if ((in->size >= offsetof(gc_step_in, flat) + sizeof(void *)) && (in->flags & GC_S_FLAT)) return fail(h, GC_E_UNSUPPORTED, "flat batch input");
+  if (n > spec_lanes()) return fail(h, GC_E_ARG, "items past the handle's sequences");
+  uint64_t toks = 0;
+  for (uint32_t i = 0; i < n; i++) toks += iv[i].n_tokens;
+  if (toks > max_cols()) return fail(h, GC_E_ARG, "more tokens than max_cols");
+  for (uint32_t i = 0; i < n; i++) {
+    const item_view *w = &iv[i];
+    int sp = (w->flags & GC_W_SPEC) != 0;
+    if (!w->n_tokens || !w->tokens || w->want > w->n_tokens) return fail(h, GC_E_ARG, "work item");
+    if (w->flags & (GC_W_FEATS | GC_W_PREV_TOKEN)) return fail(h, GC_E_UNSUPPORTED, "feats, prev-token items, or a round on a handle opened without its drafter");
+    if (sp && (w->n_tokens != 1 || w->want != 1 || host || (w->flags & GC_W_BITMASK)))
+      return fail(h, GC_E_UNSUPPORTED, "a round is one anchor, one wanted token, device picks, no bitmask");
+    if (w->parents)
+      for (uint32_t j = 0; j < w->n_tokens; j++)
+        if (w->parents[j] != (int32_t)j - 1) return fail(h, GC_E_UNSUPPORTED, "a tree verify: this pack verifies chains only");
+    if ((uint64_t)w->pos + w->n_tokens > SPECCTX) return fail(h, GC_E_STATE, "rows past max_ctx");
+    if (!host && !(w->flags & (GC_W_GREEDY | GC_W_SAMPLE)) && w->want) return fail(h, GC_E_ARG, "tokens out for an item neither greedy nor sampled");
+    if ((w->flags & GC_W_BITMASK) && w->want && (!w->bitmask || w->bitmask_words < (VOCAB + 31) / 32)) return fail(h, GC_E_ARG, "a bitmask item without its words");
+    for (uint32_t j = 0; j < i; j++)
+      if (iv[j].sid == w->sid && ((w->flags | iv[j].flags) & GC_W_SPEC)) return fail(h, GC_E_ARG, "a round's sequence in another item of the step");
+  }
+  return GC_OK;
+}
+
+static int spec_step(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
+  const char *mode = getenv("GCK_MOCK_SPEC");   /* sample or reject: a seeded draw per row, a GC_W_REJECT round rejection samples from a
+                                                  drafter (reject_p: broken residual); argmax: ignores GC_W_SAMPLE; unset: refuses it */
+  if (!in->n_work || !in->work) return fail(h, GC_E_ARG, "bad n_work");
+  item_view iv[MAXSEQ];
+  uint32_t n_items = 0;
+  int host = (in->flags & GC_S_HOST_LOGITS) != 0;
+  if (in->n_work > MAXSEQ) return fail(h, GC_E_ARG, "bad n_work");
+  int rc = unpack_items(h, in, iv, &n_items);
+  if (rc != GC_OK || (rc = spec_check(h, in, iv, n_items, host)) != GC_OK) return rc;
+  uint32_t r = 0, rounds = 0;
+  for (uint32_t i = 0; i < n_items; i++) {
+    const item_view *w = &iv[i];
+    int sp = (w->flags & GC_W_SPEC) != 0;
+    int samp = (w->flags & GC_W_SAMPLE) && mode && (!strcmp(mode, "sample") || !strncmp(mode, "reject", 6));
+    int rej = samp && sp && (getenv("GCK_MOCK_ACCEPT_POLICY") ? h->policy_reject : (w->flags & GC_W_REJECT) != 0);
+    if (!host && w->want && !((w->flags & GC_W_GREEDY) || ((w->flags & GC_W_SAMPLE) && mode))) return fail(h, GC_E_UNSUPPORTED, "spec pack runs greedy sequences");
+    seqent *e = seq_of(h, w->sid, 1);
+    if (!e) return fail(h, GC_E_STATE, "no free slot");
+    int at = (int)(e - h->seqs);
+    int32_t *buf = h->buf[at];
+    uint32_t pos = w->pos;
+    if (pos > h->nbuf[at] || pos + w->n_tokens > SPECCTX) return fail(h, GC_E_STATE, "position not contiguous");
+    memmove(buf + pos, w->tokens, w->n_tokens * 4);
+    h->nbuf[at] = pos + w->n_tokens;
+    o->counts[i] = 0;
+    if (!w->want) continue;
+    uint64_t step = w->step_idx;
+    uint32_t n = h->nbuf[at], bad = (uint32_t)h->bad | (!sp && w->n_tokens == 1 && getenv("GCK_MOCK_PLAIN_BAD"));
+    uint32_t k = sp ? 1 + (++h->rounds) % SPECW : w->want;   /* a round's kept rows; a plain item's wanted rows */
+    rounds += sp;
+    if (host ? o->logits_cap < (uint64_t)(r + k) * VOCAB : o->tokens_cap < r + k) { o->n_rows = r + k; return fail(h, GC_E_CAPACITY, "the output holds fewer rows"); }
+    uint64_t hh = 7;
+    uint32_t p = 0;
+    if (!sp) {   /* a plain item: row j of its wanted tail reads the prefix through its own token */
+      for (uint32_t j = 0; j < k; j++) {
+        uint32_t upto = pos + w->n_tokens - k + j + 1;
+        for (; p < upto; p++) hh = fold(hh, buf[p], p);
+        float lg[VOCAB];
+        for (int v = 0; v < VOCAB; v++) lg[v] = rowv(hh ^ bad, v);
+        if (host) { memcpy(o->logits + (uint64_t)(r + j) * VOCAB, lg, sizeof lg); continue; }
+        const uint32_t *bm = (w->flags & GC_W_BITMASK) ? w->bitmask : NULL;
+        int t = samp ? sample_row(lg, bm, w->bitmask_words, w->temperature, w->top_p, w->top_k, 0.0f, w->seed, step + j) : argmax_masked(lg, bm, w->bitmask_words);
+        o->tokens[r + j] = t;
+        e->last_tok = t;
+        e->has_last = t >= 0;
+      }
+      o->counts[i] = k;
+      r += k;
+      continue;
+    }
+    for (; p < n; p++) hh = fold(hh, buf[p], p);
+    hh ^= bad;
+    for (uint32_t j = 0; j < k; j++) {
+      float lg[VOCAB];
+      for (int v = 0; v < VOCAB; v++) lg[v] = rowv(hh, v);
+      int t = rej ? reject_row(lg, w->temperature, w->seed, step + j, !strcmp(mode, "reject_p"))
+            : samp ? sample_row(lg, NULL, 0, w->temperature, w->top_p, w->top_k, 0.0f, w->seed, step + j) : argmax_masked(lg, NULL, 0);
+      o->tokens[r + j] = t;
+      hh = fold(hh, t, n + j);
+    }
+    for (uint32_t j = 0; j + 1 < k; j++) buf[h->nbuf[at]++] = o->tokens[r + j];
+    e->last_tok = o->tokens[r + k - 1];
+    e->has_last = e->last_tok >= 0;
+    o->counts[i] = k;
+    r += k;
+  }
+  o->n_rows = r;
+  h->cost = decode_cost(rounds);
+  return GC_OK;
+}
+
 static int exec_step(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
   if (!h || !in || !o) return GC_E_ARG;
   h->cost = 0;
@@ -534,6 +587,9 @@ static int exec_step(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
   uint32_t n = 0;
   int rc = unpack_items(h, in, iv, &n);
   if (rc != GC_OK) return rc;
+  uint64_t toks = 0;
+  for (uint32_t i = 0; i < n; i++) toks += iv[i].n_tokens;
+  if (toks > max_cols()) return fail(h, GC_E_ARG, "more tokens than max_cols");
   const char *lm = getenv("GCK_MOCK_LAUNCH_MAX");   /* a launch of more columns cannot get its device memory */
   if (lm && n > (uint32_t)atoi(lm)) return fail(h, GC_E_DEVICE, "launch: out of memory");
   int dev_tok = 1;

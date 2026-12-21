@@ -26,6 +26,7 @@ The server listens on 127.0.0.1:30000 and speaks `/v1/chat/completions`, `/v1/co
 `/v1/responses` (stateless), which are chat requests in another shape, so Claude Code and Codex can use a model directly. To try the API without a GPU, run `goethe-engine serve --ref`.
 Each `/v1/chat/completions` and `/v1/completions` response carries a receipt of the open: `system_fingerprint` is `fp_<id>`, and `x_goethe_receipt` (the whole object: `pack` manifest sha256, `engine`, `platform`, `arch`, `tier` reference | invariant | tolerance, `det` the `--numerics` asked, `check` sha256 of the pack's passing `.check.json`, `signer` key id; unknown is `null`) is in the body, or in each choice's final stream chunk. `GET /v1/receipts/rcpt_<id>` returns it too. Computed once at start.
 `GET /health` needs no key: 200 `{"status": "ok"}`, or 503 once the engine stopped on a device fault or is shutting down. On SIGTERM the server takes no new requests and lets those in flight finish, for at most 30 seconds.
+Every answer carries `X-Request-Id` (the client's, if it is 1-128 of `[A-Za-z0-9_.:-]`, else generated), and each request writes one stderr line: `access METHOD PATH status=N tokens=N ms=N id=ID` (`-` where unknown). `/metrics` adds the gauges `goethe_engine_spec_acceptance` (accepted per drafted draft token, the last 64 finished requests and the live ones) and `goethe_engine_step_seconds` (smoothed device step). A watchdog marks the server dead (`/health` 503, waiting requests fail) when an engine holds work and finishes no step for 100 x its bucket's priced `step_us`, at least 30 s.
 The other commands (checking a pack or a pack index) are in the CLI reference below.
 
 ## Safe by default
@@ -269,16 +270,14 @@ a check fails.
     goethe-engine pack check model.gcpack --weights ./model ./model/mtp.safetensors --cells
 ### Numerics tiers
 
-`--numerics` on `serve`, `pack verify` and `pack need` (default `invariant`). A tier picks the buckets whose measured contract matches.
+`--numerics` on `serve`, `pack verify` and `pack need` (default `tolerance`). A tier is the least a request accepts: every bucket that meets it may serve, and the fastest (priced `step_us`; a pair by `pack check`'s measured tokens/s) runs. The receipt's `tier` names the bucket that ran, which can be stricter than the request.
 
 | Tier | Contract |
 |---|---|
-| `invariant` | batch-invariant: a request's output does not depend on the batch it runs in |
-| `invariant-hp` | batch-invariant with 16-bit activations |
-| `reference` | bitwise llama.cpp validation tier, one stream, only on request |
-| `tolerance` | KL-bounded: tolerance buckets if the pack has them, else `invariant` |
-| `fast` | same as `tolerance` |
-| `exact`, `deterministic` | deprecated names of `reference`, `invariant`; warn on stderr |
+| `tolerance` | KL-bounded; tolerance, invariant and reference buckets all meet it. Default |
+| `invariant` | opt-in: batch-invariant, a request's output does not depend on the batch it runs in |
+| `invariant-hp` | opt-in: batch-invariant with 16-bit activations |
+| `reference` | opt-in: bitwise llama.cpp validation tier, one stream |
 
 ## Docs
 

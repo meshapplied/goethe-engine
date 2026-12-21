@@ -1141,3 +1141,84 @@ def test_a_stalled_stream_write_cancels_the_request(monkeypatch):
     import inspect
     src = inspect.getsource(serve.Handler._complete)
     assert "except (BrokenPipeError, ConnectionResetError, TimeoutError):" in src and "s.cancel(rid)" in src
+
+
+def test_every_answer_echoes_a_request_id_and_logs_one_access_line(srv, capfd):
+    """X-Request-Id is echoed (a client's, if it is a safe token; else a generated one) on answers and errors, and each request leaves one
+    access line: method, path without its query, status, tokens, ms, id."""
+    base, _ = srv
+    capfd.readouterr()
+
+    def get(path, rid=None, body=None):
+        h = {"Authorization": "Bearer k", **({"X-Request-Id": rid} if rid else {})}
+        req = urllib.request.Request(base + path, data=None if body is None else json.dumps(body).encode(), headers=h)
+        try:
+            r = urllib.request.urlopen(req, timeout=60)
+        except urllib.error.HTTPError as e:
+            r = e
+        r.read()
+        return r.status, r.headers["X-Request-Id"]
+    assert get("/health", "abc-123") == (200, "abc-123")
+    st, rid = get("/health", "bad id\x7f" * 40)
+    assert st == 200 and re.fullmatch(r"[0-9a-f]{32}", rid)
+    assert get("/nope?k=v", "e1") == (404, "e1")
+    assert get("/v1/completions", "c1", dict(prompt="hello", max_tokens=4, temperature=0)) == (200, "c1")
+    time.sleep(0.1)
+    lines = [ln for ln in capfd.readouterr().err.splitlines() if ln.startswith("access ")]
+    assert [ln.split(" id=")[1] for ln in lines] == ["abc-123", lines[1].split(" id=")[1], "e1", "c1"], lines
+    assert re.fullmatch(r"access GET /nope status=404 tokens=- ms=\d+ id=e1", lines[2]), lines[2]
+    assert re.fullmatch(r"access POST /v1/completions status=200 tokens=4 ms=\d+ id=c1", lines[3]), lines[3]
+
+
+def test_metrics_carry_the_spec_acceptance_and_step_time_gauges():
+    """After device rounds: spec_acceptance (accepted per drafted, recent) and step_seconds are in the engine's metrics, in /metrics as gauges,
+    and a replica set averages them instead of adding them."""
+    from conftest import FakeSpec
+    from goethe_engine import Config, Engine, SamplingParams as P
+    from goethe_engine.replicas import ReplicaSet
+    e = Engine(FakeSpec(), Config(max_num_seqs=1, prefix_cache=False, max_model_len=150))
+    assert "spec_acceptance" not in e.metrics() and "step_seconds" not in e.metrics()
+    e.generate([([1, 2, 3], P(max_tokens=12))])
+    m = e.metrics()
+    assert 0 <= m["spec_acceptance"] <= 1 and m["spec_acceptance"] == m["spec_accepted"] / m["spec_drafted"] and m["step_seconds"] > 0
+    text = serve.Server(e, None, "m", 64).metrics_text()
+    assert "# TYPE goethe_engine_spec_acceptance gauge" in text and "# TYPE goethe_engine_step_seconds gauge" in text
+    two = Engine(FakeSpec(), Config(max_num_seqs=1, prefix_cache=False, max_model_len=150))
+    two.generate([([1, 2, 3], P(max_tokens=12))])
+    r = ReplicaSet.__new__(ReplicaSet)
+    r.engines = [e, two]
+    assert r.metrics()["spec_acceptance"] == pytest.approx((e.metrics()["spec_acceptance"] + two.metrics()["spec_acceptance"]) / 2)
+    assert r.metrics()["steps"] == e.metrics()["steps"] + two.metrics()["steps"]
+
+
+def test_the_watchdog_kills_an_engine_that_holds_work_without_finishing_a_step(monkeypatch):
+    """A hung device never raises: with work pending and no step finished for the stall time the server is dead (/health 503, waiting requests
+    fail), the stall time is 100 x the bucket's priced step above a floor, and idle time never counts."""
+    from conftest import FakeBackend
+    from goethe_engine import Config, Engine, SamplingParams as P
+    monkeypatch.setattr(serve, "STALL_FLOOR_S", 0.3)
+    release = threading.Event()
+
+    class Hung(FakeBackend):
+        bucket = dict(step_us=1000.0)
+
+        def step(self, work):
+            release.wait(10)
+            return super().step(work)
+    s = serve.Server(Engine(Hung(), Config(max_num_seqs=2)), None, "m", 64)
+    assert s.stall_s(s.engine) == 0.3
+    s.engine.backend.bucket = dict(step_us=5e6)
+    assert s.stall_s(s.engine) == pytest.approx(500)   # priced: a 5 s step may take 500 s
+    s.engine.backend.bucket = dict(step_us=1000.0)
+    s.thread.start()
+    w = threading.Thread(target=s._watch, args=(0.05,), daemon=True)
+    w.start()
+    time.sleep(0.8)                                    # idle for longer than the stall time: alive
+    assert s.dead is None
+    q = s.submit([1, 2, 3], P(max_tokens=2))[1]
+    assert q.get(timeout=5) is None and "stalled" in s.dead
+    with pytest.raises(serve.ApiError) as e:
+        s.submit([1, 2, 3], P(max_tokens=2))
+    assert e.value.status == 503
+    release.set()
+    s.stop = True

@@ -2,6 +2,7 @@
 acceptance live here; scheduling in scheduler.py, KV bookkeeping in kv.py, GPU work behind Backend."""
 import itertools
 import random
+import time
 from collections import deque
 from dataclasses import dataclass, field, replace
 
@@ -57,11 +58,15 @@ class Engine:
             raise ValueError(f"backend KV dtype {g.dtype} != config {cfg.kv_dtype} (fp8 is an explicit opt-in)")
         if cfg.max_num_seqs > backend.max_seqs:
             raise ValueError("max_num_seqs exceeds the backend's")
+        mc = getattr(backend, "max_cols", None)
+        if mc and cfg.max_num_batched_tokens > mc:   # the runtime refuses a step of more tokens than its max_cols
+            cfg = replace(cfg, max_num_batched_tokens=mc, long_prefill_token_threshold=cfg.long_prefill_token_threshold and min(cfg.long_prefill_token_threshold, mc))
         if cfg.max_num_batched_tokens < 1 + cfg.spec_k:
             raise ValueError("token budget below one verify step")
         cfg.__post_init__()
         self.backend, self.cfg, self.grammar, self.eos = backend, cfg, grammar, set(eos_ids)
         self.width = getattr(backend, "spec_width", 0)
+        self.host_rows = bool(self.width and getattr(backend, "host_rows", False))   # a pair also steps plain rows to host logits, apart from its rounds
         pages = 0 if shut or (getattr(backend, "paged", True) and not bounded) else getattr(backend, "state_pages", 0)
         if cfg.prefix_cache and not pages and (shut or bounded or not getattr(backend, "paged", True)):
             raise ValueError("backend has no prefix cache: no paged KV and no snapshot pages")
@@ -89,6 +94,7 @@ class Engine:
         self.m = dict(steps=0, prompt_tokens=0, generation_tokens=0, prefix_hit_tokens=0, aborted=0, errors=0,
                       spec_drafted=0, spec_accepted=0, spec_invalid=0, spec_rounds=0)
         self._out = {}
+        self.stepped, self.step_s = time.monotonic(), None   # when the last step finished (serve's watchdog); the smoothed device step time
         self._sp, self.spec_window = {}, deque(maxlen=64)    # per live sequence [rounds, accepted, drafted]; the last 64 finished requests
         self._async = bool(getattr(backend, "async_step", False))
         self._spec_chain = bool(getattr(backend, "spec_prev_token", False))   # a spec round with GC_W_PREV_TOKEN takes its token and position from the device
@@ -121,9 +127,8 @@ class Engine:
         # The host sampler applies these to the request's logits, so a speculative walk samples each node from the processed target row
         # with that node's history (exact and rejection acceptance stay exact); a backend without logits (device rounds) refuses them.
         h = params.host_only
-        if h and not self.caps["logits"]:
-            raise UnsupportedParameter(f"{h}: the engine applies it to the request's logits, and this backend returns device tokens only "
-                                       "(a speculative pair samples on the device)", h)
+        if h and not (self.caps["logits"] or self.host_rows):
+            raise UnsupportedParameter(f"{h}: the engine applies it to the request's logits, and this backend returns device tokens only", h)
         if any(t >= self.backend.vocab_size for t, _ in params.logit_bias):
             raise InvalidParameter("logit_bias names a token outside the vocabulary", "logit_bias")
         if any(t >= self.backend.vocab_size for t in params.allowed_token_ids):
@@ -408,6 +413,12 @@ class Engine:
 
     def step(self):
         """One scheduler step and one backend call. Returns the outputs (token deltas, finishes) of the step."""
+        try:
+            return self._step()
+        finally:
+            self.stepped = time.monotonic()
+
+    def _step(self):
         if self._inflight is not None:
             items, work, total_want, handle = self._inflight
             abort_rids = {x for op, x in list(self.inbox) if op == "abort"} if self.inbox else None   # a snapshot, as above
@@ -464,7 +475,7 @@ class Engine:
                     if it.seq.restore is not None:
                         self.backend.restore_state(it.seq.restore, it.seq.sid)
                         it.seq.restore = None
-            if self._async and "step" not in self.backend.__dict__:
+            if self._async and "step" not in self.backend.__dict__ and len(self._groups(items, work)) == 1:   # host-logit rows step apart (sync)
                 handle = self.backend.step_begin(work)
                 if self._can_chain(items, work, handle[1]):
                     try:
@@ -476,10 +487,8 @@ class Engine:
                         self._inflight, self._inflight_sids = None, set()
                 self._complete(items, work, total_want, handle)
                 return self._flush()
-            self.m["steps"] += 1
-            logits, feats = self._validate(work, total_want, self.backend.step(work))
         except Exception as e:
-            if isinstance(e, DeviceFault):   # the handle is poisoned, not the batch: stop the engine (serve: 503)
+            if isinstance(e, DeviceFault):
                 raise
             if self._inflight:
                 try:
@@ -489,8 +498,32 @@ class Engine:
             for it in items:
                 self._finish(it.seq, "error", f"{type(e).__name__}: {e}")
             return self._flush()
-        self._post(items, logits, feats)
+        for its, wk in self._groups(items, work):
+            try:
+                self.m["steps"] += 1
+                t0 = time.perf_counter()
+                res = self.backend.step(wk)
+                dt = time.perf_counter() - t0
+                self.step_s = dt if self.step_s is None else 0.9 * self.step_s + 0.1 * dt
+                logits, feats = self._validate(wk, sum(w.want for w in wk), res)
+            except Exception as e:
+                if isinstance(e, DeviceFault):   # the handle is poisoned, not the batch: stop the engine (serve: 503)
+                    raise
+                for it in its:
+                    self._finish(it.seq, "error", f"{type(e).__name__}: {e}")
+                continue
+            self._post(its, logits, feats)
         return self._flush()
+
+    def _groups(self, items, work):
+        """[(items, work)] backend calls of one step. A pair's rounds need device picks (rt.cu refuses a round in a host-logits step), so rows
+        that only the host sampler can serve (a grammar without a device bitmask, penalties, logprobs) step apart, to logits."""
+        if not self.width:
+            return [(items, work)]
+        host = [bool(w.want) and not (w.greedy or w.sample) for w in work]
+        if not any(host) or all(host):
+            return [(items, work)]
+        return [([it for it, h in zip(items, host) if h == k], [w for w, h in zip(work, host) if h == k]) for k in (False, True)]
 
     def _fork(self, s):
         out = []
@@ -720,9 +753,17 @@ class Engine:
 
     def metrics(self):
         g, p = self.backend.geometry, self.kv.pool
-        return dict(self.m, running=len(self.sched.running), waiting=len(self.sched.waiting),
-                    preemptions=self.sched.preemptions, kv_blocks_total=g.num_blocks, kv_blocks_free=len(p.free),
-                    kv_tree_blocks=sum(len(n.blocks) for n in self.kv.cache.nodes()) if self.kv.cache else 0)
+        rounds = list(self.spec_window) + list(self._sp.values())   # the last 64 finished requests and the live ones: [rounds, accepted, drafted]
+        drafted = sum(r[2] for r in rounds)
+        out = dict(self.m, running=len(self.sched.running), waiting=len(self.sched.waiting),
+                   preemptions=self.sched.preemptions, kv_blocks_total=g.num_blocks, kv_blocks_free=len(p.free),
+                   kv_tree_blocks=(sum(len(n.blocks) for n in self.kv.cache.nodes()) if self.kv.cache else 0)   # blocks the prefix cache holds: radix nodes,
+                   + (sum(len(e[1]) for e in self.kv.snaps.keys.values()) if self.kv.snaps else 0))   # and a bounded pack's snapshot entries
+        if drafted:
+            out["spec_acceptance"] = sum(r[1] for r in rounds) / drafted   # accepted drafts per drafted, recent window
+        if self.step_s is not None:
+            out["step_seconds"] = self.step_s                              # smoothed wall time of one backend step
+        return out
 
     def check(self):
         self.kv.check(self.sched.running + self.sched.waiting + list(self._discard.values()))

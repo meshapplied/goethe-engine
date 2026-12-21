@@ -12,11 +12,11 @@ import threading
 
 import numpy as np
 
-from . import index as I, pack as P, sign
+from . import index as I, numerics_kw as NK, pack as P, sign
 from .backend import KVGeometry, Work as W
 from .errors import DeviceFault
 from .pack_backend import caps_of_bucket, numerics_of
-from .spec import rounds_off
+from .spec import cell_rate, rounds_off
 
 ABI_MAJOR, ABI_MINOR = 1, 0   # 1.1 adds state_pages, 1.2 embed/seq2seq, 1.3 device sample/bitmask/async/flat, 1.4 per-item accept, 1.5 edits,
 # 1.6 image rows and rope positions, 1.7 GC_KV_FP4_E4M3_B16
@@ -282,7 +282,7 @@ def forced(m, dev, bid):
 class GcBackend:
     def __init__(self, pack, weights, *, B=None, ctx=None, contract=None, sku=None, pool_blocks=None, pool_tokens=None,
                  drafter_weights=None, policy=None, trusted=None, device=-1, cache_bytes=None,
-                 numerics="invariant", act="auto", kv="auto", store=None, plen=None, price=None, allow_broken=False, bucket=None,
+                 numerics=NK.DEFAULT, act="auto", kv="auto", store=None, plen=None, price=None, allow_broken=False, bucket=None,
                  seqs=None, index=None, cells=True, spec=None, rank=None, mesh_blob=None):
         """bucket: open exactly this manifest bucket id (verification: a batch bucket with its ladder, a stream bucket alone, a prefill
         bucket beside the narrowest batch ladder of its contract; with drafter weights, the pair whose target it is) instead of selecting; spec: with drafter weights, open the spec entry of that name (pack check proves each). store: the pack 4 blob store (P.open_store). plen: the prompt length the handle serves (picks among priced prefill buckets). cache_bytes: one byte budget for the prefix cache of a page pack (no paged KV) or a bounded paged pack: its snapshot pages, each a slot of bytes, held with the KV blocks of the prefixes they end (None: P.STATE_PAGES pages; 0: none).
@@ -365,11 +365,18 @@ class GcBackend:
             nonlocal B
             want = P.wanted(*req, single=B == 1)
             if self.spec:
-                # the pack's strategies in preference order (lanes == 1 first for B == 1, else narrowest fitting; manifest order on ties)
-                why = []
-                pre = getattr(want, "prefer", None)
-                pairs = sorted((p for p in P.spec_pairs(m, sku=sku, dev=dev, contract=contract, ctx=ctx, want=want) if bucket in (None, p[0]["id"]) and spec in (None, p[3])),
-                               key=lambda p: (bool(pre and p[0].get("determinism") != pre), P.lanes(p[0])))
+                # the pack's strategies in preference order (narrowest fitting lanes, then the most tokens/s pack check measured at this
+                # many sequences; manifest order on ties)
+                why, cells = [], {}
+                pairs = [p for p in P.spec_pairs(m, sku=sku, dev=dev, contract=contract, ctx=ctx, want=want) if bucket in (None, p[0]["id"]) and spec in (None, p[3])]
+
+                def rate(p):
+                    try:
+                        cells[p[0]["id"]] = self.spec_cell(p[0])
+                        return -cell_rate(cells[p[0]["id"]], min(B, P.lanes(p[0])))
+                    except (ValueError, KeyError, TypeError, AttributeError, OSError, P.PackError, I.IndexError_):
+                        return 0
+                pairs.sort(key=lambda p: (P.lanes(p[0]), rate(p)))
                 for t, d, pol, name in pairs:
                     try:
                         P.need(B <= P.lanes(t), f"the pair serves {P.lanes(t)} stream(s), {B} lanes asked")
@@ -379,7 +386,7 @@ class GcBackend:
                         continue
                     n = min(seqs or P.lanes(t), P.lanes(t))   # the concurrency served: the caller's pin, else the pair's lanes
                     try:
-                        cell = self.spec_cell(t)
+                        cell = cells[t["id"]] if t["id"] in cells else self.spec_cell(t)
                         alone = bucket is None and rounds_off(cell, n) == frozenset(range(1, n + 1))   # the pair slower at every count served
                     except (ValueError, KeyError, TypeError, AttributeError, OSError, P.PackError, I.IndexError_) as e:
                         self._say(f"the spec cell of {t['id']} is ignored: {e}")
@@ -462,6 +469,7 @@ class GcBackend:
         self.geometry = KVGeometry(lo.block_size, lo.num_blocks, lo.layers, lo.kv_heads, lo.head_dim,   # past gc.h's enum: the attn row's format
                                    KV_DTYPE.get(lo.kv_dtype) or next((g["format"] for b in self.loaded if b["role"] == "target"
                                                                       for g in P.state_groups(b) if g.get("attn")), "f16"))
+        self.max_cols = lo.max_cols
         self.device_argmax = bool(lo.flags & L_DEVICE_ARGMAX)
         self.device_sample = bool(lo.flags & L_DEVICE_SAMPLE)
         self.device_bitmask = bool(lo.flags & L_DEVICE_BITMASK)
@@ -474,6 +482,7 @@ class GcBackend:
         self.graph_buckets = tuple(int(lo.graph_buckets[i]) for i in range(min(int(lo.n_graph_buckets), 16)) if lo.graph_buckets[i])
         if lo.flags & L_SPEC:
             self.spec_width = lo.spec_width
+            self.host_rows = True   # gc.h: GC_S_HOST_LOGITS serves any plain item; rt.cu refuses only a round in such a step
             self.max_len = lo.max_ctx - 2 * lo.spec_width - 2
         if lim:
             self.max_len, self.limit = min(self.max_len, lim[0]), lim   # the engine refuses longer sequences (max_model_len)
