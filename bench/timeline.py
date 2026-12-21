@@ -128,7 +128,7 @@ def main(argv=None):
     src.add_argument("--pack", help="signed pack (.gcpack, signature in FILE.sig)")
     ap.add_argument("--weights", nargs="+", default=[])
     ap.add_argument("--device", type=int, default=0)
-    ap.add_argument("--numerics", default="invariant")
+    ap.add_argument("--numerics", default="tolerance")
     ap.add_argument("--device-us", type=int, default=0, help="--nop: a stand-in device time per step")
     ap.add_argument("--device-sample", action="store_true", help="--nop: the device samples every row (no logits come back)")
     ap.add_argument("--batch", type=int, default=4, help="requests, all admitted at once")

@@ -345,3 +345,9 @@ def test_device_round_backend_refuses_host_drafters_and_rejection():
         with pytest.raises(UnsupportedParameter, match="device tokens") as ei:   # its rounds sample on the device: no logits to edit
             e.add_request("a", [1, 2], P(**kw))
         assert ei.value.param == next(iter(kw))
+
+
+def test_cell_rate_is_the_faster_path_at_the_measured_size():
+    from goethe_engine.spec import cell_rate
+    cell = {"b": [1, 8], "on_tok_s": [100.0, 300.0], "off_tok_s": [120.0, 250.0]}
+    assert [cell_rate(cell, n) for n in (1, 2, 8, 99)] == [120.0, 300.0, 300.0, 300.0] and cell_rate(None, 4) == 0
