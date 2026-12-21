@@ -1052,8 +1052,8 @@ def test_a_device_fault_fails_every_pending_request_once_and_turns_health_503():
             raise DeviceFault("gc call failed (-4): an illegal memory access was encountered")
 
     s = serve.Server(Engine(Faulty(), Config(max_num_seqs=4)), None, "m", 64)
+    qs = [s.submit([1, 2, 3], P(max_tokens=2))[1] for _ in range(3)]   # all three wait before the loop starts and faults
     s.thread.start()
-    qs = [s.submit([1, 2, 3], P(max_tokens=2))[1] for _ in range(3)]
     assert [q.get(timeout=5) for q in qs] == [None] * 3 and all(q.empty() for q in qs)
     assert "illegal memory access" in s.dead and not s.thread.is_alive()
     with pytest.raises(serve.ApiError) as e:
