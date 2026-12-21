@@ -1174,9 +1174,6 @@ def decode_audio(data, rate):
     return np.frombuffer(r.stdout, np.float32).copy()
 
 
-TIERS = {"exact": "reference", "batch_invariant": "invariant", "tolerance": "tolerance"}   # buckets[].determinism -> receipt tier
-
-
 def make_receipt(backend, args):
     """The receipt of this open (computed once, here): what a client needs to re-verify the pack that answers. A field the open does not know is
     None, never a guess; a backend without a pack (the reference model, a mock) has pack None and tier "reference"."""
@@ -1185,7 +1182,7 @@ def make_receipt(backend, args):
     r = dict(pack=getattr(st, "manifest_sha256", None), engine=__version__, platform=f"{sys.platform}/{platform.machine()}",
              arch=((b or {}).get("requires") or {}).get("arch"), tier="reference", det=None, check=None, signer=getattr(st, "keyid", None))
     if st is not None and b is not None:
-        r["tier"], r["det"] = TIERS.get(b.get("determinism"), b.get("determinism")), args.numerics
+        r["tier"], r["det"] = NK.tier(backend), args.numerics
         if getattr(args, "pack", None) and backend.record(args.pack):   # a passing record only: the file's bytes, as pack check wrote them
             with open(args.pack + ".check.json", "rb") as f:
                 r["check"] = hashlib.sha256(f.read()).hexdigest()
