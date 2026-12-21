@@ -1,4 +1,4 @@
-__version__ = "0.3.28"
+__version__ = "0.3.29"
 _LAZY = {"Backend": "backend", "KVGeometry": "backend", "Work": "backend", "Engine": "engine",
          "RequestOutput": "engine", "SamplingParams": "sampling", "Config": "scheduler"}
 
