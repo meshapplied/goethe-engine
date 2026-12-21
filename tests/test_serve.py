@@ -1222,3 +1222,44 @@ def test_the_watchdog_kills_an_engine_that_holds_work_without_finishing_a_step(m
     assert e.value.status == 503
     release.set()
     s.stop = True
+
+
+def test_a_bad_content_length_is_a_400(srv):
+    """A Content-Length that is not a byte count is refused with a JSON 400, never a dropped connection (or, negative, a read to EOF)."""
+    import socket
+    base, _ = srv
+    host, port = base[7:].split(":")
+    for n in ("abc", "-1"):
+        c = socket.create_connection((host, int(port)), timeout=10)
+        c.sendall(f"POST /v1/completions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer k\r\nContent-Length: {n}\r\n\r\n".encode())
+        got = b""
+        while b"\r\n\r\n" not in got or not got.rstrip().endswith(b"}"):
+            b = c.recv(65536)
+            if not b:
+                break
+            got += b
+        c.close()
+        assert got.startswith(b"HTTP/1.1 400") and b'"invalid_request"' in got, (n, got[:200])
+
+
+def test_a_request_whose_text_does_not_decode_fails_alone_and_frees_its_engine_work(srv, monkeypatch):
+    """A failure on the request's own thread (its tokenizer) answers that request 500 (an error event once its stream started), aborts
+    its sequence in the engine, and leaves the server and other requests serving."""
+    base, s = srv
+    def decode(ids):
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "broken tokenizer")
+    monkeypatch.setattr(s.tok, "decode", decode)
+    body = dict(prompt="hello", max_tokens=100, temperature=0)
+    st, r = call(base, "/v1/completions", body)
+    assert st == 500 and r["error"]["type"] == "server_error" and "broken tokenizer" in r["error"]["message"], r
+    st, data = call(base, "/v1/completions", dict(body, stream=True), raw=True)
+    assert st == 200 and b"broken tokenizer" in data, data
+    st, r = call(base, "/detokenize", dict(tokens=[104, 105]))   # any route: a JSON 500, never a dropped connection
+    assert st == 500 and "broken tokenizer" in r["error"]["message"], r
+    t = time.monotonic() + 5
+    while s.engine.live and time.monotonic() < t:   # each request's engine work is aborted, not left to run its 100 tokens
+        time.sleep(0.01)
+    assert not s.engine.live
+    monkeypatch.undo()
+    assert call(base, "/health", key=None) == (200, {"status": "ok"})
+    assert call(base, "/v1/completions", dict(body, max_tokens=3))[0] == 200
