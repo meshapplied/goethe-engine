@@ -105,7 +105,10 @@ class TorchBackend:
         if isinstance(weights, (list, tuple)):
             if len(weights) != 1:
                 raise Refused("the reference model updates from one torch file or a name -> tensor mapping")
-            weights = torch.load(weights[0], weights_only=True)
+            try:
+                weights = torch.load(weights[0], weights_only=True)
+            except Exception as x:   # a missing file, a pickle that is not a tensor mapping
+                raise Refused(f"cannot read {weights[0]}: {x}")
         cur = self.m.state()
         bad = [k for k in sorted(set(cur) | set(weights)) if k not in cur or k not in weights
                or (tuple(cur[k].shape), cur[k].dtype) != (tuple(weights[k].shape), weights[k].dtype)]

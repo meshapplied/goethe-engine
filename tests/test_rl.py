@@ -112,8 +112,8 @@ def step_until(e, job):
     return job.result()
 
 
-def weights(seed):
-    return {k: t.clone() for k, t in RefModel(seed=seed).state().items()}
+def weights(seed, vocab=64):
+    return {k: t.clone() for k, t in RefModel(vocab=vocab, seed=seed).state().items()}
 
 
 def test_a_weight_update_drains_what_is_queued_swaps_in_place_and_bumps_the_policy():
@@ -230,3 +230,71 @@ def test_serve_refuses_the_mode_where_it_runs_no_single_decoder_engine():
         with pytest.raises(InvalidParameter, match="--mode rl"):
             serve.build(serve.parser().parse_args(flags))
     assert serve.build(serve.parser().parse_args(["--ref", "--mode", "rl"]))[0].mode == "rl"
+
+
+import threading
+
+from test_serve import call, sse
+
+
+@pytest.fixture(scope="module")
+def rl_srv():
+    from goethe_engine import serve
+    args = serve.parser().parse_args(["--ref", "--mode", "rl", "--port", "0", "--served-model-name", "ref", "--api-key", "k",
+                                      "--max-running-requests", "4", "--context-length", "128"])
+    httpd, s = serve.make_server(args)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{httpd.server_address[1]}", s
+    httpd.shutdown()
+    s.stop = True
+
+
+def test_http_rl_mode_returns_logprobs_unasked_scores_a_prompt_and_names_the_policy(rl_srv):
+    base, s = rl_srv
+    st, j = call(base, "/v1/completions", dict(prompt="hello", max_tokens=4, temperature=1.0, seed=2))
+    lp = j["choices"][0]["logprobs"]
+    assert st == 200 and len(lp["token_logprobs"]) == 4 and all(x < 0 for x in lp["token_logprobs"])
+    assert j["x_goethe_receipt"]["policy"] == dict(version=0, sha256=None) and j["x_goethe_receipt"] == s.receipt
+    st, c = call(base, "/v1/chat/completions", dict(messages=[{"role": "user", "content": "hi"}], max_tokens=3, temperature=0))
+    assert st == 200 and len(c["choices"][0]["logprobs"]["content"]) == 3
+    evs = sse(base, "/v1/completions", dict(prompt="hi", max_tokens=2))   # streamed too
+    assert sum(len(e["choices"][0]["logprobs"]["token_logprobs"]) for e in evs if e["choices"][0].get("logprobs")) == 2
+    toks = s.tok.encode("hello")
+    st, sc = call(base, "/v1/completions", dict(prompt=toks + [5, 6], max_tokens=0, prompt_logprobs=0, temperature=0))
+    assert st == 200 and sc["usage"]["completion_tokens"] == 0 and sc["choices"][0]["finish_reason"] == "length" and len(sc["prompt_logprobs"]) == len(toks) + 2
+    assert call(base, "/v1/completions", dict(prompt="hello", max_tokens=0))[0] == 400
+
+
+def test_http_weight_update_swaps_the_policy_and_every_receipt_stays_served(rl_srv, tmp_path):
+    base, s = rl_srv
+    ask = lambda: call(base, "/v1/completions", dict(prompt="hello", max_tokens=6, temperature=1.0, seed=2))[1]
+    before = ask()
+    torch.save(weights(1, 257), tmp_path / "w1.pt")
+    st, j = call(base, "/v1/rl/weights", dict(weights=str(tmp_path / "w1.pt")))
+    assert st == 200 and j["policy"]["version"] == 1 and len(j["policy"]["sha256"]) == 64
+    after = ask()
+    assert after["x_goethe_receipt"]["policy"] == j["policy"] and after["x_goethe_receipt"]["id"] == j["receipt"]
+    assert after["choices"][0]["text"] != before["choices"][0]["text"]
+    assert call(base, "/v1/receipts/" + before["x_goethe_receipt"]["id"])[1] == before["x_goethe_receipt"]   # the old one still resolves
+    assert call(base, "/v1/receipts/" + j["receipt"])[1] == after["x_goethe_receipt"]
+    for body in (dict(weights=7), dict(weights=[]), dict(), dict(weights=str(tmp_path / "missing.pt"))):
+        st, e = call(base, "/v1/rl/weights", body)
+        assert st == 400 and e["error"]["code"] in ("invalid_parameter", "refused"), e
+    torch.save(dict(weights(1, 257), emb=torch.zeros(3)), tmp_path / "bad.pt")
+    st, e = call(base, "/v1/rl/weights", dict(weights=str(tmp_path / "bad.pt")))
+    assert st == 400 and e["error"]["code"] == "refused" and "emb" in e["error"]["message"] and s.engine.policy["version"] == 1
+    assert call(base, "/v1/rl/weights", dict(weights="x"), key="bad")[0] == 401
+
+
+def test_http_without_the_mode_has_no_weight_route_and_no_unasked_logprobs():
+    from goethe_engine import serve
+    httpd, s = serve.make_server(serve.parser().parse_args(["--ref", "--port", "0", "--context-length", "128"]))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        assert call(base, "/v1/rl/weights", dict(weights="x"), key=None)[0] == 404
+        j = call(base, "/v1/completions", dict(prompt="hi", max_tokens=2), key=None)[1]
+        assert "logprobs" not in j["choices"][0] and "policy" not in j["x_goethe_receipt"] and not s.rl
+    finally:
+        httpd.shutdown()
+        s.stop = True
