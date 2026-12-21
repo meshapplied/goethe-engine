@@ -116,6 +116,8 @@ class Engine:
             raise ValueError("prompt must be non-empty token ids inside the vocabulary")
         if len(prompt) >= self.cfg.max_model_len:
             raise ValueError("prompt does not fit max_model_len")
+        if not params.max_tokens and len(prompt) < 2:
+            raise ValueError("max_tokens 0 scores the prompt: it needs at least two tokens")
         acc = params.accept or self.accepts[0]   # a device pair's rounds accept per request what its runtime serves (accepts)
         if params.temperature > 0 and (acc not in self.accepts if self.width else acc == "rejection" and not self.caps["logits"]):
             raise UnsupportedParameter(f"accept {acc!r} refused: " + (f"this pair's device rounds accept {', '.join(self.accepts)}" if self.width else
@@ -656,12 +658,16 @@ class Engine:
                 if len(s.plp) == s.nprompt - 1:
                     o = self._out.setdefault(s.sid, RequestOutput(s.rid, s.index, []))
                     o.prompt_logprobs = [None] + s.plp
+            if not s.limit:   # a score samples nothing: its last row is wanted only so the rows stay the chunk's last ones
+                off, want = off + want, 0
             s.computed += n
             if not want:
                 c = self.kv.commit(s)
                 if c:
                     self._copy(c)
                 self._feed(s, base, rows)
+                if not s.limit and len(s.plp) == s.nprompt - 1:   # a score is done once every prompt token is scored
+                    self._finish(s, "length")
                 continue
             if it.spec:
                 it.tree = Tree.chain(res[ri][:-1])

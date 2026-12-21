@@ -57,8 +57,8 @@ class SamplingParams:
             raise ValueError("top_p must be in (0, 1]")
         if self.top_k < 0:
             raise ValueError("top_k must be >= 0")
-        if self.max_tokens < 1:
-            raise ValueError("max_tokens must be >= 1")
+        if self.max_tokens < (self.prompt_logprobs is None):   # 0 scores the prompt (prompt_logprobs) and generates nothing
+            raise ValueError("max_tokens must be >= 1 (0 only with prompt_logprobs: it scores the prompt)")
         if self.n < 1:
             raise ValueError("n must be >= 1")
         if self.n > 1 and self.temperature == 0:
@@ -258,7 +258,10 @@ def logprobs(row, t, n):
     """(log-probability of token t, the n most likely (token, log-probability) pairs, descending) of a raw logits row, log-softmax in
     float64. O(V)."""
     x = host(row).astype(np.float64)
-    lp = x - (x.max() + np.log(np.exp(x - x.max()).sum()))
+    lse = x.max() + np.log(np.exp(x - x.max()).sum())
+    if not n:
+        return float(x[t] - lse), []
+    lp = x - lse
     top = np.argpartition(-lp, n - 1)[:n] if 0 < n < len(lp) else np.arange(len(lp) if n else 0)
     top = top[np.lexsort((top, -lp[top]))]
     return float(lp[t]), [(int(i), float(lp[i])) for i in top]
