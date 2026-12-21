@@ -63,6 +63,7 @@ class Engine:
         cfg.__post_init__()
         self.backend, self.cfg, self.grammar, self.eos = backend, cfg, grammar, set(eos_ids)
         self.width = getattr(backend, "spec_width", 0)
+        self.host_rows = bool(self.width and getattr(backend, "host_rows", False))   # a pair also steps plain rows to host logits, apart from its rounds
         pages = 0 if shut or (getattr(backend, "paged", True) and not bounded) else getattr(backend, "state_pages", 0)
         if cfg.prefix_cache and not pages and (shut or bounded or not getattr(backend, "paged", True)):
             raise ValueError("backend has no prefix cache: no paged KV and no snapshot pages")
@@ -123,9 +124,8 @@ class Engine:
         # The host sampler applies these to the request's logits, so a speculative walk samples each node from the processed target row
         # with that node's history (exact and rejection acceptance stay exact); a backend without logits (device rounds) refuses them.
         h = params.host_only
-        if h and not self.caps["logits"]:
-            raise UnsupportedParameter(f"{h}: the engine applies it to the request's logits, and this backend returns device tokens only "
-                                       "(a speculative pair samples on the device)", h)
+        if h and not (self.caps["logits"] or self.host_rows):
+            raise UnsupportedParameter(f"{h}: the engine applies it to the request's logits, and this backend returns device tokens only", h)
         if any(t >= self.backend.vocab_size for t, _ in params.logit_bias):
             raise InvalidParameter("logit_bias names a token outside the vocabulary", "logit_bias")
         if any(t >= self.backend.vocab_size for t in params.allowed_token_ids):
@@ -463,7 +463,7 @@ class Engine:
                 for s in list(self.sched.waiting):
                     self._finish(s, "error", "cannot be scheduled")
             return self._flush()
-        work, total_want = self._build_work(items)
+        work, _ = self._build_work(items)
         try:
             if copies:
                 self._copy(copies)
@@ -484,14 +484,8 @@ class Engine:
                         self._inflight, self._inflight_sids = None, set()
                 self._complete(items, work, total_want, handle)
                 return self._flush()
-            self.m["steps"] += 1
-            t0 = time.perf_counter()
-            res = self.backend.step(work)
-            dt = time.perf_counter() - t0
-            self.step_s = dt if self.step_s is None else 0.9 * self.step_s + 0.1 * dt
-            logits, feats = self._validate(work, total_want, res)
         except Exception as e:
-            if isinstance(e, DeviceFault):   # the handle is poisoned, not the batch: stop the engine (serve: 503)
+            if isinstance(e, DeviceFault):
                 raise
             if self._inflight:
                 try:
@@ -501,8 +495,32 @@ class Engine:
             for it in items:
                 self._finish(it.seq, "error", f"{type(e).__name__}: {e}")
             return self._flush()
-        self._post(items, logits, feats)
+        for its, wk in self._groups(items, work):
+            try:
+                self.m["steps"] += 1
+                t0 = time.perf_counter()
+                res = self.backend.step(wk)
+                dt = time.perf_counter() - t0
+                self.step_s = dt if self.step_s is None else 0.9 * self.step_s + 0.1 * dt
+                logits, feats = self._validate(wk, sum(w.want for w in wk), res)
+            except Exception as e:
+                if isinstance(e, DeviceFault):   # the handle is poisoned, not the batch: stop the engine (serve: 503)
+                    raise
+                for it in its:
+                    self._finish(it.seq, "error", f"{type(e).__name__}: {e}")
+                continue
+            self._post(its, logits, feats)
         return self._flush()
+
+    def _groups(self, items, work):
+        """[(items, work)] backend calls of one step. A pair's rounds need device picks (rt.cu refuses a round in a host-logits step), so rows
+        that only the host sampler can serve (a grammar without a device bitmask, penalties, logprobs) step apart, to logits."""
+        if not self.width:
+            return [(items, work)]
+        host = [bool(w.want) and not (w.greedy or w.sample) for w in work]
+        if not any(host) or all(host):
+            return [(items, work)]
+        return [([it for it, h in zip(items, host) if h == k], [w for w, h in zip(work, host) if h == k]) for k in (False, True)]
 
     def _fork(self, s):
         out = []

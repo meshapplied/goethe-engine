@@ -481,6 +481,7 @@ class GcBackend:
         self.graph_buckets = tuple(int(lo.graph_buckets[i]) for i in range(min(int(lo.n_graph_buckets), 16)) if lo.graph_buckets[i])
         if lo.flags & L_SPEC:
             self.spec_width = lo.spec_width
+            self.host_rows = True   # gc.h: GC_S_HOST_LOGITS serves any plain item; rt.cu refuses only a round in such a step
             self.max_len = lo.max_ctx - 2 * lo.spec_width - 2
         if lim:
             self.max_len, self.limit = min(self.max_len, lim[0]), lim   # the engine refuses longer sequences (max_model_len)

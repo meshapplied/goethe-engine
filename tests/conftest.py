@@ -5,6 +5,7 @@ import torch
 
 from goethe_engine import Config, Engine, KVGeometry
 from goethe_engine.spec import depths, path
+from rtrules import refuse
 
 V = 53
 
@@ -152,6 +153,7 @@ class FakeSpec(FakeBackend):
         self.spec_width, self.buf, self.n = width, [], 0
 
     def step(self, work):
+        refuse(work)
         assert len(work) == 1 and work[0].greedy
         w, = work
         self.buf = self.buf[:w.pos] + list(w.tokens)
