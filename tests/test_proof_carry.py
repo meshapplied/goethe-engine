@@ -12,7 +12,7 @@ from toypack import DRAFT, KV1, TARGET, gguf
 CAPS = dict(verify=["linear"], tree_mask=False, verify_widths=[4], max_nodes=4, max_beam=1, recurrent_commit=[],
             accept=["exact"], round_step=False, state_restore=False, paged_kv=False, checkpoints="none")
 NO_SPEC = dict(CAPS, verify=[], verify_widths=[], max_nodes=1, accept=[], paged_kv=True)
-BASE_T = dict(determinism="batch_invariant", act="a8", kv="f16", io=dict(bounds={}), variant_of=None, klass=None,
+BASE_T = dict(prefill_invariant=True, determinism="batch_invariant", act="a8", kv="f16", io=dict(bounds={}), variant_of=None, klass=None,
               variants=[], platform="cuda", mesh={}, kv_groups=KV1)
 
 
@@ -134,7 +134,7 @@ def test_tolerance_bucket_requires_a_carried_kl_result(monkeypatch):
     # Paired tolerance buckets and batch_invariant buckets do not record tol and must still carry without it.
     prior_no_tol = dict(targets=[bid], pairs=[], bucket_proof_keys={bid: "f" * 64}, proved={})
     assert B._carryable(prior_no_tol, {"buckets": [bucket], "spec": [{"target": bid}]}, "sm_120a") == {bid: "f" * 64}
-    inv_bucket = dict(bucket, determinism="batch_invariant", invariant_over=["batch"])
+    inv_bucket = dict(bucket, prefill_invariant=True, determinism="batch_invariant", invariant_over=["batch"])
     prior_inv = dict(targets=[bid], pairs=[], bucket_proof_keys={bid: "f" * 64}, proved={bid: ["batch"]})
     assert B._carryable(prior_inv, {"buckets": [inv_bucket], "spec": []}, "sm_120a") == {bid: "f" * 64}
 

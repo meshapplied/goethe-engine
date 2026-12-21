@@ -24,6 +24,9 @@ Add `[serve]` for tokenizers and chat templates, `[ref]` for the CPU reference m
 The server listens on 127.0.0.1:30000 and speaks `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`,
 `/v1/audio/transcriptions`, `/v1/models`, `/tokenize`, `/detokenize` and `/metrics` (Prometheus text), plus Anthropic's `/v1/messages` (and `/v1/messages/count_tokens`) and OpenAI's
 `/v1/responses` (stateless), which are chat requests in another shape, so Claude Code and Codex can use a model directly. To try the API without a GPU, run `goethe-engine serve --ref`.
+Each `/v1/chat/completions` and `/v1/completions` response carries a receipt of the open: `system_fingerprint` is `fp_<id>`, and `x_goethe_receipt` (the whole object: `pack` manifest sha256, `engine`, `platform`, `arch`, `tier` reference | invariant | tolerance, `det` the `--numerics` asked, `check` sha256 of the pack's passing `.check.json`, `signer` key id; unknown is `null`) is in the body, or in each choice's final stream chunk. `GET /v1/receipts/rcpt_<id>` returns it too. Computed once at start.
+`GET /health` needs no key: 200 `{"status": "ok"}`, or 503 once the engine stopped on a device fault or is shutting down. On SIGTERM the server takes no new requests and lets those in flight finish, for at most 30 seconds.
+Every answer carries `X-Request-Id` (the client's, if it is 1-128 of `[A-Za-z0-9_.:-]`, else generated), and each request writes one stderr line: `access METHOD PATH status=N tokens=N ms=N id=ID` (`-` where unknown). `/metrics` adds the gauges `goethe_engine_spec_acceptance` (accepted per drafted draft token, the last 64 finished requests and the live ones) and `goethe_engine_step_seconds` (smoothed device step). A watchdog marks the server dead (`/health` 503, waiting requests fail) when an engine holds work and finishes no step for 100 x its bucket's priced `step_us`, at least 30 s.
 The other commands (checking a pack or a pack index) are in the CLI reference below.
 
 ## Safe by default
@@ -60,9 +63,9 @@ Exit 1: pack or flag refused, or `--pack`/`--weights` missing without `--ref`.
 
 - `--pack FILE`, `--weights PATH...` (target, then a drafter; a media model: projector, then text model), `--overlay FILE` (repeatable), `--store DIR`
   (pack 4 blob store, default `$GOETHE_BLOB_STORE`), `--index DIR` (the signed pack index, `index.json` and `index.sig`: its entry's
-  spec cell stands in where the pack has no pack check record), `--tokenizer DIR`, `--instruction TEXT` (media models), `--device N`
+  spec cell stands in where the pack has no pack check record), `--tokenizer DIR`, `--instruction TEXT` (media models), `--device N`, `--dp N` (data parallel: N replicas on devices 0 .. N-1, routed by cached prefix then load)
 - `--host H`, `--port P`, `--api-key K`, `--served-model-name S`, `--context-length N`, `--max-running-requests N`,
-  `--max-waiting-requests N` (reject excess waiting requests with HTTP 429; default unbounded),
+  `--max-waiting-requests N` (reject excess waiting requests with HTTP 429; default 4 x running),
   `--request-timeout S` (per-request wall timeout in seconds before cancelling and returning HTTP 504; default unbounded),
   `--max-num-batched-tokens N` (tokens one engine step runs at most, prefill chunks and decodes; default 2048),
   `--long-prefill-token-threshold N` (cap one long prompt's prefill chunk per step so decodes and short prompts share the step; default uncapped)
@@ -183,7 +186,7 @@ device), and a target template every `spec_caps` key (`verify`, `tree_mask`, `ve
 `recurrent_commit`, `accept`, `round_step`, `state_restore`, `paged_kv`, `checkpoints` none | turn | block; false, `[]`, 1 or none where it
 has none), `invariant_over` (what its determinism covers: `[]` at tolerance, else `chunk`, `batch` when `lanes` > 1, `restore` when it
 checkpoints, `chained_rounds` with `round_step`), `io.bounds` (`{param: {minimum, exclusiveMinimum, maximum}}` narrowing `io.params`;
-a pack with a bound lists `io_bounds` in `requires`) and `kv_groups` (`[{layers, kv_heads, head_dim, dtype, scale, window, ring_rows,
+a pack with a bound lists `io_bounds` in `requires`), an optional boolean `prefill_invariant` (true: a sequence's KV and state after prefill do not depend on the rows beside it in a step, so prefill chunks share steps with other rows; absent or false: the engine prefills in chunks ending at multiples of the prefill bucket's rows from the sequence's start or cached-prefix end, each chunk alone in its step, alternating whole steps with decodes; ignored at tolerance) and `kv_groups` (`[{layers, kv_heads, head_dim, dtype, scale, window, ring_rows,
 bytes_per_token}]`, each attention layer in one group; `[]` without KV), each checked against the runtime's layout when it opens. From
 minor 6 every template writes `state_groups` instead (`[]` for none): one row per state its handle keeps, `{name, addressing, residency,
 format, layers, bytes}` with addressing `paged` (per token in the KV pool, `ratio` tokens a row: 1 for K and V, more for a compressed
@@ -267,16 +270,14 @@ a check fails.
     goethe-engine pack check model.gcpack --weights ./model ./model/mtp.safetensors --cells
 ### Numerics tiers
 
-`--numerics` on `serve`, `pack verify` and `pack need` (default `invariant`). A tier picks the buckets whose measured contract matches.
+`--numerics` on `serve`, `pack verify` and `pack need` (default `tolerance`). A tier is the least a request accepts: every bucket that meets it may serve, and the fastest (priced `step_us`; a pair by `pack check`'s measured tokens/s) runs. The receipt's `tier` names the bucket that ran, which can be stricter than the request.
 
 | Tier | Contract |
 |---|---|
-| `invariant` | batch-invariant: a request's output does not depend on the batch it runs in |
-| `invariant-hp` | batch-invariant with 16-bit activations |
-| `reference` | bitwise llama.cpp validation tier, one stream, only on request |
-| `tolerance` | KL-bounded: tolerance buckets if the pack has them, else `invariant` |
-| `fast` | same as `tolerance` |
-| `exact`, `deterministic` | deprecated names of `reference`, `invariant`; warn on stderr |
+| `tolerance` | KL-bounded; tolerance, invariant and reference buckets all meet it. Default |
+| `invariant` | opt-in: batch-invariant, a request's output does not depend on the batch it runs in |
+| `invariant-hp` | opt-in: batch-invariant with 16-bit activations |
+| `reference` | opt-in: bitwise llama.cpp validation tier, one stream |
 
 ## Docs
 

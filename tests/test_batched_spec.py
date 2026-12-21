@@ -9,6 +9,7 @@ import pytest
 from goethe_engine import Config, Engine, KVGeometry, SamplingParams, build as B, pack as P
 from goethe_engine.backend import Work
 from goethe_engine.gc_c import GcBackend, W_SPEC
+from rtrules import refuse
 from toypack import DRAFT, TARGET, gguf
 
 
@@ -33,12 +34,13 @@ class FakeBatchedSpecBackend:
         return int(v)
 
     def step(self, work):
+        refuse(work)
         self.step_sizes.append(len(work))
         out = []
         bs = self.geometry.block_size
         for w in work:
             cap = len(w.blocks) * bs
-            if w.spec and w.bitmask is not None:   # a masked round: its first allowed token only
+            if not w.spec and w.want and w.bitmask is not None:   # a masked plain row: its first allowed token only
                 out.append([next(i for i in range(self.vocab_size) if int(w.bitmask[i >> 5]) >> (i & 31) & 1)])
             elif w.spec:
                 self.seen_block_caps.append((w.pos, cap))
@@ -143,7 +145,7 @@ def test_pair_selection_fit_and_flat_pack_for_batched_spec(tmp_path, key, mockli
     open(os.path.join(d, "plan.json"), "w").write("{}")
     caps = dict(verify_widths=[4], verify=["linear"], tree_mask=False, taps=[], recurrent_commit=[],
                 accept=["exact"], drafter_roles=["walk"])
-    axes = dict(determinism="batch_invariant", act="a8", kv="f16", spec_caps=caps, io=None, variant_of=None, klass=None, variants=[])
+    axes = dict(prefill_invariant=True, determinism="batch_invariant", act="a8", kv="f16", spec_caps=caps, io=None, variant_of=None, klass=None, variants=[])
     res_t1 = dict(wset="q4", weights=1024, fixed=0, scratch=0, slot=64, slots=1, block=16, block_rows=4)
     res_t4 = dict(wset="q4", weights=1024, fixed=0, scratch=0, slot=64, slots=4, block=16, block_rows=4)
     res_d = dict(wset="d", weights=512, fixed=0, scratch=0, slot=32, slots=1, block=0, block_rows=0)
@@ -194,12 +196,12 @@ def test_pair_selection_fit_and_flat_pack_for_batched_spec(tmp_path, key, mockli
 def test_pack_check_verifies_batched_spec_pass_and_fail(monkeypatch):
     def make_fake_model(corrupt_batch, seqs=4, corrupt_greedy=0, **typed):
         b1 = dict(id="target.mock.K1.4v.256", role="target", contract="K1", sku="mock", ncol=4, batch=False, maxctx=256,
-                  determinism="batch_invariant", act="a8", kv="f16", requires=dict(arch="sm_120a"), spec_caps=dict(state_restore=False))
+                  prefill_invariant=True, determinism="batch_invariant", act="a8", kv="f16", requires=dict(arch="sm_120a"), spec_caps=dict(state_restore=False))
         b4 = dict(id="target.mock.K1.4b4v.256", role="target", contract="K1", sku="mock", ncol=4, batch=True, maxctx=256,
-                  determinism="batch_invariant", act="a8", kv="f16", requires=dict(arch="sm_120a"), spec_caps=dict(state_restore=False))
+                  prefill_invariant=True, determinism="batch_invariant", act="a8", kv="f16", requires=dict(arch="sm_120a"), spec_caps=dict(state_restore=False))
         b4.update(typed)
         bd = dict(id="drafter.mock.K1.1.256", role="drafter", contract="K1", sku="mock", ncol=1, batch=False, maxctx=256,
-                  determinism="batch_invariant", act="a8", kv="f16", requires=dict(arch="sm_120a"), spec_caps=dict())
+                  prefill_invariant=True, determinism="batch_invariant", act="a8", kv="f16", requires=dict(arch="sm_120a"), spec_caps=dict())
         manifest = dict(
             buckets=[b1, b4, bd],
             runtime=dict(kind="gc-c", version=1),
@@ -270,7 +272,7 @@ def test_pack_check_verifies_batched_spec_pass_and_fail(monkeypatch):
 def test_pack_check_proves_every_spec_entry_of_a_target(monkeypatch):
     # two entries on one target (one per draft count): the loader opens the first, pack check opens the second by its name and refuses it
     t = dict(id="target.mock.K1.4v.256", role="target", contract="K1", sku="mock", ncol=4, batch=False, maxctx=256,
-             determinism="batch_invariant", act="a8", kv="f16", requires=dict(arch="sm_120a"), spec_caps=dict(state_restore=False))
+             prefill_invariant=True, determinism="batch_invariant", act="a8", kv="f16", requires=dict(arch="sm_120a"), spec_caps=dict(state_restore=False))
     d = dict(t, id="drafter.mock.K1.1.256", role="drafter", ncol=1, spec_caps=dict())
     m = dict(buckets=[t, d], runtime=dict(kind="gc-c", version=1),
              spec=[dict(name=n, target=t["id"], drafter=d["id"], policy=dict(kind="ar", K=k)) for n, k in (("ar:3", "3"), ("ar:5", "5"))])
@@ -313,16 +315,16 @@ def test_pack_fit_batched_spec_counts_target_slots_and_combined_kv():
         wset="d", weights=300, fixed=20, scratch=10, slot=40, slots=1, block=16, block_rows=16))
     # base = (1000+300) + (100+50+20+10) + (200+40)*(8+2) = 1300 + 180 + 2400 = 3880
     # full pool = 8 * (256//16) = 128 blocks * (64+16) = 10240 -> total = 14120
-    pb, res = P.fit([t, d], state_pages=2, free=20000, margin=0, what="pair")
+    pb, res = P.fit([t, d], cache_bytes=480, free=20000, margin=0, what="pair")
     assert pb is None
     assert res == 3880 + 128 * 80
     # tighter budget fits 20 blocks (1600 bytes) -> returns pool_blocks=20
-    pb2, res2 = P.fit([t, d], state_pages=2, free=3880 + 20 * 80, margin=0, what="pair")
+    pb2, res2 = P.fit([t, d], cache_bytes=480, free=3880 + 20 * 80, margin=0, what="pair")
     assert pb2 == 20
     assert res2 == 3880 + 20 * 80
     # below one full context (16 blocks = 1280 bytes) refuses loudly
     with pytest.raises(P.PackError):
-        P.fit([t, d], state_pages=2, free=3880 + 15 * 80, margin=0, what="pair")
+        P.fit([t, d], cache_bytes=480, free=3880 + 15 * 80, margin=0, what="pair")
 
 
 def test_default_accept_rejection_contract_fail_closed(tmp_path, key, mocklib):

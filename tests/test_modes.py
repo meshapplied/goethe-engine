@@ -21,7 +21,7 @@ def test_device_argmax_tokens_equal_logits_path_and_sampled_rows_still_use_logit
 
 
 def test_verify_rows_in_token_mode_accept_like_logits_mode():
-    from goethe_engine.spec import NgramDrafter
+    from hostdraft import NgramDrafter
     p = [1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2]
     a = Engine(FakeTokens(40, 2), Config(spec_k=3), drafter=NgramDrafter())
     a.add_request("a", p, P(max_tokens=10))

@@ -34,7 +34,7 @@ class Config:
 class Sequence:
     __slots__ = ("sid", "rid", "index", "params", "seed", "grammar", "tokens", "nprompt", "arrival", "limit",
                  "stop_len", "key", "blocks", "blocks_ver", "computed", "tpages", "restore", "hit", "prefilled",
-                 "preemptions", "preempted", "forks", "finished", "compiled", "plp", "gate", "probe")
+                 "pbase", "preemptions", "preempted", "forks", "finished", "compiled", "plp", "gate", "probe")
 
     def __init__(self, sid, rid, index, prompt, params, arrival, seed, grammar, limit):
         self.sid, self.rid, self.index, self.params, self.seed, self.grammar = sid, rid, index, params, seed, grammar
@@ -47,6 +47,7 @@ class Sequence:
         self.blocks, self.blocks_ver, self.computed, self.tpages = [], 0, 0, 0
         self.restore = None  # snapshot page to copy into the sequence's page when it gets one (page packs)
         self.hit = None  # prompt tokens served by the prefix cache at first admission
+        self.pbase = 0  # where the canonical prefill chunk grid starts: position 0, or the cached prefix end
         self.prefilled = 0  # rows computed for the prompt, recompute included
         self.preemptions, self.preempted = 0, []
         self.forks = params.n - 1 if index == 0 else 0
@@ -98,6 +99,12 @@ def strict(s):
     return s.params.accept == "rejection" and s.params.temperature > 0
 
 
+def plain(s):
+    """A row the runtime cannot run as a speculative round (rt.cu: a round is device picks, no bitmask): a grammar, or a parameter only the
+    host sampler or a device row applies. It runs as a plain row beside the rounds."""
+    return s.grammar is not None or bool(s.params.host_params)
+
+
 PLP_BYTES = 64 << 20   # host bytes of prompt_logprobs rows (float32 x vocab) one sequence brings back per step
 
 
@@ -114,12 +121,16 @@ def chunk(s, need, snaps=False, vocab=1 << 30, cap=None):
 
 
 class Scheduler:
-    def __init__(self, cfg, kv: KVManager, drafter=None, spec_round=False, vocab=1 << 30, spec_width=1):
+    def __init__(self, cfg, kv: KVManager, drafter=None, spec_round=False, vocab=1 << 30, spec_width=1, prefill_rows=None, prefill_invariant=False):
         self.cfg, self.kv, self.drafter, self.spec_round, self.vocab = cfg, kv, drafter, spec_round, vocab
         self.spec_width = max(1, spec_width)
         self.waiting, self.running = [], []
         self._running_unsorted = False
         self.preemptions = 0
+        self.debt = False   # a prefill had demand and got no row last step
+        # Reproducible prefill: unless the backend's prefill is row-invariant, a prefill chunk ends at a multiple of the prefill bucket's rows
+        # from its grid start and runs alone in its step (whole steps alternate with the decodes').
+        self.isolate, self.grid = not prefill_invariant, max(1, min(prefill_rows or cfg.max_num_batched_tokens, cfg.max_num_batched_tokens))
 
     def add(self, seq):
         self.waiting.append(seq)
@@ -160,6 +171,15 @@ class Scheduler:
 
     def schedule(self):
         """(items, copies): O(running) time and space in steady decode, plus KV work and sorting on membership changes."""
+        r = self._schedule()
+        if self.isolate and not r[0] and not self.preempted and self.debt and any(len(s.tokens) - s.computed == 1 and s.nout for s in self.running):
+            return self._schedule(True)   # the owed prefill step ran nothing (no seat, no blocks): the decodes do not starve for it
+        return r
+
+    def _align(self, s, n):
+        return min(n, self.grid - (s.computed - s.pbase) % self.grid) if self.isolate and n > 1 else n
+
+    def _schedule(self, decode_only=False):
         cfg, kv = self.cfg, self.kv
         budget, items, copies, preempted = cfg.max_num_batched_tokens, [], [], False
         self.preempted = []
@@ -168,9 +188,39 @@ class Scheduler:
             running.sort(key=_KEY)
             self._running_unsorted = False
         trees, self.invalid = None, 0
+        # Decode first: every decode owns a row before any draft or prefill chunk; a prefill that got no row last step
+        # (its debt) is owed one now, so under any load it waits one step and a decode misses one step in a row, at most.
+        decs = [s for s in running if len(s.tokens) - s.computed == 1 and s.nout]   # a prompt's last row is prefill
+        pdemand = len(decs) < len(running) or bool(self.waiting and len(running) < cfg.max_num_seqs)
+        mode = None   # mixed; isolated: "p" one prefill chunk alone, "d" decodes alone
+        if self.isolate:
+            mode = "d" if decode_only or not pdemand or (decs and not self.debt) else "p"
+            if mode == "p":
+                decs = []
+        left, allow, prows = budget - bool(self.debt and pdemand), {}, 0
+        for s in decs:
+            allow[s.sid] = a = min(left, 1)
+            left -= a
+        hold = sum(allow.values())   # rows the decodes not yet reached keep; prefill chunks take the rest
         if self.drafter and cfg.spec_k and not self.spec_round:
-            dec = [s for s in running if len(s.tokens) - s.computed == 1 and s.limit - s.nout > 1
-                   and (s.nout or not strict(s))]  # token 0 of a strict request: the prompt's own sample
+            dec = []   # only the sequences whose drafts the budget will verify: a draft costs the drafter's reads, so none is wasted
+            tree = getattr(self.drafter, "needs", {}).get("tree", True)   # a tree holds spec_k nodes at any depth; a chain, what is left of the limit
+            for j, s in enumerate(decs):
+                k = min(cfg.spec_k, s.limit - s.nout - 1) if not tree else cfg.spec_k if s.limit - s.nout > 1 else 0
+                if not allow[s.sid] or k < 1:
+                    continue
+                if strict(s):   # a strict tree is never cut: it runs whole, taking the rows of the last decodes, or waits
+                    last = [d for d in reversed(decs[j + 1:]) if allow[d.sid]]
+                    if left + len(last) < k:
+                        left, allow[s.sid], hold = left + 1, 0, hold - 1
+                        continue
+                    while left < k:
+                        allow[last.pop(0).sid] = 0
+                        left, hold = left + 1, hold - 1
+                allow[s.sid] += (e := min(left, k))
+                left, hold = left - e, hold + e
+                if e:
+                    dec.append(s)
             if dec:
                 trees = {}
                 for s, t in zip(dec, self.drafter.propose(dec, cfg.spec_k)):
@@ -179,35 +229,48 @@ class Scheduler:
                         self.invalid += 1
                         continue
                     trees[s.sid] = t.fit(cfg.spec_k, s.limit - s.nout - 1)
-        snaps, cap = bool(kv.snaps or kv.bsnaps), cfg.long_prefill_token_threshold
+        snaps, cap = bool(kv.snaps), cfg.long_prefill_token_threshold
         i, empty, spec_round = 0, _EMPTY_TREE, self.spec_round and len(running) not in (cfg.spec_off or ())
         reserve = kv.reserve
         while i < len(running) and budget > 0:
             s = running[i]
             rem = len(s.tokens) - s.computed
-            need = chunk(s, rem, snaps, self.vocab, cap) if rem > 1 else rem
+            if mode == "d" and not (rem == 1 and s.nout):
+                i += 1
+                continue
+            if rem == 1 and s.nout:
+                a = allow.pop(s.sid, 0)
+                hold -= a
+                lim = min(a, budget)
+            else:
+                lim = budget - hold
+            if lim < 1:
+                i += 1
+                continue
+            need = self._align(s, chunk(s, rem, snaps, self.vocab, cap)) if rem > 1 else rem
             t = trees.get(s.sid, empty) if trees else empty
             nt = len(t.tokens)
             n = need + nt
-            if n > budget:
+            if n > lim:
                 if nt:
                     if strict(s):
                         i += 1
                         continue
-                    t = t.cut(budget - need)
+                    t = t.cut(lim - need)
                     nt = len(t.tokens)
-                n = budget
-            spec = spec_round and rem == 1 and s.computed + self.spec_width <= cfg.max_model_len
+                n = lim
+            spec = spec_round and rem == 1 and s.computed + self.spec_width <= cfg.max_model_len and not plain(s)
             res_n = self.spec_width if spec else n
             while (pairs := reserve(s, s.computed + res_n)) is None:
                 if nt and not strict(s):
-                    t, nt, n = empty, 0, need if need < budget else budget
+                    t, nt, n = empty, 0, need if need < lim else lim
                     res_n = n
                     continue
                 if spec:
                     spec, res_n = False, n
                     continue
                 victim = running[-1]
+                hold -= allow.pop(victim.sid, 0)
                 self._preempt(victim)
                 preempted = True
                 if victim is s:
@@ -218,8 +281,14 @@ class Scheduler:
                 copies += pairs
             items.append(Item(s, n, t, spec))
             budget -= n
+            prows += 0 if rem == 1 and s.nout else n
             i += 1
-        if preempted or not self.waiting:
+            if mode == "p":
+                budget = 0
+        if preempted:
+            return items, copies
+        if not self.waiting or mode == "d":
+            self.debt = pdemand and not prows
             return items, copies
         seen = set()
         for s in self._order():
@@ -236,8 +305,9 @@ class Scheduler:
                 if lead * kv.bs >= 32:
                     continue
             kv.attach(s)
+            s.pbase = s.computed
             need = len(s.tokens) - s.computed
-            n = min(chunk(s, need, snaps, self.vocab, cap) if need > 1 else need, budget)
+            n = min(self._align(s, chunk(s, need, snaps, self.vocab, cap)) if need > 1 else need, budget)
             if need == 1 and strict(s) and s.nout:
                 n = 0  # the anchor alone: next step's decode carries its drafts
             pairs = reserve(s, s.computed + n)
@@ -254,4 +324,8 @@ class Scheduler:
             if n:
                 items.append(Item(s, n, empty))
             budget -= n
+            prows += n
+            if mode == "p" and n:
+                break
+        self.debt = pdemand and not prows
         return items, copies

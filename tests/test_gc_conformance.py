@@ -606,8 +606,8 @@ def test_unsatisfiable_numerics_request_names_the_missing_capability(tmp_path, k
     pack, w, _ = toy_pack(str(tmp_path), key, mocklib)
     with pytest.raises(Exception, match="kv=fp8.*the pack has"):
         GcBackend(pack, w, sku="mock", trusted=(key.kid,), kv="fp8")
-    with pytest.raises(Exception, match="numerics=exact"):
-        GcBackend(pack, w, sku="mock", trusted=(key.kid,), numerics="exact", B=8)
+    with pytest.raises(Exception, match="numerics=reference"):
+        GcBackend(pack, w, sku="mock", trusted=(key.kid,), numerics="reference", B=8)
 
 
 @pytest.mark.skipif(bool(REAL), reason="the mock's flag")
@@ -693,12 +693,13 @@ def test_unified_pack_numerics_branching_ar_and_spec(tmp_path, key, mocklib):
 
     pack, w, dw = toy_pack(str(tmp_path), key, mocklib, spec=True, alt=True, mutate=add_tiers)
     aw = os.path.join(str(tmp_path), "alt.gguf")
-    for num, want_c in (("invariant", "K1"), ("tolerance", "K1_fast")):
+    # a pair's pick follows pack check's measured cells, else the manifest order (here K1 first: a greedy request drafts on it at tolerance)
+    for num, want_c, want_sp in (("invariant", "K1", "K1"), ("tolerance", "K1_fast", "K1")):
         be_ar = GcBackend(pack, w, B=1, sku="mock", numerics=num, trusted=(key.kid,))
         be_sp = GcBackend(pack, w, B=1, sku="mock", numerics=num, drafter_weights=dw, trusted=(key.kid,))
         try:
             assert be_ar.bucket["contract"] == want_c, f"AR {num}: {be_ar.bucket['contract']} != {want_c}"
-            assert be_sp.spec and be_sp.bucket["contract"] == want_c, f"Spec {num}: {be_sp.bucket['contract']} != {want_c}"
+            assert be_sp.spec and be_sp.bucket["contract"] == want_sp, f"Spec {num}: {be_sp.bucket['contract']} != {want_sp}"
         finally:
             be_ar.close()
             be_sp.close()
@@ -707,13 +708,13 @@ def test_unified_pack_numerics_branching_ar_and_spec(tmp_path, key, mocklib):
         assert be_alt.bucket["variant"] == "alt"
     finally:
         be_alt.close()
-    # Direct spec_pairs unit check: invariant filters out tolerance; tolerance ranks tolerance first
+    # Direct spec_pairs unit check: invariant filters out tolerance; tolerance accepts both, in manifest order
     st = P.stage(pack, trusted=(key.kid,))
     try:
         m_v = P.for_variant(st.manifest, "q4", "d")
         inv_pairs = P.spec_pairs(m_v, sku="mock", want=P.wanted("invariant", single=True))
         tol_pairs = P.spec_pairs(m_v, sku="mock", want=P.wanted("tolerance", single=True))
         assert [t["contract"] for t, *_ in inv_pairs] == ["K1"]
-        assert [t["contract"] for t, *_ in tol_pairs] == ["K1_fast", "K1"]
+        assert [t["contract"] for t, *_ in tol_pairs] == ["K1", "K1_fast"]
     finally:
         st.close()

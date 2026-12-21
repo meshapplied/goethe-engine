@@ -13,7 +13,8 @@ import struct
 
 import numpy as np
 
-from . import pack as P
+from . import numerics_kw as NK, pack as P
+from .errors import DeviceFault
 
 CHUNK_TEXT, CHUNK_AUDIO = 0, 1
 E_CAPACITY = -7
@@ -67,7 +68,7 @@ class GcMedia:
     """The media encode bucket of a pack: its library opened on the variant's weight files in model.weights order (gcm_open: the
     media projector, then the text model)."""
 
-    def __init__(self, pack, weights, *, device=-1, sku=None, trusted=None, store=None, numerics="invariant", price=None, allow_broken=False, **_):
+    def __init__(self, pack, weights, *, device=-1, sku=None, trusted=None, store=None, numerics=NK.DEFAULT, price=None, allow_broken=False, **_):
         self.h = self.stage = None
         self.stage = P.stage(pack, trusted=trusted, defer=True, store=store)
         try:
@@ -111,7 +112,10 @@ class GcMedia:
 
     def _ck(self, rc):
         if rc < 0:
-            raise RuntimeError(f"gcm call failed ({rc}): {(self.L.gcm_last_error(self.h) or b'').decode()}")
+            why = (self.L.gcm_last_error(self.h) or b'').decode()
+            if rc == -4 and "out of memory" not in why:   # GCM_E_DEVICE: a CUDA fault may be sticky, the handle is not trusted again
+                raise DeviceFault(f"gcm call failed ({rc}): {why}")
+            raise RuntimeError(f"gcm call failed ({rc}): {why}")
 
     def tokenize(self, prompt):
         """[(kind, ids or None)]: the text chunks' ids and a placeholder per media item, in prompt order."""

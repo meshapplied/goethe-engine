@@ -88,3 +88,11 @@ def test_selector_takes_the_platform_arch_rule(fake, tmp_path, key, mocklib):
     assert P.select(P.restrict(m), dev=cuda_dev, B=2)["requires"]["arch"] == "sm_120a"
     with pytest.raises(P.PackError, match="driver CUDA 12.0"):
         P.select(P.restrict(m), dev=dict(cuda_dev, cuda="12.0"), B=2)
+
+
+def test_dp_mesh_opens_one_backend_per_device(fake, tmp_path, key, mocklib):
+    pack, w, _ = fake_pack(tmp_path, key, mocklib)
+    bs = R.open_replicas(pack, w, R.Mesh((0, 1, 2), {"dp": 3}), trusted=(key.kid,))   # past max_devices 2: replicas are one device each
+    assert [b.mesh.devices for b in bs] == [(0,), (1,), (2,)] and all(b.bucket["id"].endswith(".fake") for b in bs)
+    with pytest.raises(NotImplementedError, match="only the dp axis"):
+        R.open_replicas(pack, w, R.Mesh((0, 1), {"tp": 2}), trusted=(key.kid,))

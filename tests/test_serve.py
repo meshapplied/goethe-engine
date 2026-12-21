@@ -1,4 +1,5 @@
 """goethe-engine serve on the CPU reference model: routes, SSE, auth, errors, concurrent batching."""
+import hashlib
 import json
 import re
 import threading
@@ -1013,3 +1014,211 @@ def test_long_prefill_token_threshold_cli_wiring_and_validation(monkeypatch):
     with pytest.raises(SystemExit, match="^goethe-engine: REFUSED: --long-prefill-token-threshold 4096 exceeds"):
         serve.main(["--pack", "p", "--weights", "w", "--long-prefill-token-threshold", "4096"])
     assert not got, "refused before the pack opens"
+
+
+def test_every_completion_carries_one_stable_receipt(srv):
+    base, s = srv
+    r = s.receipt
+    assert r["pack"] is None and r["tier"] == "reference" and r["check"] is None and r["signer"] is None and r["det"] is None
+    chat = dict(messages=[{"role": "user", "content": "hi"}], max_tokens=3, temperature=0)
+    a, b = call(base, "/v1/chat/completions", chat)[1], call(base, "/v1/chat/completions", chat)[1]
+    assert a["x_goethe_receipt"] == b["x_goethe_receipt"] == r and a["system_fingerprint"] == b["system_fingerprint"] == "fp_" + r["id"][5:]
+    assert call(base, "/v1/completions", dict(prompt="a", max_tokens=2))[1]["x_goethe_receipt"] == r
+    ch = sse(base, "/v1/chat/completions", chat)
+    assert {c["system_fingerprint"] for c in ch} == {a["system_fingerprint"]} and ch[-1]["x_goethe_receipt"] == r
+    assert call(base, "/v1/receipts/" + r["id"]) == (200, r) and call(base, "/v1/receipts/rcpt_x")[0] == 404
+
+
+def test_a_pack_receipt_names_what_the_open_knows_and_nothing_else(tmp_path):
+    from types import SimpleNamespace as N
+    st, b = N(manifest_sha256="ab" * 32, keyid="k1"), dict(prefill_invariant=True, determinism="batch_invariant", requires=dict(arch="sm_90"))
+    be = N(stage=st, bucket=b, record=lambda p: {})
+    r = serve.make_receipt(be, N(numerics="invariant", pack=str(tmp_path / "p.gcpack")))
+    assert (r["pack"], r["signer"], r["tier"], r["det"], r["arch"], r["check"]) == ("ab" * 32, "k1", "invariant", "invariant", "sm_90", None)
+    (tmp_path / "p.gcpack.check.json").write_bytes(b"{}")
+    be.record = lambda p: {"pairs": 1}
+    assert serve.make_receipt(be, N(numerics="tolerance", pack=str(tmp_path / "p.gcpack")))["check"] == hashlib.sha256(b"{}").hexdigest()
+
+
+def test_a_device_fault_fails_every_pending_request_once_and_turns_health_503():
+    """A sticky device fault (DeviceFault from the backend) stops the engine loop: each pending request gets one error, /health is 503
+    and a later request is refused with 503 instead of queueing on a dead engine, so a supervisor restarts the process."""
+    from conftest import FakeBackend
+    from goethe_engine import Config, Engine, SamplingParams as P
+    from goethe_engine.errors import DeviceFault
+
+    class Faulty(FakeBackend):
+        def step(self, work):
+            raise DeviceFault("gc call failed (-4): an illegal memory access was encountered")
+
+    s = serve.Server(Engine(Faulty(), Config(max_num_seqs=4)), None, "m", 64)
+    qs = [s.submit([1, 2, 3], P(max_tokens=2))[1] for _ in range(3)]   # all three wait before the loop starts and faults
+    s.thread.start()
+    assert [q.get(timeout=5) for q in qs] == [None] * 3 and all(q.empty() for q in qs)
+    assert "illegal memory access" in s.dead and not s.thread.is_alive()
+    with pytest.raises(serve.ApiError) as e:
+        s.submit([1, 2, 3], P(max_tokens=2))
+    assert e.value.status == 503
+
+
+def test_defaults_bound_the_queue_and_idle_sockets(monkeypatch):
+    """Without flags (goethe passes none) a burst beyond running + 4 x running waiting gets 429, and a connection that sends nothing
+    is closed after Handler.timeout instead of holding a thread forever."""
+    import socket
+    from conftest import FakeBackend
+    from goethe_engine import Config, Engine, SamplingParams as P
+    s = serve.Server(Engine(FakeBackend(), Config(max_num_seqs=2)), None, "m", 64)   # loop not started: nothing drains
+    for _ in range(2 + 4 * 2):
+        s.submit([1, 2, 3], P(max_tokens=2))
+    with pytest.raises(serve.ApiError) as e:
+        s.submit([1, 2, 3], P(max_tokens=2))
+    assert e.value.status == 429 and e.value.code == "server_overloaded"
+    monkeypatch.setattr(serve.Handler, "timeout", 0.3)
+    httpd, s2 = serve.make_server(serve.parser().parse_args(["--ref", "--port", "0", "--context-length", "64"]))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        c = socket.create_connection(("127.0.0.1", httpd.server_address[1]), timeout=5)
+        t = time.monotonic()
+        assert c.recv(1) == b"" and time.monotonic() - t < 3   # the server hung up on the silent client
+        c.close()
+    finally:
+        httpd.shutdown()
+        s2.stop = True
+
+
+def test_sigterm_drains_the_request_in_flight_then_exits(tmp_path):
+    """SIGTERM stops accepting, lets a started stream finish to [DONE] and a queued request get its answer, then the process exits 0."""
+    import os
+    import signal
+    import subprocess
+    import sys
+    script = tmp_path / "slow.py"
+    script.write_text("import sys, time\nfrom goethe_engine import serve\nmake = serve.make_server\n"
+                      "def slow(args):\n    httpd, s = make(args)\n    st = s.engine.step\n"
+                      "    s.engine.step = lambda: (time.sleep(0.05), st())[1]\n    return httpd, s\n"
+                      "serve.make_server = slow\nserve.main(sys.argv[1:])\n")
+    p = subprocess.Popen([sys.executable, str(script), "--ref", "--port", "0", "--context-length", "128", "--max-running-requests", "1"],
+                         stderr=subprocess.PIPE, text=True,
+                         env=dict(os.environ, PYTHONPATH=os.path.dirname(os.path.dirname(serve.__file__))))
+    try:
+        port = int(re.search(r":(\d+)$", p.stderr.readline().strip()).group(1))
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/completions", headers={"Content-Type": "application/json"},
+                                     data=json.dumps(dict(prompt="hi", max_tokens=40, temperature=0, stream=True)).encode())
+        r = urllib.request.urlopen(req, timeout=30)
+        assert r.readline().startswith(b"data: ")
+        queued = []   # waits over a second for the one lane: no token is no reason to fail it while draining
+        t = threading.Thread(target=lambda: queued.append(call(f"http://127.0.0.1:{port}", "/v1/completions",
+                                                               dict(prompt="hi", max_tokens=2, temperature=0), key=None)))
+        t.start()
+        time.sleep(0.3)
+        p.send_signal(signal.SIGTERM)
+        rest = r.read().decode()
+        assert rest.rstrip().endswith("data: [DONE]") and '"finish_reason": "length"' in rest
+        t.join(20)
+        assert queued and queued[0][0] == 200, queued
+        assert p.wait(timeout=20) == 0
+    finally:
+        p.kill()
+        p.wait()
+
+
+def test_a_device_fault_outside_the_loop_turns_health_503():
+    """An embedding or media device fault happens on a handler thread: Server.fault marks the server dead like the engine loop does."""
+    from goethe_engine.errors import DeviceFault
+
+    class Dummy:
+        cfg = None
+    s = serve.Server(Dummy(), None, "m", 64)
+    s.fault(DeviceFault("gc call failed (-4): an illegal memory access was encountered"))
+    assert "illegal memory access" in s.dead
+    with pytest.raises(serve.ApiError) as e:
+        s.submit([1, 2, 3], None)
+    assert e.value.status == 503
+
+
+def test_a_stalled_stream_write_cancels_the_request(monkeypatch):
+    """A client that stops reading makes the write block past Handler.timeout: the request is cancelled, not left running to max_tokens."""
+    import inspect
+    src = inspect.getsource(serve.Handler._complete)
+    assert "except (BrokenPipeError, ConnectionResetError, TimeoutError):" in src and "s.cancel(rid)" in src
+
+
+def test_every_answer_echoes_a_request_id_and_logs_one_access_line(srv, capfd):
+    """X-Request-Id is echoed (a client's, if it is a safe token; else a generated one) on answers and errors, and each request leaves one
+    access line: method, path without its query, status, tokens, ms, id."""
+    base, _ = srv
+    capfd.readouterr()
+
+    def get(path, rid=None, body=None):
+        h = {"Authorization": "Bearer k", **({"X-Request-Id": rid} if rid else {})}
+        req = urllib.request.Request(base + path, data=None if body is None else json.dumps(body).encode(), headers=h)
+        try:
+            r = urllib.request.urlopen(req, timeout=60)
+        except urllib.error.HTTPError as e:
+            r = e
+        r.read()
+        return r.status, r.headers["X-Request-Id"]
+    assert get("/health", "abc-123") == (200, "abc-123")
+    st, rid = get("/health", "bad id\x7f" * 40)
+    assert st == 200 and re.fullmatch(r"[0-9a-f]{32}", rid)
+    assert get("/nope?k=v", "e1") == (404, "e1")
+    assert get("/v1/completions", "c1", dict(prompt="hello", max_tokens=4, temperature=0)) == (200, "c1")
+    time.sleep(0.1)
+    lines = [ln for ln in capfd.readouterr().err.splitlines() if ln.startswith("access ")]
+    assert [ln.split(" id=")[1] for ln in lines] == ["abc-123", lines[1].split(" id=")[1], "e1", "c1"], lines
+    assert re.fullmatch(r"access GET /nope status=404 tokens=- ms=\d+ id=e1", lines[2]), lines[2]
+    assert re.fullmatch(r"access POST /v1/completions status=200 tokens=4 ms=\d+ id=c1", lines[3]), lines[3]
+
+
+def test_metrics_carry_the_spec_acceptance_and_step_time_gauges():
+    """After device rounds: spec_acceptance (accepted per drafted, recent) and step_seconds are in the engine's metrics, in /metrics as gauges,
+    and a replica set averages them instead of adding them."""
+    from conftest import FakeSpec
+    from goethe_engine import Config, Engine, SamplingParams as P
+    from goethe_engine.replicas import ReplicaSet
+    e = Engine(FakeSpec(), Config(max_num_seqs=1, prefix_cache=False, max_model_len=150))
+    assert "spec_acceptance" not in e.metrics() and "step_seconds" not in e.metrics()
+    e.generate([([1, 2, 3], P(max_tokens=12))])
+    m = e.metrics()
+    assert 0 <= m["spec_acceptance"] <= 1 and m["spec_acceptance"] == m["spec_accepted"] / m["spec_drafted"] and m["step_seconds"] > 0
+    text = serve.Server(e, None, "m", 64).metrics_text()
+    assert "# TYPE goethe_engine_spec_acceptance gauge" in text and "# TYPE goethe_engine_step_seconds gauge" in text
+    two = Engine(FakeSpec(), Config(max_num_seqs=1, prefix_cache=False, max_model_len=150))
+    two.generate([([1, 2, 3], P(max_tokens=12))])
+    r = ReplicaSet.__new__(ReplicaSet)
+    r.engines = [e, two]
+    assert r.metrics()["spec_acceptance"] == pytest.approx((e.metrics()["spec_acceptance"] + two.metrics()["spec_acceptance"]) / 2)
+    assert r.metrics()["steps"] == e.metrics()["steps"] + two.metrics()["steps"]
+
+
+def test_the_watchdog_kills_an_engine_that_holds_work_without_finishing_a_step(monkeypatch):
+    """A hung device never raises: with work pending and no step finished for the stall time the server is dead (/health 503, waiting requests
+    fail), the stall time is 100 x the bucket's priced step above a floor, and idle time never counts."""
+    from conftest import FakeBackend
+    from goethe_engine import Config, Engine, SamplingParams as P
+    monkeypatch.setattr(serve, "STALL_FLOOR_S", 0.3)
+    release = threading.Event()
+
+    class Hung(FakeBackend):
+        bucket = dict(step_us=1000.0)
+
+        def step(self, work):
+            release.wait(10)
+            return super().step(work)
+    s = serve.Server(Engine(Hung(), Config(max_num_seqs=2)), None, "m", 64)
+    assert s.stall_s(s.engine) == 0.3
+    s.engine.backend.bucket = dict(step_us=5e6)
+    assert s.stall_s(s.engine) == pytest.approx(500)   # priced: a 5 s step may take 500 s
+    s.engine.backend.bucket = dict(step_us=1000.0)
+    s.thread.start()
+    w = threading.Thread(target=s._watch, args=(0.05,), daemon=True)
+    w.start()
+    time.sleep(0.8)                                    # idle for longer than the stall time: alive
+    assert s.dead is None
+    q = s.submit([1, 2, 3], P(max_tokens=2))[1]
+    assert q.get(timeout=5) is None and "stalled" in s.dead
+    with pytest.raises(serve.ApiError) as e:
+        s.submit([1, 2, 3], P(max_tokens=2))
+    assert e.value.status == 503
+    release.set()
+    s.stop = True

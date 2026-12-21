@@ -244,6 +244,12 @@ def invariant_over(b):
                            ("chained_rounds", sc.get("round_step") is True)) if on and c]
 
 
+def prefill_invariant(b):
+    """True when target bucket b declares prefill_invariant (a sequence's KV bytes after prefill do not depend on the rows beside it in the step) at
+    a determinism other than tolerance; absent or false: the engine runs its prefill chunks on the canonical aligned, isolated schedule."""
+    return b.get("prefill_invariant") is True and b.get("determinism") != "tolerance"
+
+
 def day_one(b, pv6=False):
     """The fields a bucket declares from minor 5 (3.5, 4.5), each written by the builder (absent is never read as supported): platform and mesh; on a target
     bucket every spec_caps key, invariant_over (its known values exactly invariant_over(b): a narrower coverage is a later minor),
@@ -262,6 +268,7 @@ def day_one(b, pv6=False):
     inv, want = b.get("invariant_over"), invariant_over(b)
     need(_strs(inv) and len(set(inv)) == len(inv) and sorted(x for x in inv if x in INVARIANT_OVER) == sorted(want),
          f"{w} invariant_over {inv!r} must be {want}: what its determinism covers as this engine runs it")
+    need(isinstance(b.get("prefill_invariant", False), bool), f"{w} prefill_invariant is a boolean (optional, absent = false)")
     need("bounds" in (b.get("io") or {}), f"{w} io.bounds is required ({{}}: only the parameter schema's ranges)")
     need(pv6 or "kv_groups" in b, f"{w} kv_groups is required ([] for a bucket without KV)")
 
@@ -928,13 +935,12 @@ def select(m, *, sku=None, dev=None, contract=None, B=1, ctx=None, role="target"
         sku = pick_sku(m, dev, sku)
     need(sku is not None, "no SKU: pass a device or a SKU")
     ok = want or (lambda b: contract is not None or b.get("determinism") != "tolerance")   # tolerance buckets only when asked for
-    # opaque labels: the pack lists its preference order; the first one with a bucket that satisfies the request (a tolerance
-    # request: a contract with tolerance buckets first; kv=auto: f16 over fp8 or fp4 when both exist)
-    pre, pre_kv = getattr(ok, "prefer", None), getattr(ok, "prefer_kv", None)
-    order = sorted(m["contracts"], key=lambda x: (
-        not any(b["contract"] == x and ok(b) and pre and b.get("determinism") == pre for b in m["buckets"]),
-        not any(b["contract"] == x and ok(b) and pre_kv and b.get("kv") == pre_kv for b in m["buckets"]),
-    ))
+    # opaque labels: kv=auto: f16 over fp8 or fp4 when both exist; then the contract whose satisfying bucket has the least priced step
+    # (step_us; unpriced last), else the pack's listed order
+    pre_kv = getattr(ok, "prefer_kv", None)
+    us = lambda x: min((b.get("step_us", float("inf")) for b in m["buckets"] if b["contract"] == x and b["sku"] == sku and b["role"] == role
+                        and ok(b) and not b.get("variant_of") and b["ncol"] >= B), default=float("inf"))
+    order = sorted(m["contracts"], key=lambda x: (not any(b["contract"] == x and ok(b) and pre_kv and b.get("kv") == pre_kv for b in m["buckets"]), us(x)))
     c = contract or next((x for x in order if any(b["contract"] == x and ok(b) for b in m["buckets"])), None) \
         or next((x for x in m["contracts"] if any(b["contract"] == x and ok(b) for b in m["buckets"])), None)
     skip = {b["id"]: usable(m, b) for b in m["buckets"] if usable(m, b)}
@@ -946,8 +952,6 @@ def select(m, *, sku=None, dev=None, contract=None, B=1, ctx=None, role="target"
     need(cand, f"no {role} bucket for sku {sku}, contract {c}, B {B}, ctx {ctx} (skipped, unknown to this loader: "
          f"{skip or 'none'}; have "
          f"{sorted((b['sku'], b['contract'], b['ncol'], b['maxctx']) for b in m['buckets'] if b['role'] == role)})")
-    if pre:
-        cand = [b for b in cand if b.get("determinism") == pre] or cand
     if pre_kv:
         cand = [b for b in cand if b.get("kv") == pre_kv] or cand
     top = max(rev(b) for b in cand)       # the newest revision of the contract present
@@ -971,9 +975,7 @@ def single_stream(m, *, sku=None, dev=None, contract=None, ctx=None, want=None):
             cs.append(select(m, sku=sku, dev=dev, contract=c, B=1, ctx=ctx, want=want))
         except PackError:
             continue
-    pre, pre_kv = getattr(want, "prefer", None), getattr(want, "prefer_kv", None)
-    if pre:
-        cs = [b for b in cs if b.get("determinism") == pre] or cs
+    pre_kv = getattr(want, "prefer_kv", None)
     if pre_kv:
         cs = [b for b in cs if b.get("kv") == pre_kv] or cs
     priced = [b for b in cs if "step_us" in b]
@@ -995,23 +997,23 @@ def auto_kv(bs, kv):
     return ([b for b in bs if feature(b, "kv") == "f16"] or bs) if kv == "auto" else bs
 
 
-def wanted(numerics="invariant", act="auto", kv="auto", single=False):
-    """The bucket predicate of a request: numerics exact | deterministic (batch_invariant; exact also serves a handle of one
-    sequence, which has no batch to depend on) | fast (tolerance buckets preferred by select, else deterministic), act auto
-    (a16 where a bucket has it: the pack's contract order) | a8 | a16 (exact buckets carry no act), kv auto (f16 when present,
-    else the pack's fp8 or fp4_e4m3_b16) | f16 | fp8 | fp4_e4m3_b16."""
+def wanted(numerics=NK.DEFAULT, act="auto", kv="auto", single=False):
+    """The bucket predicate of a request: numerics tolerance (tolerance, batch_invariant and, for a handle of one sequence, exact buckets:
+    a stricter bucket meets it) | invariant (batch_invariant; exact also serves a handle of one sequence, which has no batch to depend on)
+    | reference (exact), act auto (a16 where a bucket has it: the pack's contract order) | a8 | a16 (exact buckets carry no act), kv auto
+    (f16 when present, else the pack's fp8 or fp4_e4m3_b16) | f16 | fp8 | fp4_e4m3_b16. Which satisfying bucket runs is select's price order."""
     numerics, act = NK.resolve(numerics, act)
-    det = {"exact": {"exact"}, "deterministic": {"batch_invariant"} | ({"exact"} if single else set()),
-           "fast": {"tolerance", "batch_invariant"} | ({"exact"} if single else set())}
-    if numerics not in det or act not in ("auto", "a8", "a16") or kv not in ("auto", *KV_AXIS):
-        raise PackError(f"numerics {numerics!r} act {act!r} kv {kv!r}: numerics reference | invariant | invariant-hp | tolerance, act auto | a8 | "
-                        f"a16, kv auto | {' | '.join(KV_AXIS)}")
-    # an exact bucket that declares batch_invariant (one sequence per graph) also serves a deterministic request
-    f = lambda b: ((feature(b, "determinism") in det[numerics] or (numerics == "deterministic" and feature(b, "determinism") == "exact"
-                                                                   and b.get("batch_invariant") is True))
-                   and (act == "auto" or feature(b, "act") in (None, act))
-                   and (feature(b, "kv") in KV_AXIS if kv == "auto" else feature(b, "kv") == kv))
-    f.prefer = "tolerance" if numerics == "fast" else None
+    if act not in ("auto", "a8", "a16") or kv not in ("auto", *KV_AXIS):
+        raise PackError(f"act {act!r} kv {kv!r}: act auto | a8 | a16, kv auto | {' | '.join(KV_AXIS)}")
+    det = {"reference": {"exact"}, "invariant": {"batch_invariant"}, "tolerance": {"tolerance", "batch_invariant"}}[numerics]
+    one = {"exact"} if single else set()
+
+    def f(b):
+        d = feature(b, "determinism")
+        # an exact bucket that declares batch_invariant (one sequence per graph) also serves an invariant or tolerance request
+        return ((d in det or d in one or (numerics != "reference" and d == "exact" and b.get("batch_invariant") is True))
+                and (act == "auto" or feature(b, "act") in (None, act))
+                and (feature(b, "kv") in KV_AXIS if kv == "auto" else feature(b, "kv") == kv))
     f.prefer_kv = "f16" if kv == "auto" else None
     return f
 
@@ -1045,7 +1047,7 @@ def lanes(b):
 
 def spec_pairs(m, *, sku=None, dev=None, contract=None, ctx=None, want=None):
     """[(target, drafter, policy, name)] of the pack's speculative strategies this loader runs for the device or SKU, contract, ctx
-    and numerics predicate, in preference order (tolerance first when want.prefer == 'tolerance', else manifest order); name = the
+    and numerics predicate, in manifest order; name = the
     entry's optional display label, else the policy kind."""
     ok = want or (lambda b: contract is not None or b.get("determinism") != "tolerance")
     if dev is not None:
@@ -1058,9 +1060,6 @@ def spec_pairs(m, *, sku=None, dev=None, contract=None, ctx=None, want=None):
              and (sku is None or by[s["target"]]["sku"] == sku) and (contract is None or by[s["target"]]["contract"] == contract)
              and (ctx is None or by[s["target"]]["maxctx"] >= ctx)
              and ok(by[s["target"]])]
-    pre = getattr(ok, "prefer", None)
-    if pre:
-        pairs.sort(key=lambda p: p[0].get("determinism") != pre)
     return pairs
 
 
@@ -1144,9 +1143,38 @@ def overhead(m, sku):
     return ((m.get("runtime") or {}).get("overhead") or {}).get(sku, 1024 * MIB)
 
 
-def fit(lad, state_pages, free, pool_blocks=None, margin=1024 * MIB, what="pack", tokens=None, host_free=None):
+STATE_PAGES = 4   # snapshot pages when the operator gives no byte budget (and the pack does not say what a page costs)
+
+
+def _geom(lad, rs):
+    """(slots, slot bytes, block bytes, block rows, maxctx) of ladder lad with resident records rs: the bucket that owns the pool, or a pair's
+    target plus drafter."""
+    roles = [b.get("role") for b in lad]
+    if "drafter" in roles and "target" in roles:
+        ti = max((j for j, r in enumerate(rs) if roles[j] == "target" and r["block"]), default=roles.index("target"))
+        tr, dr = rs[ti], rs[roles.index("drafter")]
+        return tr["slots"], tr["slot"] + dr["slot"], tr["block"] + dr["block"], tr["block_rows"] or dr["block_rows"], lad[ti]["maxctx"]
+    i = max((j for j, r in enumerate(rs) if r["block"]), default=len(rs) - 1)   # the pool's owner: the last paged bucket (a prefill bucket after it pages nothing)
+    top = rs[i]
+    return top["slots"], top["slot"], top["block"], top["block_rows"], lad[i]["maxctx"]
+
+
+def cache_unit(lad):
+    """(slot bytes, block bytes) of ladder lad, the weights of the prefix cache's one ranking; None when the pack declares no resident bytes."""
+    rs = [b.get("resident") for b in lad]
+    return _geom(lad, rs)[1:3] if rs and all(rs) else None
+
+
+def cache_pages(lad, cache_bytes=None):
+    """Snapshot pages that cache_bytes buys on ladder lad: one byte budget for cached prefixes in place of a page count. None: STATE_PAGES. A pack that declares no slot bytes
+    cannot price a budget: no pages."""
+    u = cache_unit(lad)
+    return int(cache_bytes // u[0]) if cache_bytes is not None and u and u[0] else STATE_PAGES if cache_bytes is None else 0
+
+
+def fit(lad, cache_bytes, free, pool_blocks=None, margin=1024 * MIB, what="pack", tokens=None, host_free=None):
     """(pool_blocks or None, resident bytes) for opening the ladder lad on a device with free bytes, keeping margin bytes (overhead(m, sku)):
-    resident = the union of the ladder's device weight parts + fixed regions + slot bytes * (slots + state_pages) + block bytes * pool_blocks,
+    resident = the union of the ladder's device weight parts + fixed regions + slot bytes * (slots + cache_pages(lad, cache_bytes)) + block bytes * pool_blocks,
     from each bucket's manifest `resident` (host-resident state_groups are checked against host_free, never charged to device VRAM).
     pool_blocks None: the largest pool that fits (None when the pack's full pool does, or the pack has no paged KV). tokens: a pool
     pinned in tokens instead (serve --kv-pool-tokens), as the blocks that hold them; refused where the ladder declares no paged KV.
@@ -1158,20 +1186,8 @@ def fit(lad, state_pages, free, pool_blocks=None, margin=1024 * MIB, what="pack"
     need(tokens is None or all(rs), f"{what}: the pack declares no KV block size, so a pool of {tokens} tokens cannot be sized")
     if not all(rs) or (free is None and tokens is None):
         return pool_blocks, None
-    roles = [b.get("role") for b in lad]
-    if "drafter" in roles and "target" in roles:
-        ti = max((j for j, r in enumerate(rs) if roles[j] == "target" and r["block"]), default=roles.index("target"))
-        di = roles.index("drafter")
-        tr, dr = rs[ti], rs[di]
-        slots = tr["slots"]
-        slot_b = tr["slot"] + dr["slot"]
-        blk = tr["block"] + dr["block"]
-        rows = tr["block_rows"] or dr["block_rows"]
-        maxctx = lad[ti]["maxctx"]
-    else:
-        i = max((j for j, r in enumerate(rs) if r["block"]), default=len(rs) - 1)   # the pool's owner: the last paged bucket (a prefill bucket after it pages nothing)
-        top = rs[i]
-        slots, slot_b, blk, rows, maxctx = top["slots"], top["slot"], top["block"], top["block_rows"], lad[i]["maxctx"]
+    slots, slot_b, blk, rows, maxctx = _geom(lad, rs)
+    state_pages = cache_pages(lad, cache_bytes)
     if tokens is not None:
         need(blk and rows, f"{what}: keeps no paged KV pool, so a pool of {tokens} tokens does not apply")
         pool_blocks = -(-tokens // rows)
@@ -1387,7 +1403,7 @@ def check_weights(m, target_files, drafter_files=None):
             raise PackError(f"weights {fs}: not the structure variant {vid} was compiled for: {e}")
 
 
-def branch(m, model_files, *, sku=None, numerics="invariant", act="auto", kv="auto"):
+def branch(m, model_files, *, sku=None, numerics=NK.DEFAULT, act="auto", kv="auto"):
     """The buckets of the branch a model's files choose: its target variant, for sku (the pack's only SKU if none), satisfying the
     numerics request. Returns (variant id, [buckets])."""
     v = pick_variant(m, model_files)
@@ -1411,7 +1427,7 @@ def drafter_in(m, target):
     return out if out and all(os.path.isfile(f) for f in out) else None
 
 
-def drafter_branch(m, sets, taken, skus, *, numerics="invariant", act="auto", kv="auto"):
+def drafter_branch(m, sets, taken, skus, *, numerics=NK.DEFAULT, act="auto", kv="auto"):
     """(drafter files, buckets) of the drafter variant a file set without the target's files (taken) has, for skus; ([], []) when the
     pack has no drafter or the folder holds none. O(sets) header reads."""
     if not any(b["role"] == "drafter" for b in m["buckets"]):
@@ -1552,7 +1568,7 @@ what each variant downloads, its device/host state and resident bytes, and wheth
     ap.add_argument("--partial", action="store_true")
     ap.add_argument("--model-dir")
     ap.add_argument("--sku")
-    ap.add_argument("--numerics", default="invariant", choices=NK.CHOICES)
+    ap.add_argument("--numerics", default=NK.DEFAULT, choices=NK.CHOICES)
     ap.add_argument("--act", default="auto")
     ap.add_argument("--kv", default="auto")
     ap.add_argument("--out", help="build: the pack file to write")

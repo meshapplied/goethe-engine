@@ -582,14 +582,17 @@ def test_numerics_request_selects_by_capability_records():
              buckets=[bk("h2", "Hh", 2, "batch_invariant", "a16"), bk("a2", "Aa", 2, "batch_invariant", "a8"),
                       bk("e1", "Ee", 1, "exact", None, batch=False)])
     pick = lambda B, **kw: P.select(m, sku="s", B=B, want=P.wanted(single=B == 1, **kw))["id"]
-    assert pick(4 - 2) == "h2"                      # default: deterministic, a16 where a bucket has it
+    assert pick(2) == "h2"                          # default tolerance: an invariant bucket meets it, a16 where a bucket has it
     assert pick(2, act="a8") == "a2"
-    assert P.single_stream(m, sku="s", want=P.wanted("exact", single=True))["id"] == "e1"
-    assert P.select(m, sku="s", B=2, want=P.wanted("fast"))["id"] == "h2"   # fast falls back to deterministic
+    assert P.single_stream(m, sku="s", want=P.wanted("reference", single=True))["id"] == "e1"
+    assert P.select(m, sku="s", B=2, want=P.wanted("tolerance"))["id"] == "h2"
     m["contracts"].append("Tt")                   # a tolerance contract, listed last: only a tolerance request reaches it
     m["buckets"].append(bk("t2", "Tt", 2, "tolerance", "a8"))
-    assert P.select(m, sku="s", B=2, want=P.wanted("fast"))["id"] == "t2"
-    assert pick(2) == "h2" and P.select(m, sku="s", B=2)["id"] == "h2"
+    assert P.select(m, sku="s", B=2, want=P.wanted("tolerance"))["id"] == "h2"        # unpriced: the pack's order
+    m["buckets"][-1]["step_us"], m["buckets"][0]["step_us"] = 5.0, 9.0
+    assert P.select(m, sku="s", B=2, want=P.wanted("tolerance"))["id"] == "t2"        # the fastest bucket that meets it
+    assert P.select(m, sku="s", B=2, want=P.wanted("invariant"))["id"] == "h2"        # invariant is opt-in and never the tolerance bucket
+    assert P.select(m, sku="s", B=2)["id"] == "h2"
     only = dict(m, contracts=["Tt"], buckets=[m["buckets"][-1]])
     with pytest.raises(P.PackError):
         P.select(only, sku="s", B=2)               # never implicit, even as the only bucket
@@ -599,11 +602,13 @@ def test_numerics_request_selects_by_capability_records():
     with pytest.raises(P.PackError, match="act"):
         P.wanted(act="a4")
 
-    # single_stream honors want.prefer ("tolerance") even when no bucket has step_us
+    # single_stream: a tolerance request takes the priced-fastest bucket that meets it; unpriced, the pack's order
     m_ss = dict(contracts=["Hh", "Tt"], runtime=dict(kind="gc-c", version=1),
                 buckets=[bk("h1", "Hh", 1, "batch_invariant", "a16", batch=False),
                          bk("t1", "Tt", 1, "tolerance", "a8", batch=False)])
     assert P.single_stream(m_ss, sku="s", want=P.wanted("invariant", single=True))["id"] == "h1"
+    assert P.single_stream(m_ss, sku="s", want=P.wanted("tolerance", single=True))["id"] == "h1"
+    m_ss["buckets"][1]["step_us"], m_ss["buckets"][0]["step_us"] = 3.0, 4.0
     assert P.single_stream(m_ss, sku="s", want=P.wanted("tolerance", single=True))["id"] == "t1"
 
     # kv=auto prefers f16 when both exist and falls back to fp8 on fp8-only packs; explicit kv stays strict
@@ -781,18 +786,15 @@ def test_b1_non_batch_stream_of_the_prefill_contract_takes_the_batch_ladder():
     assert P.with_prefill(m, s, sku="s")["id"] == "h1" and P.prefill(m, s) is None
 
 
-def test_numerics_keywords_resolve_and_old_names_warn(capsys):
-    """keywords map to the existing numerics axis; old names alias with a warning; the default is not the reference tier."""
+def test_numerics_keywords_resolve_and_the_default_is_tolerance():
+    """four keywords; no old aliases (no released goethe passes them); the default is the tolerance tier."""
     from goethe_engine import numerics_kw as NK
-    for kw, want in (("invariant", "deterministic"), ("invariant-hp", "deterministic"), ("reference", "exact"), ("tolerance", "fast")):
-        assert NK.resolve(kw, warn=False)[0] == want
-    assert NK.resolve("invariant-hp") == ("deterministic", "a16") and NK.resolve("invariant-hp", "a8") == ("deterministic", "a8")
-    assert NK.resolve("exact")[0] == "exact" and "deprecated" in capsys.readouterr().err
-    assert NK.resolve(NK.DEFAULT, warn=False)[0] == "deterministic"            # the default is never the reference (E0) tier
-    assert [k for k, v in NK.KEYWORDS.items() if v == "exact"] == ["reference"]
-    with pytest.raises(ValueError):
-        NK.resolve("bogus")
-    assert callable(P.wanted("reference")) and callable(P.wanted("invariant-hp")) and callable(P.wanted("exact"))
+    assert [NK.resolve(k)[0] for k in NK.KEYWORDS] == ["tolerance", "invariant", "invariant", "reference"] and NK.DEFAULT == "tolerance"
+    assert NK.resolve("invariant-hp") == ("invariant", "a16") and NK.resolve("invariant-hp", "a8") == ("invariant", "a8")
+    for bad in ("bogus", "fast", "exact", "deterministic"):
+        with pytest.raises(ValueError):
+            NK.resolve(bad)
+    assert callable(P.wanted("reference")) and callable(P.wanted("invariant-hp")) and callable(P.wanted())
 
 
 def test_manifest_limits_desc_broken_and_name(tmp_path, key, mocklib):

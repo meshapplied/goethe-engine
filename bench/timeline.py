@@ -26,6 +26,7 @@ class Nop:
     """A CPU backend that returns zero logits (or, sampling on the device, token 1 per wanted row) after device_us of sleep (a stand-in
     device): the engine's own cost, alone."""
     caps = {}
+    prefill_invariant = True   # no rows to disturb: the timeline keeps mixed steps
 
     def __init__(self, ctx, vocab=1024, bs=16, seqs=8, device_us=0, device_sample=False):
         self.geometry, self.vocab_size, self.max_len, self.max_seqs = KVGeometry(bs, seqs * (ctx // bs + 2), 1, 1, 1), vocab, ctx, seqs
@@ -127,7 +128,7 @@ def main(argv=None):
     src.add_argument("--pack", help="signed pack (.gcpack, signature in FILE.sig)")
     ap.add_argument("--weights", nargs="+", default=[])
     ap.add_argument("--device", type=int, default=0)
-    ap.add_argument("--numerics", default="invariant")
+    ap.add_argument("--numerics", default="tolerance")
     ap.add_argument("--device-us", type=int, default=0, help="--nop: a stand-in device time per step")
     ap.add_argument("--device-sample", action="store_true", help="--nop: the device samples every row (no logits come back)")
     ap.add_argument("--batch", type=int, default=4, help="requests, all admitted at once")

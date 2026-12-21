@@ -10,11 +10,15 @@ token deltas out to per-request queues. Localhost by default."""
 import argparse
 import base64
 import bisect
+import hashlib
 import hmac
 import json
 import math
 import os
+import platform
 import queue
+import re
+import signal
 import sys
 import threading
 import time
@@ -23,7 +27,8 @@ from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import numerics_kw as NK, pack as P_
-from .errors import EngineError, InvalidParameter, Refused
+from .errors import DeviceFault, EngineError, InvalidParameter, Refused
+from .replicas import ReplicaSet
 from .tokenizer import ByteTokenizer, HFTokenizer, Turn, calls, kinds
 
 MAX_BODY = 8 << 20
@@ -150,7 +155,9 @@ def chat_options(body, tok):
     return kw
 
 
-GAUGES = ("running", "waiting", "kv_blocks_total", "kv_blocks_free", "kv_tree_blocks")   # Engine.metrics' levels; the rest are counts
+GAUGES = ("running", "waiting", "kv_blocks_total", "kv_blocks_free", "kv_tree_blocks", "spec_acceptance", "step_seconds")   # Engine.metrics' levels; the rest are counts
+STALL_FLOOR_S, STALL_STEPS = 30.0, 100   # the watchdog: a step may take STALL_STEPS x its bucket's priced step, never under the floor
+RID = re.compile(r"[\w.:-]{1,128}")        # a client's X-Request-Id we echo; anything else is replaced
 HIST = {"time_to_first_token_seconds": (0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10),   # serve's latencies: histogram bucket bounds
         "inter_token_latency_seconds": (0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1)}
 KIND_WORD = {"decoder": "text", "embedding": "embedding", "encoder-decoder": "speech", "media": "speech"}   # the words customers see
@@ -170,10 +177,12 @@ class Server:
         self.seq2seq = hasattr(engine, "frames")
         self.media = hasattr(engine, "text") and hasattr(engine, "transcribe")      # MediaRunner: a media model (audio into a decoder)
         self.lock, self.glock, self.instruction = threading.Lock(), threading.Lock(), None   # glock: the grammar compiler's build only
-        self.pending, self.wake, self.stop, self.dead = {}, threading.Event(), False, None
+        self.pending, self.wake, self.stop, self.dead, self.active = {}, threading.Event(), False, None, 0   # active: POSTs being answered
         self.created = int(time.time())
+        self.receipt = None
         self.hist = {k: [[0] * (len(b) + 1), 0.0] for k, b in HIST.items()}   # per bucket (the last: above every bound), sum
         self.thread = threading.Thread(target=self._loop, daemon=True, name="engine")
+        self.watchdog = threading.Thread(target=self._watch, daemon=True, name="watchdog")
 
     def _loop(self):
         try:
@@ -187,9 +196,38 @@ class Server:
                     if q is not None:
                         q.put(o)
         except BaseException as e:   # the engine is gone: every waiting request fails, /health turns 503
-            self.dead = f"{type(e).__name__}: {e}"
-            for q in list(self.pending.values()):
-                q.put(None)
+            self._die(f"{type(e).__name__}: {e}")
+
+    def _die(self, why):
+        with self.lock:   # submit checks dead under it: no request joins pending after this snapshot
+            self.dead = self.dead or why
+            qs = list(self.pending.values())
+        for q in qs:
+            q.put(None)
+
+    def stall_s(self, e):
+        """Seconds a decoder engine may hold work without finishing a step: STALL_STEPS x its bucket's priced step_us, at least STALL_FLOOR_S."""
+        us = (getattr(e.backend, "bucket", None) or {}).get("step_us") or 0
+        return max(STALL_FLOOR_S, STALL_STEPS * us / 1e6)
+
+    def _watch(self, tick=1.0):
+        """Liveness: an engine (each replica) with work pending that finished no step for its stall_s is hung (a device that never
+        returns), which a step that raises never shows: dead, so /health is 503 and a supervisor restarts. Idle time does not count."""
+        engines = [e for e in getattr(self.engine, "engines", None) or [self.engine] if hasattr(e, "stepped")]
+        mark = [time.monotonic()] * len(engines)   # the last moment each engine was idle, else its start
+        while not self.stop and not self.dead:
+            time.sleep(tick)
+            now = time.monotonic()
+            for i, e in enumerate(engines):
+                if not e.has_work():
+                    mark[i] = now
+                elif now - max(mark[i], e.stepped) > self.stall_s(e):
+                    self._die(f"stalled: work pending and no step finished for {now - max(mark[i], e.stepped):.0f} s")
+
+    def fault(self, e):
+        """a device fault outside the engine loop (embedding, media): /health turns 503 and new requests are refused, so a supervisor restarts."""
+        with self.lock:
+            self.dead = self.dead or f"{type(e).__name__}: {e}"
 
     def grammar(self):
         """The engine's grammar compiler, built once from the tokenizer (O(vocab)) on the first request that needs one."""
@@ -234,15 +272,16 @@ class Server:
         return "\n".join(out) + "\n"
 
     def _max_inflight(self):
-        if self.max_waiting_requests is None:
-            return None
         cap = getattr(getattr(self.engine, "cfg", None), "max_num_seqs", None) or 1
-        return cap + self.max_waiting_requests
+        cap *= len(getattr(self.engine, "engines", ())) or 1   # data parallel: every replica runs its own lanes
+        return cap + (self.max_waiting_requests or 4 * cap)   # default: 4 waiting per lane, so a burst gets 429s, not an unbounded queue
 
     def submit(self, prompt, params, **kw):
         rid, q, limit = uuid.uuid4().hex, queue.Queue(), self._max_inflight()
         with self.lock:
-            if limit is not None and len(self.pending) >= limit:
+            if self.dead:
+                raise ApiError(503, f"engine stopped: {self.dead}", "server_error", code="device_fault")
+            if len(self.pending) >= limit:
                 raise ApiError(429, "server overloaded: too many waiting requests", "server_error", code="server_overloaded")
             self.pending[rid] = q
         try:
@@ -356,15 +395,39 @@ class Handler(BaseHTTPRequestHandler):
     # token in one segment, so a relay that holds a small segment until the previous one is acknowledged (an ssh tunnel) costs no round
     # trip, and a kept-alive connection no delayed-ACK stall (40 ms per streamed request on loopback, measured).
     wbufsize, disable_nagle_algorithm, hold, srv = 1 << 16, True, False, None
+    timeout = 60   # seconds a socket read or write may block: a silent or stalled client cannot hold a thread forever
 
     def handle(self):
         try:
             super().handle()
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
             pass   # the client went away: between requests on a kept-alive connection, or before the last flush
 
     def log_message(self, *a):
         pass
+
+    def handle_one_request(self):
+        self.command, self.status, self.tokens, self.rid, t0 = None, None, None, None, time.monotonic()
+        try:
+            super().handle_one_request()
+        finally:
+            if self.command:   # one line per request answered or dropped: status - when the client left before one went out
+                print(f"access {self.command} {getattr(self, 'path', '').split('?')[0]} status={self.status or '-'} tokens={'-' if self.tokens is None else self.tokens} "
+                      f"ms={(time.monotonic() - t0) * 1000:.0f} id={self.rid}", file=sys.stderr, flush=True)
+
+    def parse_request(self):
+        ok = super().parse_request()
+        got = self.headers.get("X-Request-Id") if ok else None
+        self.rid = got if got and RID.fullmatch(got) else uuid.uuid4().hex   # echoed on every answer, errors included
+        return ok
+
+    def send_response(self, code, message=None):
+        self.status = code
+        super().send_response(code, message)
+
+    def end_headers(self):
+        self.send_header("X-Request-Id", self.rid or uuid.uuid4().hex)
+        super().end_headers()
 
     # --- plumbing
     def _json(self, status, obj):
@@ -418,9 +481,21 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"object": "list", "data": [dict(id=s.name, object="model", created=s.created,
                                                                     owned_by="goethe-engine", max_model_len=s.ctx,
                                                                     kind=KIND_WORD["embedding" if s.embedding else "media" if s.media else "encoder-decoder" if s.seq2seq else "decoder"])]})
+        if path.startswith("/v1/receipts/") and s.receipt and path[13:] == s.receipt["id"]:
+            return self._json(200, s.receipt)
         self._error(ApiError(404, f"no route {path}", "not_found_error"))
 
     def do_POST(self):
+        with self.srv.lock:
+            self.srv.active += 1
+        try:
+            self._post()
+            self.wfile.flush()   # the answer is out before a draining shutdown counts it done
+        finally:
+            with self.srv.lock:
+                self.srv.active -= 1
+
+    def _post(self):
         path = self.path.split("?")[0]
         try:
             n = int(self.headers.get("Content-Length") or 0)
@@ -449,7 +524,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(body, dict):
                 raise ApiError(400, "body must be an object", code="invalid_request")
             if self.srv.dead:
-                raise ApiError(503, f"engine stopped: {self.srv.dead}", "server_error")
+                raise ApiError(503, f"engine stopped: {self.srv.dead}", "server_error", code="device_fault")
             if self.srv.embedding:
                 return self._embeddings(body)
             if self.srv.seq2seq:
@@ -463,7 +538,10 @@ class Handler(BaseHTTPRequestHandler):
             self._complete(body, path.endswith("chat/completions"))
         except ApiError as e:
             self._error(e)
-        except (BrokenPipeError, ConnectionResetError):
+        except DeviceFault as e:   # embedding / media runners call the device on this thread: the handle is poisoned, stop serving
+            self.srv.fault(e)
+            self._error(ApiError(503, f"engine stopped: {self.srv.dead}", "server_error", code="device_fault"))
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
             pass
 
     # --- embeddings
@@ -488,6 +566,8 @@ class Handler(BaseHTTPRequestHandler):
             res = s.engine.submit(items, norm=r["normalize"] and "dimensions" not in r).get()
         except P_.PackError as e:
             raise ApiError(400, str(e), code=e.code)
+        if isinstance(res, DeviceFault):
+            raise res
         if isinstance(res, BaseException):
             raise ApiError(500, f"{type(res).__name__}: {res}", "server_error")
         if "dimensions" in r:
@@ -498,7 +578,7 @@ class Handler(BaseHTTPRequestHandler):
         for i, r in enumerate(res):
             e = base64.b64encode(r.astype("<f4").tobytes()).decode() if body.get("encoding_format") == "base64" else r.tolist()
             rows.append(dict(object="embedding", index=i, embedding=e))
-        n = sum(len(t) for t in items)
+        n = self.tokens = sum(len(t) for t in items)
         self._json(200, dict(object="list", data=rows, model=s.name, usage=dict(prompt_tokens=n, total_tokens=n)))
 
     # --- transcriptions (media model): OpenAI multipart
@@ -586,7 +666,7 @@ class Handler(BaseHTTPRequestHandler):
                 except queue.Empty:
                     raise ApiError(504, f"request timed out after {s.request_timeout:g}s", "server_error", code="timeout")
                 if o is None:
-                    raise ApiError(503, f"engine stopped: {s.dead}", "server_error")
+                    raise ApiError(503, f"engine stopped: {s.dead}", "server_error", code="device_fault")
                 ids += o.token_ids
                 if o.finished:
                     break
@@ -653,14 +733,14 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     o = q.get(timeout=wait)
                 except queue.Empty:
-                    if s.dead:
+                    if s.dead and not s.thread.is_alive():   # dead with a live loop: draining, this request still finishes
                         o = None
                     elif deadline is not None and time.monotonic() >= deadline:
                         raise ApiError(504, f"request timed out after {s.request_timeout:g}s", "server_error", code="timeout")
                     else:
                         o = False
                 if o is None:
-                    raise ApiError(503, f"engine stopped: {s.dead}", "server_error")
+                    raise ApiError(503, f"engine stopped: {s.dead}", "server_error", code="device_fault")
                 if o is False:
                     if stream and not started:
                         self._sse_start()
@@ -709,6 +789,7 @@ class Handler(BaseHTTPRequestHandler):
                 s.cancel(rid)   # a stop string ended the choices early: free the engine's work
             u = dict(prompt_tokens=len(prompt), completion_tokens=sum(c.ntok for c in chs.values()))
             u["total_tokens"] = u["prompt_tokens"] + u["completion_tokens"]
+            self.tokens = u["completion_tokens"]
             if cached is not None:   # prompt tokens served from the prefix cache; absent when a stop string ended choice 0 before the engine did
                 u["prompt_tokens_details"] = dict(cached_tokens=cached)
             if stream:
@@ -721,7 +802,7 @@ class Handler(BaseHTTPRequestHandler):
                     b["prompt_logprobs"] = [None] + [{str(i): dict(logprob=x, decoded_token=s.tok.decode([i])) for i, x in [(t, lp)] + top}
                                                      for t, (lp, top) in zip(prompt[1:], (plp or [None])[1:])]   # decoded_token}} of it and the top n
                 self._json(200, b)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):   # gone, or stalled past Handler.timeout: free the engine's work
             s.cancel(rid)
             self.close_connection = True
         except ApiError as e:
@@ -881,7 +962,9 @@ class ChatOut:
         self.lp_on = body.get("logprobs") not in (None, False)
 
     def mk(self, ch, **kw):
-        return dict(id=self.cid, object=self.obj, created=int(time.time()), model=self.h.srv.name, choices=ch, **kw)
+        r = self.h.srv.receipt
+        fp = dict(system_fingerprint="fp_" + r["id"][5:]) if r else {}   # fp_<receipt id>: the id the receipt is served under
+        return dict(id=self.cid, object=self.obj, created=int(time.time()), model=self.h.srv.name, choices=ch, **fp, **kw)
 
     def delta(self, i, k, v, c=None):
         lp = {"logprobs": self.lps(c, c.unsent())} if self.lp_on and c else {}
@@ -913,7 +996,7 @@ class ChatOut:
         self.h._sse(self.mk([self.delta(i, k, v, c)]))
 
     def finish(self, i, c):
-        self.h._sse(self.mk([dict(self.delta(i, "content", "", c), finish_reason=c.finish)]))
+        self.h._sse(self.mk([dict(self.delta(i, "content", "", c), finish_reason=c.finish)], x_goethe_receipt=self.h.srv.receipt))
 
     def done(self, u):
         if self.usage_on:
@@ -932,7 +1015,7 @@ class ChatOut:
             msg = dict(role="assistant", content=c.text if c.text or not c.calls else None)
             msg.update({k: v for k, v in (("reasoning_content", c.reasoning), ("tool_calls", c.calls)) if v})
             return dict(index=i, finish_reason=c.finish, message=msg, **lp)
-        return self.mk([final(i, c) for i, c in enumerate(chs)], usage=u)
+        return self.mk([final(i, c) for i, c in enumerate(chs)], usage=u, x_goethe_receipt=self.h.srv.receipt)
 
 
 class MessagesOut:
@@ -1091,6 +1174,25 @@ def decode_audio(data, rate):
     return np.frombuffer(r.stdout, np.float32).copy()
 
 
+TIERS = {"exact": "reference", "batch_invariant": "invariant", "tolerance": "tolerance"}   # buckets[].determinism -> receipt tier
+
+
+def make_receipt(backend, args):
+    """The receipt of this open (computed once, here): what a client needs to re-verify the pack that answers. A field the open does not know is
+    None, never a guess; a backend without a pack (the reference model, a mock) has pack None and tier "reference"."""
+    from . import __version__
+    st, b = getattr(backend, "stage", None), getattr(backend, "bucket", None)
+    r = dict(pack=getattr(st, "manifest_sha256", None), engine=__version__, platform=f"{sys.platform}/{platform.machine()}",
+             arch=((b or {}).get("requires") or {}).get("arch"), tier="reference", det=None, check=None, signer=getattr(st, "keyid", None))
+    if st is not None and b is not None:
+        r["tier"], r["det"] = TIERS.get(b.get("determinism"), b.get("determinism")), args.numerics
+        if getattr(args, "pack", None) and backend.record(args.pack):   # a passing record only: the file's bytes, as pack check wrote them
+            with open(args.pack + ".check.json", "rb") as f:
+                r["check"] = hashlib.sha256(f.read()).hexdigest()
+    r["id"] = "rcpt_" + hashlib.sha256(json.dumps(r, sort_keys=True).encode()).hexdigest()[:24]
+    return r
+
+
 def build(args):
     """(engine, tokenizer, ctx) from the CLI args: a pack backend, or the CPU reference model with --ref."""
     from . import registry
@@ -1131,13 +1233,19 @@ def build(args):
             raise SystemExit("--weights takes the target model (a GGUF file, or a checkpoint directory) and optionally a drafter file (speculative pair)")
         from . import api
         media = registry.pack_type(args.pack) == "media"         # a media model's weights are its projector and its text model
-        mo = api.Model([args.pack] + list(args.overlay or []), args.weights if media else args.weights[0],
-                       drafter=args.weights[1] if len(args.weights) > 1 and not media else None,
-                       device=args.device, store=args.store, B=args.max_running_requests or 8, numerics=args.numerics, act=args.act, index=args.index,
-                       kv=args.kv, pool_tokens=pool, config=dict(max_num_seqs=args.max_running_requests, max_model_len=args.context_length,
-                                                                 max_num_batched_tokens=args.max_num_batched_tokens,
-                                                                 long_prefill_token_threshold=args.long_prefill_token_threshold,
-                                                                 kv_dtype=None if args.kv == "auto" else args.kv))
+        def open_one(device):
+            return api.Model([args.pack] + list(args.overlay or []), args.weights if media else args.weights[0],
+                           drafter=args.weights[1] if len(args.weights) > 1 and not media else None,
+                           device=device, store=args.store, B=args.max_running_requests or 8, numerics=args.numerics, act=args.act, index=args.index,
+                           kv=args.kv, pool_tokens=pool, config=dict(max_num_seqs=args.max_running_requests, max_model_len=args.context_length,
+                                                                     max_num_batched_tokens=args.max_num_batched_tokens,
+                                                                     long_prefill_token_threshold=args.long_prefill_token_threshold,
+                                                                     kv_dtype=None if args.kv == "auto" else args.kv))
+        devs = [args.device] if args.dp == 1 else list(range(args.dp))   # dp: one whole copy per device ordinal 0 .. dp-1
+        mos = [open_one(d) for d in devs]
+        mo = mos[0]
+        if len(mos) > 1 and mo.type != "decoder":
+            raise SystemExit(f"--dp {args.dp}: only decoder packs run data parallel, not {mo.type}")
         if mo.type == "media":                   # the library tokenizes; the text model GGUF carries the template and the pieces
             return mo.runner, None, args.context_length or mo.backend.bucket["maxctx"]
         tdir = args.tokenizer or os.path.dirname(os.path.abspath(args.weights[0]))
@@ -1145,6 +1253,7 @@ def build(args):
             raise SystemExit("no tokenizer: pass --tokenizer DIR (a Hugging Face tokenizer directory)")
         tok = HFTokenizer(tdir)
         if mo.type == "decoder":
+            mo.runner = ReplicaSet([m.runner for m in mos]) if len(mos) > 1 else mo.runner
             mo.runner.eos = set(tok.eos_ids)        # the pack opens (and is verified) before the tokenizer is read
         ctx = mo.cfg.max_model_len if mo.cfg else args.context_length or mo.backend.max_len   # clamped to the handle's limit
         return mo.runner, tok, ctx
@@ -1181,7 +1290,7 @@ def parser():
     ap.add_argument("--context-length", type=int)
     ap.add_argument("--max-running-requests", type=int)
     ap.add_argument("--max-waiting-requests", type=positive, metavar="N",
-                    help="maximum requests waiting beyond running capacity before rejecting with HTTP 429")
+                    help="maximum requests waiting beyond running capacity before rejecting with HTTP 429 (default: 4 x running)")
     ap.add_argument("--request-timeout", type=positive_float, metavar="S",
                     help="per-request wall timeout in seconds before cancelling and returning HTTP 504")
     ap.add_argument("--max-num-batched-tokens", type=positive, help="tokens one engine step runs at most (prefill chunks and decodes; default 2048)")
@@ -1194,9 +1303,9 @@ def parser():
                                                                  "its projector, then its text model)")
     ap.add_argument("--instruction", help="media models: the transcription instruction when the pack's bucket declares none (io.instruction)")
     ap.add_argument("--tokenizer", metavar="DIR", help="Hugging Face tokenizer dir (default: the weights' dir)")
-    ap.add_argument("--numerics", choices=NK.CHOICES, default="invariant",
-                    help="reference: bitwise llama.cpp, one stream; invariant: independent of the batch (invariant-hp: 16-bit "
-                         "activations); tolerance: deterministic until a tolerance bucket exists; old names exact | deterministic warn")
+    ap.add_argument("--numerics", choices=NK.CHOICES, default=NK.DEFAULT,
+                    help="the least a request accepts; the fastest bucket meeting it runs. tolerance (default): KL-bounded, an invariant bucket "
+                         "meets it; invariant: independent of the batch (invariant-hp: 16-bit activations); reference: bitwise llama.cpp, one stream")
     ap.add_argument("--act", choices=("auto", "a8", "a16"), default="auto", help="activation precision of deterministic buckets")
     ap.add_argument("--kv", choices=("auto", *P_.KV_AXIS), default="auto", help="KV cache dtype (auto: f16 when the pack has it, else its fp8 or fp4)")
     ap.add_argument("--kv-pool-tokens", type=int, metavar="N", help="KV pool size in tokens instead of all free device memory (a pack's "
@@ -1207,6 +1316,8 @@ def parser():
     ap.add_argument("--store", metavar="DIR", help="pack 4 blob store directory (default $GOETHE_BLOB_STORE)")
     ap.add_argument("--index", metavar="DIR", help="the signed pack index (index.json, index.sig) whose entry's spec cell chooses a pair or "
                                                    "its target alone where the pack has no pack check record")
+    ap.add_argument("--dp", type=positive, default=1, metavar="N", help="data parallel: N replicas of the pack on devices 0 .. N-1 (decoder packs), "
+                                                                        "routed by cached prefix then load; --device is ignored")
     ap.add_argument("--device", type=int, default=-1, help="device ordinal (default: the current device)")
     return ap
 
@@ -1217,11 +1328,16 @@ def make_server(args):
                max_waiting_requests=getattr(args, "max_waiting_requests", None),
                request_timeout=getattr(args, "request_timeout", None))
     s.instruction = getattr(args, "instruction", None)
+    s.receipt = make_receipt(getattr(eng, "backend", None), args)
     s.thread.start()
+    s.watchdog.start()
     h = type("H", (Handler,), {"srv": s})
     httpd = ThreadingHTTPServer((args.host, args.port), h)
     httpd.daemon_threads = True
     return httpd, s
+
+
+DRAIN_S = 30   # longest a shutdown waits for requests in flight (goethe's supervisor kills after its own grace)
 
 
 def main(argv):
@@ -1231,9 +1347,16 @@ def main(argv):
     except EngineError as e:   # the pack, the device or a flag refuses: one line, never a traceback
         sys.exit(f"goethe-engine: {'pack ' if isinstance(e, Refused) else ''}REFUSED: {e}")
     print(f"goethe-engine serving {s.name} on http://{args.host}:{httpd.server_address[1]}", file=sys.stderr, flush=True)
+    signal.signal(signal.SIGTERM, lambda *a: threading.Thread(target=httpd.shutdown, daemon=True).start())   # shutdown waits for this thread
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
-    finally:
+    finally:   # drain: no new connections, new requests and /health get 503, requests in flight finish (at most DRAIN_S)
+        httpd.server_close()
+        with s.lock:
+            s.dead = s.dead or "shutting down"
+        end = time.monotonic() + DRAIN_S
+        while s.active and time.monotonic() < end:
+            time.sleep(0.05)
         s.stop = True

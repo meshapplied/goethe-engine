@@ -1,27 +1,21 @@
-"""Numerics contract keywords of every command line.
+"""Numerics keywords of every command line: the least a request accepts of a bucket.
 
-invariant     batch-invariant (BI), the shipped default                    -> exact | deterministic | fast axis: deterministic
-invariant-hp  batch-invariant with 16-bit activations (BIH)                -> deterministic, act a16 unless one is asked
-reference     bitwise llama.cpp validation tier (E0), only on request      -> exact
-tolerance     KL-bounded (tolerance buckets) -> fast: tolerance buckets first, else deterministic
-Old spellings exact | deterministic print a deprecation warning."""
-import sys
+tolerance     KL-bounded; any bucket that meets it serves (an invariant or reference bucket does), the fastest one runs  [default]
+invariant     batch-invariant (BI): the same output whatever else is batched, opt-in
+invariant-hp  batch-invariant with 16-bit activations (BIH), opt-in
+reference     bitwise llama.cpp validation tier (E0), opt-in
+The receipt's tier names the bucket that ran, which may be stricter than the request."""
 
-KEYWORDS = {"invariant": "deterministic", "invariant-hp": "deterministic", "reference": "exact", "tolerance": "fast", "fast": "fast"}
-OLD = {"exact": "reference", "deterministic": "invariant"}
-DEFAULT = "invariant"
+KEYWORDS = ("tolerance", "invariant", "invariant-hp", "reference")
+DEFAULT = "tolerance"
 
 
-def resolve(numerics, act="auto", warn=True):
-    """(keyword or old name, act) -> (internal numerics, act): exact | deterministic | fast."""
+def resolve(numerics, act="auto"):
+    """(keyword, act) -> (tier: tolerance | invariant | reference, act); invariant-hp is invariant with a16 unless an act is asked."""
     n = numerics.strip().lower()
-    if n in KEYWORDS:
-        return KEYWORDS[n], ("a16" if n == "invariant-hp" and act == "auto" else act)
-    if n in OLD:
-        if warn:
-            print(f"warning: numerics {n} is deprecated, use {OLD[n]}", file=sys.stderr)
-        return n, act
-    raise ValueError(f"numerics {numerics!r}: one of {' '.join(KEYWORDS)} (old names: {' '.join(OLD)})")
+    if n not in KEYWORDS:
+        raise ValueError(f"numerics {numerics!r}: one of {' '.join(KEYWORDS)}")
+    return ("invariant" if n == "invariant-hp" else n), ("a16" if n == "invariant-hp" and act == "auto" else act)
 
 
-CHOICES = tuple(KEYWORDS) + tuple(OLD)
+CHOICES = KEYWORDS
