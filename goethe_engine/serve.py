@@ -26,7 +26,7 @@ from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import numerics_kw as NK, pack as P_
-from .errors import EngineError, InvalidParameter, Refused
+from .errors import DeviceFault, EngineError, InvalidParameter, Refused
 from .replicas import ReplicaSet
 from .tokenizer import ByteTokenizer, HFTokenizer, Turn, calls, kinds
 
@@ -197,6 +197,11 @@ class Server:
                 qs = list(self.pending.values())
             for q in qs:
                 q.put(None)
+
+    def fault(self, e):
+        """a device fault outside the engine loop (embedding, media): /health turns 503 and new requests are refused, so a supervisor restarts."""
+        with self.lock:
+            self.dead = self.dead or f"{type(e).__name__}: {e}"
 
     def grammar(self):
         """The engine's grammar compiler, built once from the tokenizer (O(vocab)) on the first request that needs one."""
@@ -484,7 +489,10 @@ class Handler(BaseHTTPRequestHandler):
             self._complete(body, path.endswith("chat/completions"))
         except ApiError as e:
             self._error(e)
-        except (BrokenPipeError, ConnectionResetError):
+        except DeviceFault as e:   # embedding / media runners call the device on this thread: the handle is poisoned, stop serving
+            self.srv.fault(e)
+            self._error(ApiError(503, f"engine stopped: {self.srv.dead}", "server_error"))
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
             pass
 
     # --- embeddings
@@ -509,6 +517,8 @@ class Handler(BaseHTTPRequestHandler):
             res = s.engine.submit(items, norm=r["normalize"] and "dimensions" not in r).get()
         except P_.PackError as e:
             raise ApiError(400, str(e), code=e.code)
+        if isinstance(res, DeviceFault):
+            raise res
         if isinstance(res, BaseException):
             raise ApiError(500, f"{type(res).__name__}: {res}", "server_error")
         if "dimensions" in r:
@@ -742,7 +752,7 @@ class Handler(BaseHTTPRequestHandler):
                     b["prompt_logprobs"] = [None] + [{str(i): dict(logprob=x, decoded_token=s.tok.decode([i])) for i, x in [(t, lp)] + top}
                                                      for t, (lp, top) in zip(prompt[1:], (plp or [None])[1:])]   # decoded_token}} of it and the top n
                 self._json(200, b)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):   # gone, or stalled past Handler.timeout: free the engine's work
             s.cancel(rid)
             self.close_connection = True
         except ApiError as e:

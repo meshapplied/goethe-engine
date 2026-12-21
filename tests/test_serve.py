@@ -1120,3 +1120,24 @@ def test_sigterm_drains_the_request_in_flight_then_exits(tmp_path):
     finally:
         p.kill()
         p.wait()
+
+
+def test_a_device_fault_outside_the_loop_turns_health_503():
+    """An embedding or media device fault happens on a handler thread: Server.fault marks the server dead like the engine loop does."""
+    from goethe_engine.errors import DeviceFault
+
+    class Dummy:
+        cfg = None
+    s = serve.Server(Dummy(), None, "m", 64)
+    s.fault(DeviceFault("gc call failed (-4): an illegal memory access was encountered"))
+    assert "illegal memory access" in s.dead
+    with pytest.raises(serve.ApiError) as e:
+        s.submit([1, 2, 3], None)
+    assert e.value.status == 503
+
+
+def test_a_stalled_stream_write_cancels_the_request(monkeypatch):
+    """A client that stops reading makes the write block past Handler.timeout: the request is cancelled, not left running to max_tokens."""
+    import inspect
+    src = inspect.getsource(serve.Handler._complete)
+    assert "except (BrokenPipeError, ConnectionResetError, TimeoutError):" in src and "s.cancel(rid)" in src
