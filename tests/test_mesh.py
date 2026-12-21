@@ -97,21 +97,26 @@ class RankBackend(FakeBackend):
         self.mesh, self.rank, self.blob, self.device = mesh, rank, mesh_blob, mesh.devices[rank]
 
 
+def blob(rank, n):
+    return b"gcmesh 1\ntp %d 2 %s\n" % (rank, b"%0256d" % n)
+
+
 def test_registry_opens_ranks_where_the_pack_declares_the_mesh(fake, tmp_path, key, mocklib, monkeypatch):  # noqa: F811
     ids = []
     monkeypatch.setitem(R.PLATFORMS, "fake", R.Platform(RankBackend, lambda i: dict(FAKE_DEV), lambda i: 1 << 40, lambda: True,
-                                                        max_devices=2, lockstep=True, mesh_id=lambda p, m: ids.append(m) or b"id-%d" % len(ids)))
+                                                        max_devices=2, lockstep=True, mesh_id=lambda p, m: ids.append(m) or "%0256d" % len(ids)))
     pack, w, _ = fake_pack(tmp_path, key, mocklib)
     t = (key.kid,)
     b = R.open_backend(pack, w, mesh=R.Mesh((0, 1), {"tp": 2}), trusted=t)
-    assert isinstance(b, MeshBackend) and [(r.rank, r.blob, r.device) for r in b.ranks] == [(0, b"id-1", 0), (1, b"id-1", 1)]
+    assert isinstance(b, MeshBackend) and [(r.rank, r.blob, r.device) for r in b.ranks] == [(0, blob(0, 1), 0), (1, blob(1, 1), 1)]
     with pytest.raises(PK.PackError, match="no bucket for platform fake, mesh {'ep': 2}"):   # tp is declared, ep is not
         R.open_backend(pack, w, mesh=R.Mesh((0, 1), {"ep": 2}), trusted=t)
-    assert R.open_backend(pack, w, mesh=R.Mesh((0, 1), {"tp": 2}), mesh_blob=b"mine", trusted=t).ranks[1].blob == b"mine"
+    assert R.open_backend(pack, w, mesh=R.Mesh((0, 1), {"tp": 2}), mesh_blob="f" * 256, mesh_algo="Ring", mesh_proto="LL", trusted=t).ranks[1].blob == \
+        b"gcmesh 1\nalgo Ring\nproto LL\ntp 1 2 " + b"f" * 256 + b"\n"
     with pytest.raises(ValueError, match="open_replicas"):
         R.open_backend(pack, w, mesh=R.Mesh((0, 1, 2, 3), {"dp": 2, "tp": 2}), trusted=t)
     g = R.open_replicas(pack, w, R.Mesh((0, 1, 2, 3), {"dp": 2, "tp": 2}), trusted=t)   # dp x tp: one communicator per replica
-    assert [[r.device for r in x.ranks] for x in g] == [[0, 1], [2, 3]] and [x.ranks[0].blob for x in g] == [b"id-2", b"id-3"]
+    assert [[r.device for r in x.ranks] for x in g] == [[0, 1], [2, 3]] and [x.ranks[0].blob for x in g] == [blob(0, 2), blob(0, 3)]
     with pytest.raises(NotImplementedError, match="only the dp axis"):
         R.open_replicas(pack, w, R.Mesh((0, 1), {"pp": 2}), trusted=t)
 
@@ -128,7 +133,7 @@ def test_a_failed_rank_open_closes_the_others(fake, tmp_path, key, mocklib, monk
             self.close = lambda: setattr(self, "closed", True)
 
     monkeypatch.setitem(R.PLATFORMS, "fake", R.Platform(Flaky, lambda i: dict(FAKE_DEV), lambda i: 1 << 40, lambda: True,
-                                                        max_devices=2, lockstep=True, mesh_id=lambda p, m: b"x"))
+                                                        max_devices=2, lockstep=True, mesh_id=lambda p, m: "0" * 256))
     pack, w, _ = fake_pack(tmp_path, key, mocklib)
     with pytest.raises(RuntimeError, match="rank 1 open failed"):
         R.open_backend(pack, w, mesh=R.Mesh((0, 1), {"tp": 2}), trusted=(key.kid,))
@@ -140,3 +145,38 @@ def test_cuda_refuses_what_it_cannot_declare_or_open():
         R.open_backend("x.gcpack", [], mesh=R.Mesh((0, 1), {"tp": 2}), platform="cuda")
     with pytest.raises(NotImplementedError, match="only the dp axis"):
         R.open_replicas("x.gcpack", [], R.Mesh((0, 1), {"pp": 2}), platform="cuda")
+
+
+def test_each_rank_opens_with_its_own_blob(tmp_path, key, mocklib):
+    import ctypes as C
+    from conftest import toy_pack
+    from goethe_engine import mesh as M
+    uid = "ab" * 128
+    pack, w, _ = toy_pack(str(tmp_path), key, mocklib)
+    from goethe_engine.gc_c import GcBackend
+    bs = [GcBackend(pack, w, sku="mock", trusted=(key.kid,), B=2, rank=r, mesh_blob=M.rank_blob("tp", r, 2, uid, "Ring", "Simple")) for r in range(2)]
+    for r, b in enumerate(bs):   # each open loads its own copy of the library: its record is that rank's
+        b.L.gck_mock_mesh_blob.restype = C.c_char_p
+        assert b.L.gck_mock_mesh_count() == 1
+        assert b.L.gck_mock_mesh_blob(0) == f"gcmesh 1\nalgo Ring\nproto Simple\ntp {r} 2 {uid}\n".encode()
+    for b in bs:
+        b.close()
+    solo = GcBackend(pack, w, sku="mock", trusted=(key.kid,), B=2)   # a non-mesh open records nothing
+    assert solo.L.gck_mock_mesh_count() == 0
+    solo.close()
+
+
+def test_rank_blob_is_checked():
+    from goethe_engine import mesh as M
+    assert M.rank_blob("ep", 1, 2, "0" * 256).decode().splitlines() == ["gcmesh 1", "ep 1 2 " + "0" * 256]
+    for bad in (("tp", 2, 2, "0" * 256), ("tp", 0, 2, "0" * 255), ("pp", 0, 2, "0" * 256)):
+        with pytest.raises(ValueError):
+            M.rank_blob(*bad)
+
+
+def test_no_nccl_is_a_typed_refusal(monkeypatch):
+    import ctypes
+    from goethe_engine import mesh as M
+    monkeypatch.setattr(M.C, "CDLL", lambda n: (_ for _ in ()).throw(OSError(n)))
+    with pytest.raises(NotImplementedError, match="NCCL"):
+        M.unique_id()

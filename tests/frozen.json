@@ -80,6 +80,8 @@
    "buckets": [32, 8],
    "device": [28, 4],
    "flags": [4, 4],
+   "mesh": [72, 8],
+   "mesh_len": [80, 4],
    "n_buckets": [40, 4],
    "n_weights": [24, 4],
    "pack_dir": [8, 8],

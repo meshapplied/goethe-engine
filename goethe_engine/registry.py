@@ -18,6 +18,7 @@ import os
 from dataclasses import dataclass, field
 
 from . import pack as P
+from .mesh import unique_id
 
 
 def _gc_c(pack, weights, *, mesh, model_type="decoder", **kw):
@@ -95,7 +96,7 @@ def _media(backend, cfg):
     return MediaRunner(backend, cfg)
 
 
-PLATFORMS = {"cuda": Platform(_gc_c, P.device, P.device_free, _cuda_available, lockstep=True), "rocm": None, "vulkan": None,
+PLATFORMS = {"cuda": Platform(_gc_c, P.device, P.device_free, _cuda_available, lockstep=True, mesh_id=lambda pack, mesh: unique_id()), "rocm": None, "vulkan": None,
              "metal": Platform(_metal, _metal_device, lambda i: None, _metal_available)}  # None: planned
 MODEL_TYPES = {"decoder": _decoder, "encoder-decoder": _seq2seq, "embedding": _embedding, "media": _media}  # model.type -> runner factory (None: planned)
 
@@ -186,11 +187,12 @@ def open_backend(pack, weights, *, mesh=None, platform=None, model_type=None, **
     return PLATFORMS[platform].backend(pack, weights, mesh=mesh, model_type=t, **kw)
 
 
-def _open_mesh(pack, weights, mesh, plat, platform, model_type, *, mesh_blob=None, consensus=False, **kw):
+def _open_mesh(pack, weights, mesh, plat, platform, model_type, *, mesh_blob=None, consensus=False, mesh_algo=None, mesh_proto=None, **kw):
     """A tp / ep group: one rank handle per device (rank = index in mesh.devices), opened together (the ranks' communicator init
-    rendezvous), under a MeshBackend. Refused unless the pack declares a bucket of this mesh. mesh_blob: the communicator id bytes
-    (default: plat.mesh_id(pack, mesh), made once for the group)."""
-    from .mesh import MeshBackend
+    rendezvous), under a MeshBackend. Refused unless the pack declares a bucket of this mesh. mesh_blob: the communicator id, 256 hex
+    digits (default: plat.mesh_id(pack, mesh), made once for the group); each rank opens with its own gcmesh blob built from it.
+    mesh_algo / mesh_proto: NCCL_ALGO / NCCL_PROTO the blob pins (the runtime needs them when the pack's all_reduce is nccl)."""
+    from .mesh import MeshBackend, rank_blob
     m = _manifest(pack)
     if m is None:
         raise P.PackError(f"mesh {mesh.axes}: the pack's manifest is unreadable")
@@ -198,12 +200,16 @@ def _open_mesh(pack, weights, mesh, plat, platform, model_type, *, mesh_blob=Non
     t = model_type or pack_type(pack)
     if t != "decoder":
         raise NotImplementedError(f"mesh {mesh.axes}: only decoder packs run tp / ep lockstep, not {t}")
+    if len(mesh.key) != 1:   # shortcut: one group per blob line is built, a tp x ep mesh needs per-axis ranks and ids; upgrade when a pack declares one
+        raise NotImplementedError(f"mesh {mesh.axes}: the mesh blob is built for one tp or ep axis")
+    axis = next(iter(mesh.key))
     if mesh_blob is None:
         if plat.mesh_id is None:
             raise NotImplementedError(f"mesh {mesh.axes}: platform {platform} has no mesh_id; pass mesh_blob=")
         mesh_blob = plat.mesh_id(pack, mesh)
     with ThreadPoolExecutor(mesh.size) as ex:   # all ranks at once: opening one blocks until its peers join
-        fs = [ex.submit(plat.backend, pack, weights, mesh=mesh, model_type=t, rank=r, mesh_blob=mesh_blob, **kw) for r in range(mesh.size)]
+        fs = [ex.submit(plat.backend, pack, weights, mesh=mesh, model_type=t, rank=r,
+                           mesh_blob=rank_blob(axis, r, mesh.size, mesh_blob if isinstance(mesh_blob, str) else mesh_blob.decode(), mesh_algo, mesh_proto), **kw) for r in range(mesh.size)]
         done, err = [], None
         for f in fs:
             try:

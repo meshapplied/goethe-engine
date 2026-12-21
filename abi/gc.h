@@ -30,7 +30,7 @@ extern "C" {
 #endif
 
 #define GC_ABI_MAJOR 1
-#define GC_ABI_MINOR 7
+#define GC_ABI_MINOR 8
 #define GC_ABI_VERSION ((GC_ABI_MAJOR << 16) | GC_ABI_MINOR)
 
 #if defined(__GNUC__)
@@ -73,6 +73,9 @@ typedef struct gc_open_params {
   const char *spec_policy;      /* GC_OPEN_SPEC: "ar:K" or "kind:k=v,..." (NULL = the pack's) */
   const char *scratch_dir;      /* writable dir for caches (NULL = none) */
   uint32_t state_pages;         /* 1.1: snapshot pages to add to a page pack (see gc_layout.state_pages); 0 = none */
+  const void *mesh;             /* 1.8: this rank's mesh blob ("gcmesh 1" text: algo/proto, "tp RANK RANKS ID"); NULL = not a mesh pack. A
+                                   caller whose size stops before this field (the 1.7 struct) has none */
+  uint32_t mesh_len;            /* 1.8: blob bytes, 1..4096; a pointer without a length, or the reverse, is GC_E_ARG */
 } gc_open_params;
 
 /* Returns the library's ABI version: MAJOR << 16 | MINOR. */
