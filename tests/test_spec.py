@@ -14,7 +14,8 @@ from goethe_engine import Config, Engine, SamplingParams as P
 from goethe_engine import engine as E
 from goethe_engine.ref import DraftLM, EagleHead, MedusaHeads, RefModel, TorchBackend
 from goethe_engine.sampling import dist, sample
-from goethe_engine.spec import ALGOS, NgramDrafter, Tree, TreeDrafter, caps_of, check, compatible, depths, mss, path
+from hostdraft import NgramDrafter, TreeDrafter
+from goethe_engine.spec import ALGOS, Tree, caps_of, check, compatible, depths, mss, path
 
 MEDUSA = [(0,), (1,), (0, 0), (0, 1), (1, 0), (0, 0, 0), (2,), (0, 0, 1)]
 
@@ -312,16 +313,17 @@ def test_capabilities_decide_and_refuse_with_reasons():
     m = RefModel()
     full = caps_of(TorchBackend(RefModel(layers=3), 8, 2, taps=("l_out-0", "l_out-1", "l_out-2", "result_norm")))
     ok = compatible(full, 6)
-    assert {a for a, r in ok.items() if r is None} == set(ALGOS) - {"dflash", "ar-device", "mtp-device"}
-    assert "roll back" in check(dict(full, recurrent="step"), ALGOS["ar"], 6)
-    assert "device round" in ok["dflash"]
+    assert set(ALGOS) == {"dflash", "ar-device"} and "device round" in ok["dflash"] and "device round" in ok["ar-device"]
+    ar, tree = dict(tree=False, taps=()), dict(tree=True, taps=("result_norm",))   # a host chain drafter's needs, a host tree drafter's
+    assert check(full, ar, 6) is None and check(full, tree, 6) is None
+    assert "roll back" in check(dict(full, recurrent="step"), ar, 6)
     chain = dict(full, tree=False, taps={})
-    r = compatible(chain, 6)
-    assert r["ngram"] is None and r["ar"] is None and "tree verify" in r["eagle2"] and "taps" in r["mtp"]
-    assert "along a chain only" in check(dict(full, recurrent="chain"), ALGOS["eagle2"], 6)
-    assert "verify width 4" in check(dict(full, verify=4), ALGOS["ar"], 6)
-    assert "layer taps" in compatible(dict(full, taps={"result_norm": 32}))["eagle3"]
-    assert "no medusa drafter" in compatible(dict(full, drafters=["ar", "walk"]))["medusa"]
+    assert check(chain, ar, 6) is None and "tree verify" in check(chain, tree, 6)
+    assert "along a chain only" in check(dict(full, recurrent="chain"), tree, 6)
+    assert "verify width 4" in check(dict(full, verify=4), ar, 6)
+    assert "layer taps" in check(dict(full, taps={"result_norm": 32}), dict(taps=("layers", 3)))
+    walk = dict(full, round="walk")
+    assert compatible(walk)["dflash"] is None and "no walk drafter" in compatible(dict(walk, drafters=["ar"]))["dflash"]
     with pytest.raises(ValueError, match="tree verify"):
         be = TorchBackend(m, 8, 2)
         be.caps = dict(be.caps, tree=False)
@@ -336,7 +338,7 @@ def test_device_round_backend_refuses_host_drafters_and_rejection():
         Engine(FakeSpec(), Config(max_num_seqs=1, prefix_cache=False, max_model_len=150, spec_k=3),
                drafter=NgramDrafter())
     e = Engine(FakeSpec(), Config(max_num_seqs=1, prefix_cache=False, max_model_len=150))
-    assert e.spec_algorithms()["dflash"] is None and e.spec_algorithms()["eagle2"]
+    assert e.spec_algorithms()["dflash"] is None and e.spec_algorithms()["ar-device"]
     with pytest.raises(ValueError, match="accept .rejection. refused: this pair.s device rounds accept exact"):
         e.add_request("a", [1, 2], P(temperature=1.0, accept="rejection"))   # its rounds accept exact only
     from goethe_engine.errors import UnsupportedParameter

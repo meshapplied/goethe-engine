@@ -4,7 +4,7 @@ import pytest
 
 from conftest import FakeBackend, V, alone, fake_greedy, toks
 from goethe_engine import Config, Engine, SamplingParams as P
-from goethe_engine.spec import NgramDrafter
+from hostdraft import NgramDrafter
 
 
 class NoisyOracle:
