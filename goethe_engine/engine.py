@@ -41,7 +41,7 @@ def edits(s):
 
 
 class Engine:
-    def __init__(self, backend, cfg=None, drafter=None, grammar=None, eos_ids=()):
+    def __init__(self, backend, cfg=None, drafter=None, grammar=None, eos_ids=(), mode=None):
         cfg = cfg or Config()
         g = backend.geometry
         spec = bool(getattr(backend, "spec_width", 0))
@@ -105,11 +105,19 @@ class Engine:
         self._inflight = None        # (items, work, handle) currently executing on device
         self._inflight_sids = set()
         self._discard = {}           # sid -> Sequence deferred release while still in _inflight
+        self.mode, self.policy, self.admit = mode, None, None   # a mode (registry.MODES) sets what it needs; off, they stay None
+        if mode:
+            from .registry import MODES
+            if mode not in MODES:
+                raise InvalidParameter(f"mode {mode!r}: one of {', '.join(MODES)}", "mode")
+            MODES[mode](self)
 
     def add_request(self, rid, prompt, params=None):
         """Validate now (ValueError), enqueue for the next step. Safe to call from another thread."""
         params = params or SamplingParams()
         params.validate()
+        if self.admit:
+            params = self.admit(params)
         if rid in self.live:
             raise ValueError(f"duplicate request id {rid}")
         if not prompt or not all(0 <= t < self.backend.vocab_size for t in prompt):
@@ -208,6 +216,8 @@ class Engine:
             o.finished, o.finish_reason, o.error = True, reason, error
             o.stats = dict(prompt_tokens=s.nprompt, completion_tokens=s.nout, cached_tokens=s.hit or 0,
                            computed_prefill_tokens=s.prefilled, preemptions=s.preemptions, seed=s.seed)
+            if self.policy:
+                o.stats["policy"] = self.policy
 
     def _finish(self, s, reason, error=None):
         if s.finished:
