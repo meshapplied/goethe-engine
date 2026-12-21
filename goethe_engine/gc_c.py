@@ -7,6 +7,7 @@ manifest (pack_backend.caps_of_bucket), never from symbols."""
 import array
 import ctypes as C
 import os
+import re
 import sys
 import threading
 
@@ -497,7 +498,8 @@ class GcBackend:
         # a pair's acceptance rules a request may pick, its default first: every declared one where the runtime reads GC_W_REJECT per item
         # (1.4), else the one its open policy fixes
         sc, per_item = b.get("spec_caps") or {}, (self.L.gc_abi_version() & 0xFFFF) >= 4
-        dflt = sc.get("default_accept") or "exact"
+        pa = re.search(r"accept=(\w+)", pol_s or "")
+        dflt = pa[1] if pa else sc.get("default_accept") or "exact"   # an open policy that fixes the rule outranks the pack's default
         self.accepts = (dflt,) + tuple(a for a in sc.get("accept") or () if per_item and a != dflt) if self.spec else None
         self.reject_bit = W_REJECT if per_item else 0
         self.numerics = numerics_of(m, b)
