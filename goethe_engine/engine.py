@@ -58,6 +58,9 @@ class Engine:
             raise ValueError(f"backend KV dtype {g.dtype} != config {cfg.kv_dtype} (fp8 is an explicit opt-in)")
         if cfg.max_num_seqs > backend.max_seqs:
             raise ValueError("max_num_seqs exceeds the backend's")
+        mc = getattr(backend, "max_cols", None)
+        if mc and cfg.max_num_batched_tokens > mc:   # the runtime refuses a step of more tokens than its max_cols
+            cfg = replace(cfg, max_num_batched_tokens=mc, long_prefill_token_threshold=cfg.long_prefill_token_threshold and min(cfg.long_prefill_token_threshold, mc))
         if cfg.max_num_batched_tokens < 1 + cfg.spec_k:
             raise ValueError("token budget below one verify step")
         cfg.__post_init__()
@@ -754,7 +757,8 @@ class Engine:
         drafted = sum(r[2] for r in rounds)
         out = dict(self.m, running=len(self.sched.running), waiting=len(self.sched.waiting),
                    preemptions=self.sched.preemptions, kv_blocks_total=g.num_blocks, kv_blocks_free=len(p.free),
-                   kv_tree_blocks=sum(len(n.blocks) for n in self.kv.cache.nodes()) if self.kv.cache else 0)
+                   kv_tree_blocks=(sum(len(n.blocks) for n in self.kv.cache.nodes()) if self.kv.cache else 0)   # blocks the prefix cache holds: radix nodes,
+                   + (sum(len(e[1]) for e in self.kv.snaps.keys.values()) if self.kv.snaps else 0))   # and a bounded pack's snapshot entries
         if drafted:
             out["spec_acceptance"] = sum(r[1] for r in rounds) / drafted   # accepted drafts per drafted, recent window
         if self.step_s is not None:

@@ -280,7 +280,7 @@ class Server:
         rid, q, limit = uuid.uuid4().hex, queue.Queue(), self._max_inflight()
         with self.lock:
             if self.dead:
-                raise ApiError(503, f"engine stopped: {self.dead}", "server_error")
+                raise ApiError(503, f"engine stopped: {self.dead}", "server_error", code="device_fault")
             if len(self.pending) >= limit:
                 raise ApiError(429, "server overloaded: too many waiting requests", "server_error", code="server_overloaded")
             self.pending[rid] = q
@@ -524,7 +524,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(body, dict):
                 raise ApiError(400, "body must be an object", code="invalid_request")
             if self.srv.dead:
-                raise ApiError(503, f"engine stopped: {self.srv.dead}", "server_error")
+                raise ApiError(503, f"engine stopped: {self.srv.dead}", "server_error", code="device_fault")
             if self.srv.embedding:
                 return self._embeddings(body)
             if self.srv.seq2seq:
@@ -540,7 +540,7 @@ class Handler(BaseHTTPRequestHandler):
             self._error(e)
         except DeviceFault as e:   # embedding / media runners call the device on this thread: the handle is poisoned, stop serving
             self.srv.fault(e)
-            self._error(ApiError(503, f"engine stopped: {self.srv.dead}", "server_error"))
+            self._error(ApiError(503, f"engine stopped: {self.srv.dead}", "server_error", code="device_fault"))
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             pass
 
@@ -666,7 +666,7 @@ class Handler(BaseHTTPRequestHandler):
                 except queue.Empty:
                     raise ApiError(504, f"request timed out after {s.request_timeout:g}s", "server_error", code="timeout")
                 if o is None:
-                    raise ApiError(503, f"engine stopped: {s.dead}", "server_error")
+                    raise ApiError(503, f"engine stopped: {s.dead}", "server_error", code="device_fault")
                 ids += o.token_ids
                 if o.finished:
                     break
@@ -740,7 +740,7 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         o = False
                 if o is None:
-                    raise ApiError(503, f"engine stopped: {s.dead}", "server_error")
+                    raise ApiError(503, f"engine stopped: {s.dead}", "server_error", code="device_fault")
                 if o is False:
                     if stream and not started:
                         self._sse_start()

@@ -119,3 +119,43 @@ def test_the_mock_refuses_masked_rounds_and_host_rounds_like_the_runtime(mockpai
         be.step([rnd, Work(2, [4], 0, blk, 1)])
     be.release(1)
     be.release(2)
+
+
+@pytest.mark.parametrize("pair", [True, False])
+def test_a_step_never_runs_more_tokens_than_the_runtimes_max_cols(tmp_path, key, mocklib, monkeypatch, pair):
+    """rt.cu refuses a step of more tokens than its layout's max_cols (ARG), and the engine's default budget is 2048: the budget follows the runtime."""
+    from toypack import toy_pack
+    from goethe_engine.gc_c import GcBackend
+    from conftest import fake_greedy
+    for k, v in dict(GCK_MOCK_SPEC="sample", GCK_MOCK_MAX_COLS="24").items():
+        monkeypatch.setenv(k, v)
+    p, w, dw = toy_pack(str(tmp_path), key, mocklib, spec=pair)
+    be = GcBackend(p, w, drafter_weights=dw if pair else None, sku="mock", trusted=(key.kid,))
+    try:
+        e = Engine(be, Config(max_model_len=150 if pair else 200))
+        assert be.max_cols == 24 and e.cfg.max_num_batched_tokens == 24
+        prompts = [[1 + (i * 5 + j) % 50 for j in range(70)] for i in range(2)]
+        got = e.generate([(q, P(max_tokens=6)) for q in prompts])
+        assert got == [[fake_greedy(q, 6)] for q in prompts] and e.metrics()["errors"] == 0
+    finally:
+        be.close()
+
+
+def test_a_pair_that_declares_state_restore_serves_a_turn_from_its_prefix_bit_equal_to_cold(mockpair):
+    """Defaults only: the pack's caps say state_restore, so the cache is on; turn 2 (turn 1's prompt and reply, a new message) restores the
+    snapshot turn 1 left, with another conversation between, beside a plain-row neighbour, and samples what a cold run samples (greedy, seeded,
+    host-logits row)."""
+    be = mockpair()
+    warm, cold = Engine(be, Config(max_model_len=150)), Engine(be, Config(max_model_len=150, prefix_cache=False))
+    assert warm.cfg.prefix_cache and warm.kv.snaps and not cold.cfg.prefix_cache
+    t1 = [1 + i * 7 % 50 for i in range(40)]
+    reply = warm.generate([(t1, P(max_tokens=8))])[0][0]
+    warm.generate([([5] * 30, P(max_tokens=8))])
+    t2 = t1 + reply + [3, 1, 4, 1, 5]
+    ps = [P(max_tokens=8), P(max_tokens=8, temperature=0.7, seed=1), P(max_tokens=8, repetition_penalty=1.4)]
+    for sp in ps:
+        hit0, steps0 = warm.metrics()["prefix_hit_tokens"], warm.metrics()["spec_rounds"]
+        got = warm.generate([(t2, sp)])[0]
+        assert warm.metrics()["prefix_hit_tokens"] - hit0 >= len(t1), "turn 2 restored turn 1's state"
+        assert got == cold.generate([(t2, sp)])[0]
+    warm.check()

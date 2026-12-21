@@ -469,6 +469,7 @@ class GcBackend:
         self.geometry = KVGeometry(lo.block_size, lo.num_blocks, lo.layers, lo.kv_heads, lo.head_dim,   # past gc.h's enum: the attn row's format
                                    KV_DTYPE.get(lo.kv_dtype) or next((g["format"] for b in self.loaded if b["role"] == "target"
                                                                       for g in P.state_groups(b) if g.get("attn")), "f16"))
+        self.max_cols = lo.max_cols
         self.device_argmax = bool(lo.flags & L_DEVICE_ARGMAX)
         self.device_sample = bool(lo.flags & L_DEVICE_SAMPLE)
         self.device_bitmask = bool(lo.flags & L_DEVICE_BITMASK)

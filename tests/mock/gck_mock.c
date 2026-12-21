@@ -249,6 +249,12 @@ GC_API int gc_open(const gc_open_params *p, gc_handle **out) {
   return GC_OK;
 }
 
+/* The most tokens one step runs (rt.cu: tokens > maxcols is ARG); GCK_MOCK_MAX_COLS narrows it. */
+static uint32_t max_cols(void) {
+  const char *e = getenv("GCK_MOCK_MAX_COLS");
+  return e ? (uint32_t)atoi(e) : 4096;
+}
+
 static uint32_t spec_lanes(void) {
   const char *e = getenv("GCK_MOCK_SPEC_LANES");
   int n = e ? atoi(e) : 1;
@@ -280,7 +286,7 @@ GC_API int gc_layout_get(gc_handle *h, gc_layout *o) {
   }
 #endif
   l.vocab = VOCAB;
-  l.max_cols = 4096;
+  l.max_cols = max_cols();
   l.layers = 1;
   l.kv_heads = 1;
   l.head_dim = 1;
@@ -475,6 +481,9 @@ static int unpack_items(gc_handle *h, const gc_step_in *in, item_view *iv, uint3
 static int spec_check(gc_handle *h, const gc_step_in *in, const item_view *iv, uint32_t n, int host) {
   if ((in->size >= offsetof(gc_step_in, flat) + sizeof(void *)) && (in->flags & GC_S_FLAT)) return fail(h, GC_E_UNSUPPORTED, "flat batch input");
   if (n > spec_lanes()) return fail(h, GC_E_ARG, "items past the handle's sequences");
+  uint64_t toks = 0;
+  for (uint32_t i = 0; i < n; i++) toks += iv[i].n_tokens;
+  if (toks > max_cols()) return fail(h, GC_E_ARG, "more tokens than max_cols");
   for (uint32_t i = 0; i < n; i++) {
     const item_view *w = &iv[i];
     int sp = (w->flags & GC_W_SPEC) != 0;
@@ -578,6 +587,9 @@ static int exec_step(gc_handle *h, const gc_step_in *in, gc_step_out *o) {
   uint32_t n = 0;
   int rc = unpack_items(h, in, iv, &n);
   if (rc != GC_OK) return rc;
+  uint64_t toks = 0;
+  for (uint32_t i = 0; i < n; i++) toks += iv[i].n_tokens;
+  if (toks > max_cols()) return fail(h, GC_E_ARG, "more tokens than max_cols");
   const char *lm = getenv("GCK_MOCK_LAUNCH_MAX");   /* a launch of more columns cannot get its device memory */
   if (lm && n > (uint32_t)atoi(lm)) return fail(h, GC_E_DEVICE, "launch: out of memory");
   int dev_tok = 1;
