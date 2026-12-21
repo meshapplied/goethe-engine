@@ -1,0 +1,316 @@
+"""RL rollout mode: one mode over the engine's own primitives (tier gate, logprobs, scoring, weight update, consistency check)."""
+from types import SimpleNamespace as N
+
+from goethe_engine import numerics_kw as NK
+
+
+def test_a_backend_tier_is_its_bucket_s_contract_and_a_packless_one_is_reference():
+    be = lambda d: N(stage=N(), bucket=dict(determinism=d))
+    assert [NK.tier(be(d)) for d in ("tolerance", "batch_invariant", "exact")] == ["tolerance", "invariant", "reference"]
+    assert NK.tier(N()) == "reference" and NK.ORDER.index("invariant") > NK.ORDER.index("tolerance")
+
+
+import pytest
+
+from goethe_engine import Config, Engine, SamplingParams as SP
+from goethe_engine.ref import RefModel, TorchBackend
+
+
+def ref_engine(be=TorchBackend, seed=0, mode=None, **kw):
+    return Engine(be(RefModel(seed=seed), 64, 4), Config(max_model_len=64, **kw), mode=mode)
+
+
+def run(e, rid, prompt, **sp):
+    e.add_request(rid, prompt, SP(**sp))
+    got = N(token_ids=[], logprobs=None, prompt_logprobs=None, finish_reason=None, stats={})
+    while e.has_work():
+        for o in e.step():
+            assert o.finish_reason != "error", o.error
+            got.token_ids += o.token_ids
+            got.logprobs = (got.logprobs or []) + (o.logprobs or []) if o.logprobs else got.logprobs
+            got.prompt_logprobs = o.prompt_logprobs or got.prompt_logprobs
+            got.finish_reason, got.stats = o.finish_reason or got.finish_reason, o.stats or got.stats
+    return got
+
+
+@pytest.mark.parametrize("budget", [2048, 3])   # one chunk, and chunks that split the prompt and its tail
+def test_scoring_a_sequence_runs_its_prefill_and_no_decode_and_matches_the_logprobs_decoding_gave(budget):
+    e, prompt = ref_engine(max_num_batched_tokens=budget), [3, 9, 27, 5, 11]
+    g = run(e, "g", prompt, max_tokens=6, temperature=1.0, seed=4, logprobs=0)
+    s = run(e, "s", prompt + g.token_ids, max_tokens=0, prompt_logprobs=0)
+    assert s.token_ids == [] and s.finish_reason == "length" and s.logprobs is None and len(s.prompt_logprobs) == len(prompt) + 6
+    assert [x[0] for x in s.prompt_logprobs[len(prompt):]] == [x[0] for x in g.logprobs]   # the same row's log-softmax, bit for bit on the reference
+    assert e.metrics()["generation_tokens"] == 6 and e.sched.running == [] and e.sched.waiting == []
+    e.check()
+
+
+@pytest.mark.parametrize("sp,prompt", [(dict(max_tokens=0), [1, 2]), (dict(max_tokens=0, prompt_logprobs=0), [1])])
+def test_a_score_needs_prompt_logprobs_and_two_tokens(sp, prompt):
+    with pytest.raises(ValueError, match="max_tokens"):
+        ref_engine().add_request("x", prompt, SP(**sp))
+
+
+from goethe_engine.errors import InvalidParameter, Refused, UnsupportedParameter
+
+
+class Tier(TorchBackend):
+    """The reference backend as a pack of the given determinism, with a device that would log-softmax in float32."""
+    device_params = ("logprobs", "min_p")
+
+    def __init__(self, *a, det="batch_invariant", **k):
+        super().__init__(*a, **k)
+        self.stage, self.bucket_ = N(), dict(determinism=det)
+
+    @property
+    def bucket(self):
+        return self.bucket_
+
+
+def tier_engine(det):
+    return Engine(Tier(RefModel(), 64, 4, det=det), Config(max_model_len=64), mode="rl")
+
+
+def test_rl_mode_returns_every_sampled_token_s_logprob_and_names_the_policy_on_the_answer():
+    e, prompt = ref_engine(mode="rl"), [3, 9, 27, 5, 11]
+    g = run(e, "g", prompt, max_tokens=4, temperature=1.0, seed=1)
+    assert len(g.logprobs) == 4 and all(x < 0 for x, _ in g.logprobs) and g.stats["policy"] == dict(version=0, sha256=None)
+    assert run(e, "h", prompt, max_tokens=4, temperature=1.0, seed=1, logprobs=2).logprobs[0][1] != []   # a request's own top n stays
+    off = run(ref_engine(), "g", prompt, max_tokens=4)
+    assert off.logprobs is None and "policy" not in off.stats and ref_engine().policy is None and ref_engine().admit is None
+
+
+def test_rl_mode_accepts_drafts_exactly_and_refuses_what_it_cannot_reproduce():
+    e = ref_engine(mode="rl")
+    with pytest.raises(UnsupportedParameter) as x:
+        e.add_request("r", [1, 2, 3], SP(temperature=1.0, accept="rejection"))
+    assert x.value.param == "accept"
+    e.add_request("x", [1, 2, 3], SP(accept="exact"))
+    assert e.live["x"][0].params.accept == "exact"
+    with pytest.raises(InvalidParameter):
+        ref_engine(mode="nope")
+
+
+@pytest.mark.parametrize("det,ok", [("tolerance", False), ("batch_invariant", True), ("exact", True)])
+def test_rl_mode_refuses_a_tolerance_backend_typed(det, ok):
+    if ok:
+        assert tier_engine(det).policy["version"] == 0
+    else:
+        with pytest.raises(Refused, match="invariant"):
+            tier_engine(det)
+
+
+def test_rl_mode_takes_the_logprobs_row_from_the_host_even_where_the_device_can_make_it():
+    assert "logprobs" in ref_engine(Tier)._dev_params and tier_engine("exact")._dev_params == {"min_p"}
+
+
+import torch
+
+
+def step_until(e, job):
+    while not job.done.is_set():
+        e.step()
+    return job.result()
+
+
+def weights(seed, vocab=64):
+    return {k: t.clone() for k, t in RefModel(vocab=vocab, seed=seed).state().items()}
+
+
+def test_a_weight_update_drains_what_is_queued_swaps_in_place_and_bumps_the_policy():
+    e, prompt = ref_engine(mode="rl"), [3, 9, 27, 5, 11, 2, 7, 13, 4]
+    old = run(ref_engine(seed=0), "a", prompt, max_tokens=5, temperature=1.0, seed=3)
+    new = run(ref_engine(seed=1), "a", prompt, max_tokens=5, temperature=1.0, seed=3)
+    assert old.token_ids != new.token_ids
+    first = run(e, "a", prompt, max_tokens=5, temperature=1.0, seed=3)           # leaves cached prefix blocks under the old weights
+    assert e.kv.cache.nodes() != [e.kv.cache.root]
+    e.add_request("b", prompt, SP(max_tokens=5, temperature=1.0, seed=3))          # in flight when the update arrives: finishes on version 0
+    job = e.update_weights(weights(1))
+    e.add_request("c", prompt, SP(max_tokens=5, temperature=1.0, seed=3))          # queued behind it: runs on version 1
+    seen, p = {}, None
+    while e.has_work():
+        for o in e.step():
+            seen.setdefault(o.rid, []).extend(o.token_ids)
+            if o.finished:
+                seen[o.rid + "v"] = o.stats["policy"]["version"]
+    p = job.result()
+    assert first.token_ids == seen["b"] == old.token_ids and seen["c"] == new.token_ids
+    assert (seen["bv"], seen["cv"], p["version"], e.policy) == (0, 1, 1, p) and len(p["sha256"]) == 64
+    assert e.kv.pool.free and e.kv.cache.nodes() != [e.kv.cache.root]              # c cached its own prefix, under the new weights
+    e.check()
+    again = step_until(e, e.update_weights(weights(1)))                              # same weights: a new version, the same hash
+    assert (again["version"], again["sha256"]) == (2, p["sha256"])
+    assert step_until(e, e.update_weights(weights(0)))["sha256"] != p["sha256"] and RefModel(seed=0).state()["emb"].equal(e.backend.m.emb)
+
+
+def test_a_mismatched_update_is_refused_typed_and_changes_nothing():
+    e = ref_engine(mode="rl")
+    w = weights(1)
+    for bad, what in ((dict(w, extra=torch.zeros(1)), "extra"), ({k: v for k, v in w.items() if k != "emb"}, "emb"),
+                      (dict(w, emb=w["emb"][:-1]), "emb"), (dict(w, head=w["head"].half()), "head")):
+        job = e.update_weights(bad)
+        e.step()
+        with pytest.raises(Refused, match=what):
+            job.result(1)
+    assert e.policy["version"] == 0 and e.backend.m.emb.equal(RefModel(seed=0).emb)
+
+
+def test_a_weight_update_needs_the_mode_and_a_backend_that_has_one():
+    with pytest.raises(Refused, match="policy"):
+        ref_engine().update_weights(weights(1))
+    class NoUpdate(TorchBackend):
+        update_weights = None
+    with pytest.raises(Refused, match="in place"):
+        ref_engine(NoUpdate, mode="rl").update_weights(weights(1))
+
+
+def test_gc_c_refuses_a_weight_update_typed_until_the_runtime_ships_gc_update_weights():
+    from goethe_engine.gc_c import GcBackend
+    class NoOpen(GcBackend):
+        __del__ = lambda self: None   # no handle was opened
+
+    be = NoOpen.__new__(NoOpen)
+    with pytest.raises(Refused, match="gc_update_weights"):
+        be.update_weights
+    e = ref_engine(mode="rl")
+    e.backend = be
+    with pytest.raises(Refused, match="gc_update_weights"):
+        e.update_weights({})
+
+
+from goethe_engine import cli, rl
+
+
+class Leaky(TorchBackend):
+    """Rows that depend on what is beside them: leak(work) -> an offset added to every row of the step."""
+    leak = staticmethod(lambda work: 0.0)
+
+    def step(self, work):
+        out = super().step(work)
+        return out + self.leak(work)
+
+
+def leaky(leak, **kw):
+    be = type("L", (Leaky,), dict(leak=staticmethod(leak)))
+    return ref_engine(be, **kw)
+
+
+def test_the_check_passes_bit_for_bit_on_the_reference_with_a_prefix_cache_and_split_chunks():
+    for kw in (dict(), dict(max_num_batched_tokens=5), dict(prefix_cache=False)):
+        r = rl.check(ref_engine(**kw))
+        assert r["ok"] and set(r["max_abs"]) == {"batch", "phase", "score_batch"} and not any(r["max_abs"].values())
+    assert r["cached_tokens"] == 0 and rl.check(ref_engine())["cached_tokens"] > 0   # the shared prefix is served from the cache
+
+
+def test_the_check_names_a_row_that_depends_on_its_neighbours_or_on_its_phase():
+    batch = rl.check(leaky(lambda work: 1e-3 * len(work)), tol=1e-9)
+    assert not batch["ok"] and batch["max_abs"]["batch"] > 1e-9
+    decode = rl.check(leaky(lambda work: 1e-3 * (len(work[0].tokens) == 1)), only=("phase",), tol=1e-9)   # a decode row is not a prefill row
+    assert not decode["ok"] and decode["max_abs"]["phase"] > 1e-9 and "batch" not in decode["max_abs"]
+    assert rl.check(leaky(lambda work: 1e-3 * len(work)), tol=1.0)["ok"]          # a tolerance is the caller's to give
+
+
+def test_rl_mode_allows_a_prefix_cache_only_where_a_hit_is_proved_to_change_nothing():
+    hit = lambda work: 1e-3 * (work[0].pos > 0 and len(work[0].tokens) > 1)   # a prefill chunk that starts past a cache hit
+    with pytest.raises(Refused, match="prefix cache"):
+        leaky(hit, mode="rl")
+    assert leaky(hit, mode="rl", prefix_cache=False).kv.cache is None
+    ok = ref_engine(mode="rl")
+    assert ok.kv.cache.nodes() == [ok.kv.cache.root] and ok.metrics()["steps"] == 0 and ok.m["generation_tokens"] == 0   # the proof left no trace
+
+
+def test_the_cli_checks_the_reference_model(capsys):
+    assert cli.main(["rl", "check", "--ref", "--requests", "2", "--tokens", "3"]) == 0
+    r = __import__("json").loads(capsys.readouterr().out)
+    assert r["ok"] and r["max_abs"] == dict(batch=0.0, phase=0.0, score_batch=0.0) and r["cached_tokens"] > 0
+
+
+def test_serve_refuses_the_mode_where_it_runs_no_single_decoder_engine():
+    from goethe_engine import serve
+    for flags in (["--ref", "--mode", "rl", "--ref-type", "embedding"], ["--ref", "--mode", "rl", "--dp", "2"]):
+        with pytest.raises(InvalidParameter, match="--mode rl"):
+            serve.build(serve.parser().parse_args(flags))
+    assert serve.build(serve.parser().parse_args(["--ref", "--mode", "rl"]))[0].mode == "rl"
+
+
+import threading
+
+from test_serve import call, sse
+
+
+@pytest.fixture(scope="module")
+def rl_srv():
+    from goethe_engine import serve
+    args = serve.parser().parse_args(["--ref", "--mode", "rl", "--port", "0", "--served-model-name", "ref", "--api-key", "k",
+                                      "--max-running-requests", "4", "--context-length", "128"])
+    httpd, s = serve.make_server(args)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{httpd.server_address[1]}", s
+    httpd.shutdown()
+    s.stop = True
+
+
+def test_http_rl_mode_returns_logprobs_unasked_scores_a_prompt_and_names_the_policy(rl_srv):
+    base, s = rl_srv
+    st, j = call(base, "/v1/completions", dict(prompt="hello", max_tokens=4, temperature=1.0, seed=2))
+    lp = j["choices"][0]["logprobs"]
+    assert st == 200 and len(lp["token_logprobs"]) == 4 and all(x < 0 for x in lp["token_logprobs"])
+    assert j["x_goethe_receipt"]["policy"] == dict(version=0, sha256=None) and j["x_goethe_receipt"] == s.receipt
+    st, c = call(base, "/v1/chat/completions", dict(messages=[{"role": "user", "content": "hi"}], max_tokens=3, temperature=0))
+    assert st == 200 and len(c["choices"][0]["logprobs"]["content"]) == 3
+    evs = sse(base, "/v1/completions", dict(prompt="hi", max_tokens=2))   # streamed too
+    assert sum(len(e["choices"][0]["logprobs"]["token_logprobs"]) for e in evs if e["choices"][0].get("logprobs")) == 2
+    toks = s.tok.encode("hello")
+    st, sc = call(base, "/v1/completions", dict(prompt=toks + [5, 6], max_tokens=0, prompt_logprobs=0, temperature=0))
+    assert st == 200 and sc["usage"]["completion_tokens"] == 0 and sc["choices"][0]["finish_reason"] == "length" and len(sc["prompt_logprobs"]) == len(toks) + 2
+    assert call(base, "/v1/completions", dict(prompt="hello", max_tokens=0))[0] == 400
+
+
+def test_http_weight_update_swaps_the_policy_and_every_receipt_stays_served(rl_srv, tmp_path):
+    base, s = rl_srv
+    ask = lambda: call(base, "/v1/completions", dict(prompt="hello", max_tokens=6, temperature=1.0, seed=2))[1]
+    before = ask()
+    torch.save(weights(1, 257), tmp_path / "w1.pt")
+    st, j = call(base, "/v1/rl/weights", dict(weights=str(tmp_path / "w1.pt")))
+    assert st == 200 and j["policy"]["version"] == 1 and len(j["policy"]["sha256"]) == 64
+    after = ask()
+    assert after["x_goethe_receipt"]["policy"] == j["policy"] and after["x_goethe_receipt"]["id"] == j["receipt"]
+    assert after["choices"][0]["text"] != before["choices"][0]["text"]
+    assert call(base, "/v1/receipts/" + before["x_goethe_receipt"]["id"])[1] == before["x_goethe_receipt"]   # the old one still resolves
+    assert call(base, "/v1/receipts/" + j["receipt"])[1] == after["x_goethe_receipt"]
+    for body in (dict(weights=7), dict(weights=[]), dict(), dict(weights=str(tmp_path / "missing.pt"))):
+        st, e = call(base, "/v1/rl/weights", body)
+        assert st == 400 and e["error"]["code"] in ("invalid_parameter", "refused"), e
+    torch.save(dict(weights(1, 257), emb=torch.zeros(3)), tmp_path / "bad.pt")
+    st, e = call(base, "/v1/rl/weights", dict(weights=str(tmp_path / "bad.pt")))
+    assert st == 400 and e["error"]["code"] == "refused" and "emb" in e["error"]["message"] and s.engine.policy["version"] == 1
+    assert call(base, "/v1/rl/weights", dict(weights="x"), key="bad")[0] == 401
+
+
+def test_http_without_the_mode_has_no_weight_route_and_no_unasked_logprobs():
+    from goethe_engine import serve
+    httpd, s = serve.make_server(serve.parser().parse_args(["--ref", "--port", "0", "--context-length", "128"]))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        assert call(base, "/v1/rl/weights", dict(weights="x"), key=None)[0] == 404
+        j = call(base, "/v1/completions", dict(prompt="hi", max_tokens=2), key=None)[1]
+        assert "logprobs" not in j["choices"][0] and "policy" not in j["x_goethe_receipt"] and not s.rl
+    finally:
+        httpd.shutdown()
+        s.stop = True
+
+
+def test_rl_mode_with_a_host_drafter_keeps_every_logprob_and_exact_acceptance():
+    """Speculation in rl mode: drafts verified by tree rows, accepted exactly; the check passes bit for bit and the drafter did work."""
+    from goethe_engine.ref import DraftLM
+    from hostdraft import TreeDrafter
+    m = RefModel()
+    e = Engine(TorchBackend(m, 64, 4), Config(max_model_len=64, spec_k=4, prefix_cache=False), drafter=TreeDrafter(DraftLM(m), "chain"), mode="rl")
+    r = rl.check(e, tokens=8)
+    assert r["ok"] and not any(r["max_abs"].values()), r
+    e.add_request("x", [1, 2, 3, 4], SP(max_tokens=8, temperature=1.0, seed=5))
+    while e.has_work():
+        e.step()
+    assert e.m["spec_drafted"] > 0 and e.m["spec_accepted"] > 0
+    with pytest.raises(UnsupportedParameter):
+        e.add_request("y", [1, 2, 3], SP(temperature=1.0, accept="rejection"))

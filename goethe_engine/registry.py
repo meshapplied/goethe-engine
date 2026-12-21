@@ -2,6 +2,7 @@
 
 platform  a device family and its runtime (Platform: backend factory, device query with its arch rule, free memory, availability,
           the most devices a mesh may span): cuda (gc-c, abi/gc.h) now; metal is a spike (mlx executor, reference models only); rocm, vulkan are registered stubs that refuse
+mode      a way to run the decoder engine, a composition of its own primitives (rl: rollouts a trainer's logprobs match)
 model type  how a model is served: decoder (Engine: prefill, decode, speculative rounds), embedding (EmbedRunner: one pooled encoder
           pass per sequence, no decode loop), encoder-decoder (Seq2SeqRunner: the encoder once per sequence into a cross KV pool, then
           the Engine loop; whisper-style ASR, nemotron speech), media (MediaRunner: prompt chunks, media items encoded into rows by the
@@ -96,8 +97,14 @@ def _media(backend, cfg):
     return MediaRunner(backend, cfg)
 
 
+def _rl(engine):
+    from .rl import enter
+    enter(engine)
+
+
 PLATFORMS = {"cuda": Platform(_gc_c, P.device, P.device_free, _cuda_available, lockstep=True, mesh_id=lambda pack, mesh: unique_id()), "rocm": None, "vulkan": None,
              "metal": Platform(_metal, _metal_device, lambda i: None, _metal_available)}  # None: planned
+MODES = {"rl": _rl}   # Engine(mode=) -> the function that puts a built engine in that mode (rl.py)
 MODEL_TYPES = {"decoder": _decoder, "encoder-decoder": _seq2seq, "embedding": _embedding, "media": _media}  # model.type -> runner factory (None: planned)
 
 

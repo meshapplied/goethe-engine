@@ -8,7 +8,7 @@
   "temperature": {"type": "number", "minimum": 0},
   "top_p": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
   "top_k": {"type": "integer", "minimum": 0},
-  "max_tokens": {"type": "integer", "minimum": 1},
+  "max_tokens": {"type": "integer", "minimum": 0},
   "stop": {"type": "array", "maxItems": 4, "items": {"type": "string", "minLength": 1}},
   "stop_token_ids": {"type": "array", "items": {"type": "integer", "minimum": 0}},
   "seed": {"type": "integer", "minimum": 0},

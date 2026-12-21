@@ -19,3 +19,13 @@ def resolve(numerics, act="auto"):
 
 
 CHOICES = KEYWORDS
+
+
+TIERS = {"exact": "reference", "batch_invariant": "invariant", "tolerance": "tolerance"}   # buckets[].determinism -> tier
+ORDER = ("tolerance", "invariant", "reference")                                            # weakest to strictest contract
+
+
+def tier(backend):
+    """The tier of the bucket that runs on backend (the receipt's `tier`); a backend without a pack (the reference model, a mock) is reference."""
+    b = getattr(backend, "bucket", None)
+    return TIERS.get(b.get("determinism"), b.get("determinism")) if getattr(backend, "stage", None) is not None and b is not None else "reference"

@@ -26,7 +26,7 @@ import uuid
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import numerics_kw as NK, pack as P_
+from . import numerics_kw as NK, pack as P_, registry
 from .errors import DeviceFault, EngineError, InvalidParameter, Refused
 from .replicas import ReplicaSet
 from .tokenizer import ByteTokenizer, HFTokenizer, Turn, calls, kinds
@@ -179,7 +179,8 @@ class Server:
         self.lock, self.glock, self.instruction = threading.Lock(), threading.Lock(), None   # glock: the grammar compiler's build only
         self.pending, self.wake, self.stop, self.dead, self.active = {}, threading.Event(), False, None, 0   # active: POSTs being answered
         self.created = int(time.time())
-        self.receipt = None
+        self.receipt, self.old = None, []   # old: the receipts an rl weight update replaced, still served under their ids
+        self.rl = getattr(engine, "mode", None) == "rl"
         self.hist = {k: [[0] * (len(b) + 1), 0.0] for k, b in HIST.items()}   # per bucket (the last: above every bound), sum
         self.thread = threading.Thread(target=self._loop, daemon=True, name="engine")
         self.watchdog = threading.Thread(target=self._watch, daemon=True, name="watchdog")
@@ -223,6 +224,21 @@ class Server:
                     mark[i] = now
                 elif now - max(mark[i], e.stepped) > self.stall_s(e):
                     self._die(f"stalled: work pending and no step finished for {now - max(mark[i], e.stepped):.0f} s")
+
+    def update(self, weights):
+        """rl mode: swap the engine's weights once its queued requests finished (Engine.update_weights); the new policy, and the receipt that
+        carries it replaces the current one (which stays served under its id)."""
+        job = self.engine.update_weights(weights)
+        self.wake.set()
+        while not job.done.wait(1.0):
+            if self.dead:
+                raise ApiError(503, f"engine stopped: {self.dead}", "server_error", code="device_fault")
+        policy = job.result()
+        r = dict(self.receipt, policy=policy)
+        r["id"] = receipt_id(r)
+        self.old.append(self.receipt)
+        self.receipt = r
+        return policy, r
 
     def fault(self, e):
         """a device fault outside the engine loop (embedding, media): /health turns 503 and new requests are refused, so a supervisor restarts."""
@@ -481,8 +497,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"object": "list", "data": [dict(id=s.name, object="model", created=s.created,
                                                                     owned_by="goethe-engine", max_model_len=s.ctx,
                                                                     kind=KIND_WORD["embedding" if s.embedding else "media" if s.media else "encoder-decoder" if s.seq2seq else "decoder"])]})
-        if path.startswith("/v1/receipts/") and s.receipt and path[13:] == s.receipt["id"]:
-            return self._json(200, s.receipt)
+        if path.startswith("/v1/receipts/") and (r := next((r for r in [s.receipt, *s.old] if r and r["id"] == path[13:]), None)):
+            return self._json(200, r)
         self._error(ApiError(404, f"no route {path}", "not_found_error"))
 
     def do_POST(self):
@@ -505,6 +521,8 @@ class Handler(BaseHTTPRequestHandler):
             raw = self.rfile.read(n)             # read before any refusal, else a kept-alive connection parses it as the next request
             if not self._authed():
                 raise ApiError(401, "invalid api key", "authentication_error")
+            if path == "/v1/rl/weights" and self.srv.rl:   # the one admin route: there is none unless the mode is on
+                return self._weights(raw)
             if path not in ("/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/audio/transcriptions", "/v1/messages",
                             "/v1/messages/count_tokens", "/v1/responses", "/tokenize", "/detokenize"):
                 raise ApiError(404, f"no route {path}", "not_found_error")
@@ -543,6 +561,23 @@ class Handler(BaseHTTPRequestHandler):
             self._error(ApiError(503, f"engine stopped: {self.srv.dead}", "server_error", code="device_fault"))
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             pass
+
+    def _weights(self, raw):
+        """POST /v1/rl/weights {"weights": path | [paths]}: swap the model's weights in place once the requests queued before it finished;
+        {"policy": {version, sha256}, "receipt": id}. The paths are the server's own files (a trainer shares a disk with it)."""
+        try:
+            body = json.loads(raw)
+        except (ValueError, RecursionError):
+            raise ApiError(400, "body is not JSON", code="invalid_request")
+        w = body.get("weights") if isinstance(body, dict) else None
+        w = [w] if isinstance(w, str) else w
+        if not (isinstance(w, list) and w and all(isinstance(x, str) for x in w)):
+            raise ApiError(400, "weights is a file path or a list of them", code="invalid_parameter", param="weights")
+        try:
+            policy, r = self.srv.update(w)
+        except EngineError as e:
+            raise ApiError(400, str(e), code=e.code, param=e.param)
+        self._json(200, dict(policy=policy, receipt=r["id"]))
 
     # --- embeddings
     def _embeddings(self, body):
@@ -959,7 +994,7 @@ class ChatOut:
         self.usage_on = bool((body.get("stream_options") or {}).get("include_usage"))
         self.cid = ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex[:24]
         self.obj = "text_completion" if not chat else "chat.completion.chunk" if body.get("stream") else "chat.completion"
-        self.lp_on = body.get("logprobs") not in (None, False)
+        self.lp_on = body.get("logprobs") not in (None, False) or h.srv.rl   # rl mode: always
 
     def mk(self, ch, **kw):
         r = self.h.srv.receipt
@@ -1174,10 +1209,11 @@ def decode_audio(data, rate):
     return np.frombuffer(r.stdout, np.float32).copy()
 
 
-TIERS = {"exact": "reference", "batch_invariant": "invariant", "tolerance": "tolerance"}   # buckets[].determinism -> receipt tier
+def receipt_id(r):
+    return "rcpt_" + hashlib.sha256(json.dumps({k: v for k, v in r.items() if k != "id"}, sort_keys=True).encode()).hexdigest()[:24]
 
 
-def make_receipt(backend, args):
+def make_receipt(backend, args, policy=None):
     """The receipt of this open (computed once, here): what a client needs to re-verify the pack that answers. A field the open does not know is
     None, never a guess; a backend without a pack (the reference model, a mock) has pack None and tier "reference"."""
     from . import __version__
@@ -1185,18 +1221,22 @@ def make_receipt(backend, args):
     r = dict(pack=getattr(st, "manifest_sha256", None), engine=__version__, platform=f"{sys.platform}/{platform.machine()}",
              arch=((b or {}).get("requires") or {}).get("arch"), tier="reference", det=None, check=None, signer=getattr(st, "keyid", None))
     if st is not None and b is not None:
-        r["tier"], r["det"] = TIERS.get(b.get("determinism"), b.get("determinism")), args.numerics
+        r["tier"], r["det"] = NK.tier(backend), args.numerics
         if getattr(args, "pack", None) and backend.record(args.pack):   # a passing record only: the file's bytes, as pack check wrote them
             with open(args.pack + ".check.json", "rb") as f:
                 r["check"] = hashlib.sha256(f.read()).hexdigest()
-    r["id"] = "rcpt_" + hashlib.sha256(json.dumps(r, sort_keys=True).encode()).hexdigest()[:24]
+    if policy:   # rl mode: the weights version that answers
+        r["policy"] = policy
+    r["id"] = receipt_id(r)
     return r
 
 
 def build(args):
     """(engine, tokenizer, ctx) from the CLI args: a pack backend, or the CPU reference model with --ref."""
-    from . import registry
     from .scheduler import Config
+    mode = getattr(args, "mode", None)   # a mode is a decoder engine's: not embedding, speech or data parallel
+    if mode and (args.dp > 1 or (args.ref and args.ref_type != "decoder")):
+        raise InvalidParameter(f"--mode {mode} runs one decoder engine: no --dp, no embedding or speech model", "mode")
     pool = args.kv_pool_tokens   # a pack's KV pool, checked before anything loads: it holds one request at the served context
     if pool is not None and args.ref:
         raise InvalidParameter("--kv-pool-tokens sizes a pack's KV pool; the reference model's is fixed", "kv_pool_tokens")
@@ -1237,7 +1277,7 @@ def build(args):
             return api.Model([args.pack] + list(args.overlay or []), args.weights if media else args.weights[0],
                            drafter=args.weights[1] if len(args.weights) > 1 and not media else None,
                            device=device, store=args.store, B=args.max_running_requests or 8, numerics=args.numerics, act=args.act, index=args.index,
-                           kv=args.kv, pool_tokens=pool, config=dict(max_num_seqs=args.max_running_requests, max_model_len=args.context_length,
+                           kv=args.kv, pool_tokens=pool, mode=mode, config=dict(max_num_seqs=args.max_running_requests, max_model_len=args.context_length,
                                                                      max_num_batched_tokens=args.max_num_batched_tokens,
                                                                      long_prefill_token_threshold=args.long_prefill_token_threshold,
                                                                      kv_dtype=None if args.kv == "auto" else args.kv))
@@ -1261,7 +1301,7 @@ def build(args):
     eng = registry.runner(be, Config(max_num_seqs=seqs, max_model_len=ctx, kv_dtype="f16" if args.kv == "auto" else args.kv, prefix_cache=getattr(be, "prefix_cache", True),
                                      long_prefill_token_threshold=args.long_prefill_token_threshold,
                                      **({"max_num_batched_tokens": args.max_num_batched_tokens} if args.max_num_batched_tokens is not None else {})),
-                 eos_ids=tok.eos_ids)
+                 eos_ids=tok.eos_ids, **({"mode": mode} if mode else {}))
     return eng, tok, ctx
 
 
@@ -1310,6 +1350,8 @@ def parser():
     ap.add_argument("--kv", choices=("auto", *P_.KV_AXIS), default="auto", help="KV cache dtype (auto: f16 when the pack has it, else its fp8 or fp4)")
     ap.add_argument("--kv-pool-tokens", type=int, metavar="N", help="KV pool size in tokens instead of all free device memory (a pack's "
                                                                     "paged pool; at least --context-length, which it needs)")
+    ap.add_argument("--mode", choices=sorted(registry.MODES), help="run the decoder engine in a mode (rl: rollouts whose logprobs a trainer reproduces; "
+                                                                   "needs --numerics invariant or reference, no --dp)")
     ap.add_argument("--ref", action="store_true", help="CPU reference model (dev, tests)")
     ap.add_argument("--ref-type", choices=("decoder", "embedding", "encoder-decoder"), default="decoder", help="model type of the --ref model")
     ap.add_argument("--overlay", action="append", metavar="FILE", help="signed overlay of the pack (more arches, formats): repeatable")
@@ -1328,7 +1370,7 @@ def make_server(args):
                max_waiting_requests=getattr(args, "max_waiting_requests", None),
                request_timeout=getattr(args, "request_timeout", None))
     s.instruction = getattr(args, "instruction", None)
-    s.receipt = make_receipt(getattr(eng, "backend", None), args)
+    s.receipt = make_receipt(getattr(eng, "backend", None), args, getattr(eng, "policy", None))
     s.thread.start()
     s.watchdog.start()
     h = type("H", (Handler,), {"srv": s})

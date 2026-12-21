@@ -9,7 +9,7 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 
 from .backend import Work
-from .errors import DeviceFault, InvalidParameter, UnsupportedParameter
+from .errors import DeviceFault, InvalidParameter, Refused, UnsupportedParameter
 from .kv import KVManager
 from .sampling import SamplingParams, allowed_mask, dist, logprobs, mix, sample
 from .scheduler import Config, Item, Scheduler, Sequence, _EMPTY_TREE, strict
@@ -41,7 +41,7 @@ def edits(s):
 
 
 class Engine:
-    def __init__(self, backend, cfg=None, drafter=None, grammar=None, eos_ids=()):
+    def __init__(self, backend, cfg=None, drafter=None, grammar=None, eos_ids=(), mode=None):
         cfg = cfg or Config()
         g = backend.geometry
         spec = bool(getattr(backend, "spec_width", 0))
@@ -105,17 +105,27 @@ class Engine:
         self._inflight = None        # (items, work, handle) currently executing on device
         self._inflight_sids = set()
         self._discard = {}           # sid -> Sequence deferred release while still in _inflight
+        self.mode, self.policy, self.admit = mode, None, None   # a mode (registry.MODES) sets what it needs; off, they stay None
+        if mode:
+            from .registry import MODES
+            if mode not in MODES:
+                raise InvalidParameter(f"mode {mode!r}: one of {', '.join(MODES)}", "mode")
+            MODES[mode](self)
 
     def add_request(self, rid, prompt, params=None):
         """Validate now (ValueError), enqueue for the next step. Safe to call from another thread."""
         params = params or SamplingParams()
         params.validate()
+        if self.admit:
+            params = self.admit(params)
         if rid in self.live:
             raise ValueError(f"duplicate request id {rid}")
         if not prompt or not all(0 <= t < self.backend.vocab_size for t in prompt):
             raise ValueError("prompt must be non-empty token ids inside the vocabulary")
         if len(prompt) >= self.cfg.max_model_len:
             raise ValueError("prompt does not fit max_model_len")
+        if not params.max_tokens and len(prompt) < 2:
+            raise ValueError("max_tokens 0 scores the prompt: it needs at least two tokens")
         acc = params.accept or self.accepts[0]   # a device pair's rounds accept per request what its runtime serves (accepts)
         if params.temperature > 0 and (acc not in self.accepts if self.width else acc == "rejection" and not self.caps["logits"]):
             raise UnsupportedParameter(f"accept {acc!r} refused: " + (f"this pair's device rounds accept {', '.join(self.accepts)}" if self.width else
@@ -156,6 +166,18 @@ class Engine:
         self.live[rid] = [seq]
         self.inbox.append(("add", seq))
 
+    def update_weights(self, weights):
+        """Swap the backend's weights in place between steps (rl mode): returns a job (rl.Update) that runs once the requests already
+        queued have finished, while the ones queued later wait; job.result() is the new policy {version, sha256} or the refusal."""
+        if self.policy is None:
+            raise Refused("update_weights: this engine does not version a policy (Engine(mode=\"rl\"))")
+        if getattr(self.backend, "update_weights", None) is None:   # a backend with a refusal of its own (gc-c) raises it on access
+            raise Refused("this backend cannot update its weights in place")
+        from .rl import Update
+        job = Update(weights)
+        self.inbox.append(("idle", job))
+        return job
+
     def abort(self, rid):
         """Idempotent; unknown or finished ids are ignored. Safe to call from another thread."""
         self.inbox.append(("abort", rid))
@@ -186,6 +208,11 @@ class Engine:
             op, x = self.inbox.popleft()
             if op == "add":
                 self.sched.add(x)
+            elif op == "idle":   # a barrier: x(engine) runs once nothing is in flight or waiting; what was queued after it waits for it
+                if self._inflight or self.sched.running or self.sched.waiting:
+                    self.inbox.appendleft((op, x))
+                    break
+                x(self)
             elif op == "warm":
                 try:
                     self.warm()
@@ -206,6 +233,8 @@ class Engine:
             o.finished, o.finish_reason, o.error = True, reason, error
             o.stats = dict(prompt_tokens=s.nprompt, completion_tokens=s.nout, cached_tokens=s.hit or 0,
                            computed_prefill_tokens=s.prefilled, preemptions=s.preemptions, seed=s.seed)
+            if self.policy:
+                o.stats["policy"] = self.policy
 
     def _finish(self, s, reason, error=None):
         if s.finished:
@@ -656,12 +685,16 @@ class Engine:
                 if len(s.plp) == s.nprompt - 1:
                     o = self._out.setdefault(s.sid, RequestOutput(s.rid, s.index, []))
                     o.prompt_logprobs = [None] + s.plp
+            if not s.limit:   # a score samples nothing: its last row is wanted only so the rows stay the chunk's last ones
+                off, want = off + want, 0
             s.computed += n
             if not want:
                 c = self.kv.commit(s)
                 if c:
                     self._copy(c)
                 self._feed(s, base, rows)
+                if not s.limit and len(s.plp) == s.nprompt - 1:   # a score is done once every prompt token is scored
+                    self._finish(s, "length")
                 continue
             if it.spec:
                 it.tree = Tree.chain(res[ri][:-1])

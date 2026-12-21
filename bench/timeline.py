@@ -7,6 +7,7 @@
 A backend without a library (--nop) books its whole call to lib. One JSON summary per step kind (prefill: a step with a prompt chunk,
 else decode), with --rows one JSON line per step first.
   python bench/timeline.py --nop [--device-us N] [--batch B --prompt P --tokens T] [--rows]
+  python bench/timeline.py --ref [--mode rl] [--batch B --prompt P --tokens T]     the CPU reference model; --mode rl: the rl mode's host cost
   python bench/timeline.py --pack F --weights W [W ...] [--device D] [--batch B --prompt P --tokens T] [--rows]
 O(steps) rows; the wrappers add two clock reads per wrapped call."""
 import argparse
@@ -111,10 +112,16 @@ def summary(rows):
 
 
 def engine(args):
+    mode = {"mode": args.mode} if args.mode else {}
     if args.nop:
         be = Nop(args.prompt + args.tokens + 64, vocab=args.vocab, seqs=args.batch, device_us=args.device_us,
                  device_sample=args.device_sample)
-        return Engine(be, Config(max_model_len=be.max_len, max_num_seqs=args.batch)), be.vocab_size
+        return Engine(be, Config(max_model_len=be.max_len, max_num_seqs=args.batch), **mode), be.vocab_size
+    if args.ref:
+        from goethe_engine.ref import RefModel, TorchBackend
+        ctx = args.prompt + args.tokens + 64
+        be = TorchBackend(RefModel(vocab=args.vocab), num_blocks=args.batch * (ctx // 16 + 2), block_size=16, max_seqs=args.batch)
+        return Engine(be, Config(max_model_len=ctx, max_num_seqs=args.batch), **mode), be.vocab_size
     from goethe_engine import api
     mo = api.Model(args.pack, args.weights[0] if len(args.weights) == 1 else args.weights, B=args.batch, device=args.device,
                    numerics=args.numerics, config=dict(max_num_seqs=args.batch))
@@ -125,6 +132,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="bench/timeline.py")
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument("--nop", action="store_true", help="a CPU backend returning zero logits: the engine alone")
+    src.add_argument("--ref", action="store_true", help="the CPU reference model (torch)")
     src.add_argument("--pack", help="signed pack (.gcpack, signature in FILE.sig)")
     ap.add_argument("--weights", nargs="+", default=[])
     ap.add_argument("--device", type=int, default=0)
@@ -134,8 +142,9 @@ def main(argv=None):
     ap.add_argument("--batch", type=int, default=4, help="requests, all admitted at once")
     ap.add_argument("--prompt", type=int, default=512, help="prompt tokens per request")
     ap.add_argument("--tokens", type=int, default=64, help="tokens per request")
-    ap.add_argument("--vocab", type=int, default=1024, help="--nop: logits per row (the host sampler's width)")
+    ap.add_argument("--vocab", type=int, default=1024, help="--nop, --ref: logits per row (the host sampler's width)")
     ap.add_argument("--temperature", type=float, default=0.0, help="0: greedy; above 0: sampled, seed = request index")
+    ap.add_argument("--mode", choices=("rl",), help="the engine's mode (rl: logprobs of every sampled token, host-scored)")
     ap.add_argument("--rows", action="store_true", help="one JSON line per step before the summary")
     args = ap.parse_args(argv)
     eng, vocab = engine(args)
@@ -147,7 +156,7 @@ def main(argv=None):
         for r in rows:
             print(json.dumps(r))
     print(json.dumps(dict(workload=dict(batch=args.batch, prompt=args.prompt, tokens=args.tokens, vocab=vocab, temperature=args.temperature,
-                                        backend="nop" if args.nop else args.pack, device_us=args.device_us if args.nop else None),
+                                        backend="nop" if args.nop else "ref" if args.ref else args.pack, mode=args.mode, device_us=args.device_us if args.nop else None),
                           **summary(rows))))
     return rows
 

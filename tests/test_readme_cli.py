@@ -4,7 +4,7 @@ import re
 
 import pytest
 
-from goethe_engine import cli, index, numerics_kw, pack, serve
+from goethe_engine import cli, index, numerics_kw, pack, rl, serve
 
 README = open(os.path.join(os.path.dirname(__file__), "..", "README.md"), encoding="utf-8").read()
 FLAG = re.compile(r"(?<![\w-])(--[a-z][a-z-]*)")
@@ -22,6 +22,7 @@ IDX, PK = index.parser(), pack.parser()
 # command -> (flag group, parser): the commands of one parser share its flag set
 GROUPS = {
     "serve": ("serve", serve.parser()),
+    "rl check": ("rl", rl.parser()),
     "turn": ("turn", cli.turn_parser()),
     "index verify": ("index", IDX),
     "index build": ("index", IDX),

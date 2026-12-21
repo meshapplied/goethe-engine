@@ -8,6 +8,7 @@ or cached; an abort gives its blocks back; a refusal is a coded 400; a device fa
 CONF_PACK is the one switch: set, the toy packs are skipped and the same properties run on that pack (CONF_TOKENIZER, a Hugging Face directory,
 adds the HTTP ones: refusals and the fault; the fault needs the mock's injection, so on a device kill -9 the server under load instead). Each
 test states its property; one the pack cannot show (no prefix cache, no pair) is skipped with the reason."""
+import copy
 import json
 import os
 import random
@@ -149,6 +150,21 @@ def test_a_turn_served_from_the_cache_gives_the_tokens_of_a_cold_run(subject):
         assert e.metrics()["prefix_hit_tokens"] - hit >= len(t1) // 2, "turn 2 hit the cache"
         assert got == drive(cold, [("c", t2, sp)])["c"]
     e.check()
+
+
+def test_a_rollout_logprob_is_the_logprob_prefill_scores(subject):
+    """What an RL trainer needs: the log-probability of each sampled token is the same alone and batched, and equals the one scoring the
+    sequence (prefill rows, no cache) gives it (goethe_engine.rl.check; `goethe-engine rl check` on a pack)."""
+    from goethe_engine import numerics_kw as NK, rl
+    if NK.ORDER.index(NK.tier(subject.m.backend)) < NK.ORDER.index("invariant"):
+        pytest.skip("a tolerance bucket owes no bitwise logprobs")
+    if not subject.runner().caps["logits"]:
+        pytest.skip("this handle returns device tokens only: no host logits to score")
+    m = copy.copy(subject.m)   # the handle's backend, a runner in rl mode (its logprobs are the host's, never a device's)
+    m._mode = "rl"
+    m._configure(dict(max_model_len=subject.ctx))
+    r = rl.check(m.runner, requests=min(4, subject.lanes), tokens=6)
+    assert r["ok"], r
 
 
 def test_one_request_gives_one_output_over_many_trials(subject):
