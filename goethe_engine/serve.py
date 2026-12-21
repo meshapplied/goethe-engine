@@ -160,6 +160,7 @@ STALL_FLOOR_S, STALL_STEPS = 30.0, 100   # the watchdog: a step may take STALL_S
 RID = re.compile(r"[\w.:-]{1,128}")        # a client's X-Request-Id we echo; anything else is replaced
 HIST = {"time_to_first_token_seconds": (0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10),   # serve's latencies: histogram bucket bounds
         "inter_token_latency_seconds": (0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1)}
+OLD_RECEIPTS = 64   # rl mode: replaced receipts still served under their ids, the newest this many
 KIND_WORD = {"decoder": "text", "embedding": "embedding", "encoder-decoder": "speech", "media": "speech"}   # the words customers see
 
 
@@ -179,7 +180,7 @@ class Server:
         self.lock, self.glock, self.instruction = threading.Lock(), threading.Lock(), None   # glock: the grammar compiler's build only
         self.pending, self.wake, self.stop, self.dead, self.active = {}, threading.Event(), False, None, 0   # active: POSTs being answered
         self.created = int(time.time())
-        self.receipt, self.old = None, []   # old: the receipts an rl weight update replaced, still served under their ids
+        self.receipt, self.old, self.weights_dir = None, [], None   # old: receipts an rl weight update replaced (OLD_RECEIPTS newest), still served
         self.rl = getattr(engine, "mode", None) == "rl"
         self.hist = {k: [[0] * (len(b) + 1), 0.0] for k, b in HIST.items()}   # per bucket (the last: above every bound), sum
         self.thread = threading.Thread(target=self._loop, daemon=True, name="engine")
@@ -234,11 +235,22 @@ class Server:
             if self.dead:
                 raise ApiError(503, f"engine stopped: {self.dead}", "server_error", code="device_fault")
         policy = job.result()
-        r = dict(self.receipt, policy=policy)
-        r["id"] = receipt_id(r)
-        self.old.append(self.receipt)
-        self.receipt = r
+        r = self.receipt_of(policy)
+        with self.lock:   # waiters wake in any order: the served receipt is the newest policy's
+            new = policy["version"] > self.receipt["policy"]["version"]
+            self.old.append(self.receipt if new else r)
+            del self.old[:-OLD_RECEIPTS]
+            self.receipt = r if new else self.receipt
         return policy, r
+
+    def receipt_of(self, policy):
+        """The receipt naming the policy a request ran on (rl mode: its final stats), else the open's."""
+        r = self.receipt
+        if not policy or r is None or r.get("policy") == policy:
+            return r
+        r = dict(r, policy=policy)
+        r["id"] = receipt_id(r)
+        return r
 
     def fault(self, e):
         """a device fault outside the engine loop (embedding, media): /health turns 503 and new requests are refused, so a supervisor restarts."""
@@ -573,8 +585,16 @@ class Handler(BaseHTTPRequestHandler):
         w = [w] if isinstance(w, str) else w
         if not (isinstance(w, list) and w and all(isinstance(x, str) for x in w)):
             raise ApiError(400, "weights is a file path or a list of them", code="invalid_parameter", param="weights")
+        d = self.srv.weights_dir
+        if d is None:
+            raise ApiError(400, "no weights directory: serve --rl-weights-dir DIR names the one the server reads", code="refused", param="weights")
+        w = [os.path.realpath(os.path.join(d, x)) for x in w]   # relative to it, or absolute inside it; links resolved
+        if any(os.path.commonpath([d, x]) != d for x in w):
+            raise ApiError(400, "weights must be files inside --rl-weights-dir", code="refused", param="weights")
         try:
             policy, r = self.srv.update(w)
+        except DeviceFault:
+            raise   # the engine stopped: 503 (_post)
         except EngineError as e:
             raise ApiError(400, str(e), code=e.code, param=e.param)
         self._json(200, dict(policy=policy, receipt=r["id"]))
@@ -796,6 +816,7 @@ class Handler(BaseHTTPRequestHandler):
                     started = True
                 if o.finished:
                     engine_done.add(o.index)
+                    w.policy = o.stats.get("policy")
                     if o.index == 0:
                         cached = o.stats.get("cached_tokens")
                 plp = o.prompt_logprobs or plp
@@ -995,11 +1016,13 @@ class ChatOut:
         self.cid = ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex[:24]
         self.obj = "text_completion" if not chat else "chat.completion.chunk" if body.get("stream") else "chat.completion"
         self.lp_on = body.get("logprobs") not in (None, False) or h.srv.rl   # rl mode: always
+        self.policy = None   # rl mode: the policy the request ran on, once a choice finished
 
-    def mk(self, ch, **kw):
-        r = self.h.srv.receipt
+    def mk(self, ch, receipt=False, **kw):
+        r = self.h.srv.receipt_of(self.policy)
         fp = dict(system_fingerprint="fp_" + r["id"][5:]) if r else {}   # fp_<receipt id>: the id the receipt is served under
-        return dict(id=self.cid, object=self.obj, created=int(time.time()), model=self.h.srv.name, choices=ch, **fp, **kw)
+        return dict(id=self.cid, object=self.obj, created=int(time.time()), model=self.h.srv.name, choices=ch, **fp, **kw,
+                    **(dict(x_goethe_receipt=r) if receipt else {}))
 
     def delta(self, i, k, v, c=None):
         lp = {"logprobs": self.lps(c, c.unsent())} if self.lp_on and c else {}
@@ -1031,7 +1054,7 @@ class ChatOut:
         self.h._sse(self.mk([self.delta(i, k, v, c)]))
 
     def finish(self, i, c):
-        self.h._sse(self.mk([dict(self.delta(i, "content", "", c), finish_reason=c.finish)], x_goethe_receipt=self.h.srv.receipt))
+        self.h._sse(self.mk([dict(self.delta(i, "content", "", c), finish_reason=c.finish)], receipt=True))
 
     def done(self, u):
         if self.usage_on:
@@ -1050,7 +1073,7 @@ class ChatOut:
             msg = dict(role="assistant", content=c.text if c.text or not c.calls else None)
             msg.update({k: v for k, v in (("reasoning_content", c.reasoning), ("tool_calls", c.calls)) if v})
             return dict(index=i, finish_reason=c.finish, message=msg, **lp)
-        return self.mk([final(i, c) for i, c in enumerate(chs)], usage=u, x_goethe_receipt=self.h.srv.receipt)
+        return self.mk([final(i, c) for i, c in enumerate(chs)], usage=u, receipt=True)
 
 
 class MessagesOut:
@@ -1331,8 +1354,8 @@ def parser():
     ap.add_argument("--max-running-requests", type=int)
     ap.add_argument("--max-waiting-requests", type=positive, metavar="N",
                     help="maximum requests waiting beyond running capacity before rejecting with HTTP 429 (default: 4 x running)")
-    ap.add_argument("--request-timeout", type=positive_float, metavar="S",
-                    help="per-request wall timeout in seconds before cancelling and returning HTTP 504")
+    ap.add_argument("--request-timeout", type=positive_float, metavar="S", default=3600.0,
+                    help="per-request wall timeout in seconds before cancelling and returning HTTP 504 (default 3600: no handler waits forever)")
     ap.add_argument("--max-num-batched-tokens", type=positive, help="tokens one engine step runs at most (prefill chunks and decodes; default 2048)")
     ap.add_argument("--long-prefill-token-threshold", type=positive,
                     help="cap one long prompt's prefill chunk per step so decodes and short prompts share the step (default: uncapped)")
@@ -1352,6 +1375,7 @@ def parser():
                                                                     "paged pool; at least --context-length, which it needs)")
     ap.add_argument("--mode", choices=sorted(registry.MODES), help="run the decoder engine in a mode (rl: rollouts whose logprobs a trainer reproduces; "
                                                                    "needs --numerics invariant or reference, no --dp)")
+    ap.add_argument("--rl-weights-dir", metavar="DIR", help="--mode rl: the one directory POST /v1/rl/weights reads files from (unset: none)")
     ap.add_argument("--ref", action="store_true", help="CPU reference model (dev, tests)")
     ap.add_argument("--ref-type", choices=("decoder", "embedding", "encoder-decoder"), default="decoder", help="model type of the --ref model")
     ap.add_argument("--overlay", action="append", metavar="FILE", help="signed overlay of the pack (more arches, formats): repeatable")
@@ -1370,6 +1394,7 @@ def make_server(args):
                max_waiting_requests=getattr(args, "max_waiting_requests", None),
                request_timeout=getattr(args, "request_timeout", None))
     s.instruction = getattr(args, "instruction", None)
+    s.weights_dir = getattr(args, "rl_weights_dir", None) and os.path.realpath(args.rl_weights_dir)
     s.receipt = make_receipt(getattr(eng, "backend", None), args, getattr(eng, "policy", None))
     s.thread.start()
     s.watchdog.start()

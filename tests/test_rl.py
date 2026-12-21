@@ -84,7 +84,7 @@ def test_rl_mode_accepts_drafts_exactly_and_refuses_what_it_cannot_reproduce():
     with pytest.raises(UnsupportedParameter) as x:
         e.add_request("r", [1, 2, 3], SP(temperature=1.0, accept="rejection"))
     assert x.value.param == "accept"
-    e.add_request("x", [1, 2, 3], SP(accept="exact"))
+    e.add_request("x", [1, 2, 3], SP(temperature=1.0, accept="exact"))
     assert e.live["x"][0].params.accept == "exact"
     with pytest.raises(InvalidParameter):
         ref_engine(mode="nope")
@@ -238,10 +238,15 @@ from test_serve import call, sse
 
 
 @pytest.fixture(scope="module")
-def rl_srv():
+def wdir(tmp_path_factory):
+    return tmp_path_factory.mktemp("weights")
+
+
+@pytest.fixture(scope="module")
+def rl_srv(wdir):
     from goethe_engine import serve
     args = serve.parser().parse_args(["--ref", "--mode", "rl", "--port", "0", "--served-model-name", "ref", "--api-key", "k",
-                                      "--max-running-requests", "4", "--context-length", "128"])
+                                      "--max-running-requests", "4", "--context-length", "128", "--rl-weights-dir", str(wdir)])
     httpd, s = serve.make_server(args)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{httpd.server_address[1]}", s
@@ -255,7 +260,7 @@ def test_http_rl_mode_returns_logprobs_unasked_scores_a_prompt_and_names_the_pol
     lp = j["choices"][0]["logprobs"]
     assert st == 200 and len(lp["token_logprobs"]) == 4 and all(x < 0 for x in lp["token_logprobs"])
     assert j["x_goethe_receipt"]["policy"] == dict(version=0, sha256=None) and j["x_goethe_receipt"] == s.receipt
-    st, c = call(base, "/v1/chat/completions", dict(messages=[{"role": "user", "content": "hi"}], max_tokens=3, temperature=0))
+    st, c = call(base, "/v1/chat/completions", dict(messages=[{"role": "user", "content": "hi"}], max_tokens=3, seed=1))
     assert st == 200 and len(c["choices"][0]["logprobs"]["content"]) == 3
     evs = sse(base, "/v1/completions", dict(prompt="hi", max_tokens=2))   # streamed too
     assert sum(len(e["choices"][0]["logprobs"]["token_logprobs"]) for e in evs if e["choices"][0].get("logprobs")) == 2
@@ -265,8 +270,8 @@ def test_http_rl_mode_returns_logprobs_unasked_scores_a_prompt_and_names_the_pol
     assert call(base, "/v1/completions", dict(prompt="hello", max_tokens=0))[0] == 400
 
 
-def test_http_weight_update_swaps_the_policy_and_every_receipt_stays_served(rl_srv, tmp_path):
-    base, s = rl_srv
+def test_http_weight_update_swaps_the_policy_and_every_receipt_stays_served(rl_srv, wdir):
+    base, s, tmp_path = *rl_srv, wdir
     ask = lambda: call(base, "/v1/completions", dict(prompt="hello", max_tokens=6, temperature=1.0, seed=2))[1]
     before = ask()
     torch.save(weights(1, 257), tmp_path / "w1.pt")
@@ -277,7 +282,7 @@ def test_http_weight_update_swaps_the_policy_and_every_receipt_stays_served(rl_s
     assert after["choices"][0]["text"] != before["choices"][0]["text"]
     assert call(base, "/v1/receipts/" + before["x_goethe_receipt"]["id"])[1] == before["x_goethe_receipt"]   # the old one still resolves
     assert call(base, "/v1/receipts/" + j["receipt"])[1] == after["x_goethe_receipt"]
-    for body in (dict(weights=7), dict(weights=[]), dict(), dict(weights=str(tmp_path / "missing.pt"))):
+    for body in (dict(weights=7), dict(weights=[]), dict(), dict(weights=str(tmp_path / "missing.pt")), dict(weights="missing.pt")):
         st, e = call(base, "/v1/rl/weights", body)
         assert st == 400 and e["error"]["code"] in ("invalid_parameter", "refused"), e
     torch.save(dict(weights(1, 257), emb=torch.zeros(3)), tmp_path / "bad.pt")
@@ -314,3 +319,161 @@ def test_rl_mode_with_a_host_drafter_keeps_every_logprob_and_exact_acceptance():
     assert e.m["spec_drafted"] > 0 and e.m["spec_accepted"] > 0
     with pytest.raises(UnsupportedParameter):
         e.add_request("y", [1, 2, 3], SP(temperature=1.0, accept="rejection"))
+
+
+from goethe_engine.errors import DeviceFault
+
+
+def test_an_abort_queued_behind_a_weight_update_is_honoured_at_once():
+    """critic 1.1: the update's barrier holds new work, not aborts (a client gone, a request timeout)."""
+    e = ref_engine(mode="rl")
+    e.add_request("long", [3, 9, 27], SP(max_tokens=50, temperature=1.0, seed=1, ignore_eos=True))
+    e.step()
+    job = e.update_weights(weights(0))
+    e.abort("long")
+    n = 0
+    while e.has_work():
+        n += sum(len(o.token_ids) for o in e.step())
+    assert n <= 2 and job.result(0)["version"] == 1 and e.metrics()["aborted"] == 1
+
+
+def test_a_device_fault_during_an_update_is_the_job_s_error_never_a_null_policy():
+    """critic 1.2: the engine stops on the fault, and whoever waits on the job sees it, not success with policy None."""
+    class Boom(TorchBackend):
+        def update_weights(self, w):
+            raise DeviceFault("xid 79")
+    e = ref_engine(Boom, mode="rl")
+    job = e.update_weights({})
+    with pytest.raises(DeviceFault):
+        e.step()
+    with pytest.raises(DeviceFault, match="xid 79"):
+        job.result(0)
+    assert e.policy["version"] == 0
+
+
+def test_a_score_refuses_n_above_one_typed():
+    """critic 1.4: a score has one answer; n=2 waited forever for a second."""
+    with pytest.raises(InvalidParameter) as x:
+        ref_engine().add_request("s", [3, 9, 27, 5], SP(max_tokens=0, prompt_logprobs=0, n=2, temperature=1.0))
+    assert x.value.param == "n"
+
+
+def test_serve_bounds_every_request_by_default():
+    from goethe_engine import serve
+    assert 0 < serve.parser().parse_args(["--ref"]).request_timeout < float("inf")
+
+
+def test_http_a_score_with_n_two_answers_400_at_once(rl_srv):
+    base, _ = rl_srv
+    st, e = call(base, "/v1/completions", dict(prompt="hello", max_tokens=0, prompt_logprobs=0, n=2, temperature=1))
+    assert st == 400 and e["error"]["param"] == "n", e
+
+
+def test_rl_mode_open_turns_off_a_prefix_cache_its_check_never_hit():
+    """critic 1.3: block_size 64 = max_model_len, so no prompt of the check shares a block; the check passed with cached_tokens 0 and the
+    cache stayed on, unproved."""
+    e = Engine(TorchBackend(RefModel(seed=0), 16, 64), Config(max_model_len=64), mode="rl")
+    assert e.kv.cache is None and e.kv.snaps is None and e.cfg.prefix_cache is False
+    assert ref_engine(mode="rl").kv.cache is not None   # where the check hit, the cache stays
+
+
+@pytest.mark.parametrize("kw", [dict(requests=1), dict(requests=0), dict(tokens=0), dict(tol=float("nan")), dict(tol=-1.0)])
+def test_the_check_refuses_sizes_that_prove_nothing_typed(kw):
+    """critic 1.3 / 1.8: one request has no neighbour and no cache hit, no token compares nothing; a NaN tolerance passes everything."""
+    with pytest.raises(InvalidParameter):
+        rl.check(ref_engine(), **kw)
+
+
+def test_the_cli_refuses_a_vacuous_check(capsys):
+    assert cli.main(["rl", "check", "--ref", "--requests", "1", "--tokens", "1"]) == 1
+
+
+@pytest.mark.parametrize("kw", [dict(logit_bias=((5, 100.0),)), dict(top_k=1), dict(top_p=0.5), dict(min_p=0.1), dict(temperature=2.0),
+                                dict(temperature=0.0), dict(repetition_penalty=1.2), dict(presence_penalty=1.0), dict(frequency_penalty=1.0),
+                                dict(allowed_token_ids=(1, 2)), dict(min_tokens=2), dict(grammar=("regex", "a+"))])
+def test_rl_mode_refuses_a_parameter_that_reshapes_the_sampling_distribution(kw):
+    """critic 1.7: the returned logprob is the model's own log-softmax; a request sampled from another distribution would carry a logprob that
+    is not its behaviour probability."""
+    k = next(iter(kw))
+    with pytest.raises(UnsupportedParameter) as x:
+        ref_engine(mode="rl").add_request("r", [1, 2, 3], SP(**dict(dict(temperature=1.0), **kw)))
+    assert x.value.param == k
+    if k != "grammar":   # the bare engine has no grammar compiler
+        ref_engine(mode="rl").add_request("s", [1, 2, 3], SP(**dict(dict(max_tokens=0, prompt_logprobs=0), **kw)))   # a score samples nothing
+        ref_engine().add_request("r", [1, 2, 3], SP(**dict(dict(temperature=1.0), **kw)))
+
+
+def test_http_rl_mode_refuses_logit_bias_400(rl_srv):
+    base, _ = rl_srv
+    st, e = call(base, "/v1/completions", dict(prompt="hello", max_tokens=2, seed=1, logit_bias={"65": 100}))
+    assert st == 400 and e["error"]["code"] == "unsupported_parameter" and e["error"]["param"] == "logit_bias", e
+
+
+def test_parallel_updates_leave_the_newest_policy_s_receipt_served_and_keep_a_bounded_few():
+    """critic 1.6: updates answered in any wake-up order swapped the receipt in that order, so the served one could be a policy behind;
+    and every replaced receipt was kept forever."""
+    from goethe_engine import serve
+    def job(v):
+        j = rl.Update(None)
+        j.policy = dict(version=v, sha256=str(v))
+        j.done.set()
+        return j
+    jobs = []
+    s = serve.Server(N(mode="rl", update_weights=lambda w: jobs.pop(0)), None, "m", 64)
+    s.receipt = serve.make_receipt(None, None, dict(version=0, sha256=None))
+    jobs += [job(2), job(1)]          # version 2 ran last on the engine, but its waiter woke first
+    s.update(["a"]), s.update(["b"])
+    assert s.receipt["policy"]["version"] == 2 and {r["policy"]["version"] for r in s.old} == {0, 1}
+    jobs += [job(v) for v in range(3, 400)]
+    for _ in range(3, 400):
+        s.update(["c"])
+    assert s.receipt["policy"]["version"] == 399 and len(s.old) == serve.OLD_RECEIPTS and s.old[-1]["policy"]["version"] == 398
+
+
+def test_http_a_completion_s_receipt_names_the_policy_it_ran_on_not_the_server_s_latest(rl_srv):
+    """critic 1.6: the receipt was the server's current one, which a concurrent update may already have moved."""
+    base, s = rl_srv
+    cur = s.receipt
+    s.receipt = dict(cur, policy=dict(version=999, sha256="x"))   # the server's receipt ahead of the engine, as mid-update
+    try:
+        j = call(base, "/v1/completions", dict(prompt="hello", max_tokens=2, seed=1))[1]
+        evs = sse(base, "/v1/completions", dict(prompt="hello", max_tokens=2, seed=1))
+    finally:
+        s.receipt = cur
+    r = j["x_goethe_receipt"]
+    assert r["policy"] == s.engine.policy and r["id"] == serve_receipt_id(r) and j["system_fingerprint"] == "fp_" + r["id"][5:]
+    assert [e["x_goethe_receipt"]["policy"] for e in evs if "x_goethe_receipt" in e] == [s.engine.policy]
+
+
+def serve_receipt_id(r):
+    from goethe_engine import serve
+    return serve.receipt_id(r)
+
+
+@pytest.mark.parametrize("f", ["list.pt", "floats.pt", "tensor.pt"])
+def test_http_weights_that_are_no_tensor_mapping_are_refused_typed(rl_srv, wdir, f):
+    """critic 1.5: torch.save([1, 2, 3]), {name: 1.0} or a bare tensor dropped the connection (TypeError, AttributeError in the handler)."""
+    base, s = rl_srv
+    w = s.engine.backend.m.state()
+    torch.save({"list.pt": [1, 2, 3], "floats.pt": {k: 1.0 for k in w}, "tensor.pt": torch.zeros(3)}[f], wdir / f)
+    st, e = call(base, "/v1/rl/weights", dict(weights=f))
+    assert st == 400 and e["error"]["code"] == "refused", e
+
+
+def test_http_weights_come_only_from_the_configured_directory(rl_srv, wdir, tmp_path):
+    """critic 1.5: any server path for any key holder, the loader's error echoed (/etc/passwd)."""
+    base, s = rl_srv
+    torch.save(weights(1, 257), tmp_path / "w.pt")
+    for p in ("/etc/passwd", str(tmp_path / "w.pt"), "../" + tmp_path.name + "/w.pt"):
+        st, e = call(base, "/v1/rl/weights", dict(weights=p))
+        assert st == 400 and e["error"]["code"] == "refused" and "passwd" not in e["error"]["message"].replace(p, ""), e
+        assert "Weights only load" not in e["error"]["message"]
+    from goethe_engine import serve
+    httpd, s2 = serve.make_server(serve.parser().parse_args(["--ref", "--mode", "rl", "--port", "0", "--context-length", "128"]))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:   # no directory configured: no file is read
+        st, e = call(f"http://127.0.0.1:{httpd.server_address[1]}", "/v1/rl/weights", dict(weights=str(tmp_path / "w.pt")), key=None)
+        assert st == 400 and e["error"]["code"] == "refused" and "--rl-weights-dir" in e["error"]["message"] and s2.engine.policy["version"] == 0
+    finally:
+        httpd.shutdown()
+        s2.stop = True

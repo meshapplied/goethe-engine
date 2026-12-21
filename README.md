@@ -67,13 +67,14 @@ Exit 1: pack or flag refused, or `--pack`/`--weights` missing without `--ref`.
   spec cell stands in where the pack has no pack check record), `--tokenizer DIR`, `--instruction TEXT` (media models), `--device N`, `--dp N` (data parallel: N replicas on devices 0 .. N-1, routed by cached prefix then load)
 - `--host H`, `--port P`, `--api-key K`, `--served-model-name S`, `--context-length N`, `--max-running-requests N`,
   `--max-waiting-requests N` (reject excess waiting requests with HTTP 429; default 4 x running),
-  `--request-timeout S` (per-request wall timeout in seconds before cancelling and returning HTTP 504; default unbounded),
+  `--request-timeout S` (per-request wall timeout in seconds before cancelling and returning HTTP 504; default 3600, so no handler waits forever),
   `--max-num-batched-tokens N` (tokens one engine step runs at most, prefill chunks and decodes; default 2048),
   `--long-prefill-token-threshold N` (cap one long prompt's prefill chunk per step so decodes and short prompts share the step; default uncapped)
 - `--numerics TIER` (below), `--act auto|a8|a16`, `--kv auto|f16|fp8|fp4_e4m3_b16`
 - `--kv-pool-tokens N`: the KV pool holds N tokens instead of filling the device's free memory; needs a `--context-length` of at most
   N (one request at the served context), refused when it does not fit the free memory or the pack keeps no paged pool
 - `--mode rl`: the rl mode (below); one decoder engine, so no `--dp`, no embedding or speech model
+- `--rl-weights-dir DIR`: with `--mode rl`, the one directory `POST /v1/rl/weights` reads files from (unset: none)
 - `--ref`, `--ref-type decoder|embedding|encoder-decoder`
 
     goethe-engine serve --pack model.gcpack --weights model.gguf --numerics invariant
@@ -82,7 +83,7 @@ Exit 1: pack or flag refused, or `--pack`/`--weights` missing without `--ref`.
 
 Opens the engine as `serve` does in rl mode (so a tolerance pack is refused, exit 1) and runs a few seeded requests that share a prefix on it, checking, bit for bit (`--tol` allows a difference): `batch` the same tokens and logprobs alone and batched with staggered
 arrivals; `phase` the logprob decoding returned for each token equals the one prefill scoring gives it, alone and batched (`score_batch`). Prints `{"ok", "tol", "max_abs", "cached_tokens"}`; exit 0 when
-every difference is within `--tol`, 1 when not or when the open is refused. The same function, `goethe_engine.rl.check(engine)`, is what the engine runs on its prefix cache in rl mode (below).
+every difference is within `--tol`, 1 when not, when the open is refused or when the sizes prove nothing (fewer than 2 requests, no token, a `--tol` not finite and >= 0). The same function, `goethe_engine.rl.check(engine)`, is what the engine runs on its prefix cache in rl mode (below).
 
 - `--ref` (the CPU reference model), or `--pack FILE` and `--weights PATH...`, `--numerics TIER`, `--device N`
 - `--requests N` (4), `--tokens N` (6), `--tol X` (0)
@@ -287,7 +288,9 @@ a check fails.
 computes for it. It is the engine's own primitives, switched on together; off, the engine reads none of it.
 
 - Refused at open, typed (`refused`), unless the bucket's tier is `invariant` or `reference` (`--numerics invariant`), and with a prefix cache unless the consistency check below passes on it
-  at open (else open with `prefix_cache=False`).
+  at open (else open with `prefix_cache=False`). A check that no cached block served (`cached_tokens` 0, such as a block as long as the context) proves nothing: the open turns the cache off.
+- Sampled from the model's own distribution: a request that generates takes temperature 1 and nothing that reshapes it (`top_k`, `top_p`, `min_p`, penalties, `logit_bias`,
+  `allowed_token_ids`, `min_tokens`, a grammar; greedy too), else `unsupported_parameter`, so the logprob returned is the sampled token's behaviour probability. A score samples nothing and takes any.
 - Every sampled token's log-probability comes back (`RequestOutput.logprobs`; `logprobs: true` is implied over HTTP), computed on the host from the row's raw logits by the same function that scores a prompt, never by a device.
   A request's own `logprobs` N still adds its top N. Draft acceptance is exact (`accept: "rejection"` is `unsupported_parameter`).
 - Scoring: `max_tokens: 0` with `prompt_logprobs: N` (any mode) runs the prefill rows of the given tokens through the same step path and samples nothing; it needs two tokens.
@@ -297,10 +300,11 @@ computes for it. It is the engine's own primitives, switched on together; off, t
   Every request's final `stats` carries `policy`.
 - Cost: nothing when off (the checks are `None` tests per request, none per token). On, one O(vocabulary) float64 log-softmax per sampled token on the host (`bench/timeline.py --ref|--nop --mode rl`):
   about 0.4 ms a token at a 152k vocabulary on one core, and the row has to come back to the host, so a device that samples without logits loses that path.
-- HTTP: every choice carries `logprobs` without asking, `x_goethe_receipt` carries `policy` (and `system_fingerprint` follows it; each earlier receipt still resolves at `/v1/receipts/rcpt_<id>`), and
-  `max_tokens: 0` with `prompt_logprobs` scores the prompt. `POST /v1/rl/weights` `{"weights": "FILE" | ["FILE", ...]}` (the server's own files; the API key applies) runs the update above and answers
-  `{"policy": {"version", "sha256"}, "receipt": "rcpt_<id>"}` once it ran; 400 `refused` when the weights do not match the model or the backend cannot update. The route exists only in this mode (else 404). A request that
-  finishes while an update runs may carry the newer policy in its receipt header; its tokens are the older policy's (`stats.policy` over the API is exact).
+- HTTP: every choice carries `logprobs` without asking, `x_goethe_receipt` carries the `policy` the request ran on (its `stats.policy`, whatever update ran since; `system_fingerprint` follows it;
+  the 64 receipts before the current one still resolve at `/v1/receipts/rcpt_<id>`), and `max_tokens: 0` with `prompt_logprobs` (`n` 1) scores the prompt. `POST /v1/rl/weights`
+  `{"weights": "FILE" | ["FILE", ...]}` reads files only inside `--rl-weights-dir DIR` (a name relative to it, or an absolute path inside it; unset: every update is `refused`; the API key applies),
+  runs the update above and answers `{"policy": {"version", "sha256"}, "receipt": "rcpt_<id>"}` once it ran; 400 `refused` when a path is outside the directory, the file is no tensor mapping,
+  the weights do not match the model or the backend cannot update; 503 when the device faults. The route exists only in this mode (else 404). Updates answered in any order leave the newest policy's receipt served.
 
 ### Numerics tiers
 

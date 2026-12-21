@@ -4,17 +4,27 @@ Rollout logprobs must equal what a trainer computes for the same tokens, so the 
 independent of everything beside it (tier invariant or reference), returns the log-probability of every sampled token, scores a given
 sequence through the prefill path (max_tokens 0 with prompt_logprobs), and swaps weights between steps with a policy version on every
 answer. Off, the engine reads none of it."""
+import math
 import threading
 from dataclasses import replace
 
 from . import numerics_kw as NK
 from .sampling import SamplingParams
-from .errors import DeviceFault, Refused, UnsupportedParameter
+from .errors import DeviceFault, EngineError, InvalidParameter, Refused, UnsupportedParameter
+
+# parameter -> the value that leaves the sampling distribution the model's own softmax, the one whose log the mode returns
+OWN = dict(temperature=1.0, top_p=1.0, top_k=0, min_p=0.0, repetition_penalty=1.0, presence_penalty=0.0, frequency_penalty=0.0, logit_bias=(),
+           allowed_token_ids=(), min_tokens=0, grammar=None)
 
 
 def admit(p):
     """The request as the mode runs it: its sampled tokens' log-probabilities always returned, acceptance exact (a rejection-sampled
-    round is not the target's own sample, so no trainer reproduces it)."""
+    round is not the target's own sample, so no trainer reproduces it), and sampled from the model's own distribution: a parameter that
+    reshapes it (greedy included) would make the returned logprob not the sampled token's behaviour probability. A score samples nothing."""
+    k = p.max_tokens and next((k for k, v in OWN.items() if getattr(p, k) != v), None)
+    if k:
+        raise UnsupportedParameter(f"rl mode samples from the model's own distribution (temperature 1, nothing else): {k} reshapes it, so the "
+                                   "logprob returned would not be the sampled token's", k)
     if p.accept not in (None, "exact"):
         raise UnsupportedParameter("rl mode accepts drafts exactly: a rejection-sampled token is not the target's own sample", "accept")
     return replace(p, logprobs=0 if p.logprobs is None else p.logprobs, accept="exact")
@@ -54,6 +64,8 @@ def check(e, only=None, requests=4, tokens=6, tol=0.0):
              generated token equals the one decoding returned
     {"ok", "tol", "max_abs": {name: largest |difference| (inf: tokens or lengths differ)}, "cached_tokens"}; ok when every one is <= tol
     (0: bit for bit, what a batch-invariant backend owes). only: a subset of the names."""
+    if requests < 2 or tokens < 1 or not 0 <= tol < math.inf:
+        raise InvalidParameter("rl check needs requests >= 2 (a neighbour, a cache hit), tokens >= 1 and a finite tol >= 0", "requests")
     V, bs, cfg = e.backend.vocab_size, e.backend.geometry.block_size, e.cfg
     want = lambda k: only is None or k in only
     head = [1 + j * 5 % (V - 1) for j in range(max(2, min(2 * bs + 1, cfg.max_model_len // 4)))]
@@ -77,7 +89,8 @@ def check(e, only=None, requests=4, tokens=6, tol=0.0):
 
 
 def enter(e):
-    """Put engine e (idle, built) in rl mode: refuse a backend below the invariant tier, pin what else breaks a row's independence."""
+    """Put engine e (idle, built) in rl mode: refuse a backend below the invariant tier, pin what else breaks a row's independence, and keep
+    a prefix cache only where the check hit it and changed nothing (a check that hit nothing proved nothing: the cache goes off)."""
     t = NK.tier(e.backend)
     if NK.ORDER.index(t) < NK.ORDER.index("invariant"):
         raise Refused(f"rl mode needs numerics tier invariant or reference: this backend's is {t} (serve --numerics invariant)")
@@ -89,6 +102,9 @@ def enter(e):
         e.kv.flush()
         if not r["ok"]:
             raise Refused(f"rl mode: this backend's prefix cache changes logprobs (max {r['max_abs']['phase']:g}): open with prefix_cache=False")
+        if not r["cached_tokens"]:
+            e.kv.cache = e.kv.snaps = None
+            e.cfg = replace(e.cfg, prefix_cache=False)
 
 
 class Update:
@@ -102,10 +118,13 @@ class Update:
             sha = e.backend.update_weights(self.weights)   # verifies before it copies: a refusal leaves the old weights
             e.kv.flush()
             e.policy = self.policy = dict(version=e.policy["version"] + 1, sha256=sha)
-        except DeviceFault:
-            raise   # the handle is poisoned: the engine stops (waiters see it dead)
-        except Exception as x:
+        except DeviceFault as x:
             self.error = x
+            raise   # the handle is poisoned: the engine stops, and the waiter sees the fault
+        except EngineError as x:
+            self.error = x
+        except Exception as x:   # a file that is no tensor mapping, a backend's own bug: refused typed, never an untyped crash in the waiter
+            self.error = Refused(f"weights refused: {type(x).__name__}: {x}")
         finally:
             self.done.set()
 
