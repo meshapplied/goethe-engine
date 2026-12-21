@@ -82,7 +82,7 @@ Exit 1: pack or flag refused, or `--pack`/`--weights` missing without `--ref`.
 
 Opens the engine as `serve` does in rl mode (so a tolerance pack is refused, exit 1) and runs a few seeded requests that share a prefix on it, checking, bit for bit (`--tol` allows a difference): `batch` the same tokens and logprobs alone and batched with staggered
 arrivals; `phase` the logprob decoding returned for each token equals the one prefill scoring gives it, alone and batched (`score_batch`). Prints `{"ok", "tol", "max_abs", "cached_tokens"}`; exit 0 when
-every difference is within `--tol`, 1 when not or when the open is refused. The same function, `goethe_engine.rl.check(engine)`, is what the engine runs on its prefix cache in rl mode (below).
+every difference is within `--tol`, 1 when not, when the open is refused or when the sizes prove nothing (fewer than 2 requests, no token, a `--tol` not finite and >= 0). The same function, `goethe_engine.rl.check(engine)`, is what the engine runs on its prefix cache in rl mode (below).
 
 - `--ref` (the CPU reference model), or `--pack FILE` and `--weights PATH...`, `--numerics TIER`, `--device N`
 - `--requests N` (4), `--tokens N` (6), `--tol X` (0)
@@ -287,7 +287,9 @@ a check fails.
 computes for it. It is the engine's own primitives, switched on together; off, the engine reads none of it.
 
 - Refused at open, typed (`refused`), unless the bucket's tier is `invariant` or `reference` (`--numerics invariant`), and with a prefix cache unless the consistency check below passes on it
-  at open (else open with `prefix_cache=False`).
+  at open (else open with `prefix_cache=False`). A check that no cached block served (`cached_tokens` 0, such as a block as long as the context) proves nothing: the open turns the cache off.
+- Sampled from the model's own distribution: a request that generates takes temperature 1 and nothing that reshapes it (`top_k`, `top_p`, `min_p`, penalties, `logit_bias`,
+  `allowed_token_ids`, `min_tokens`, a grammar; greedy too), else `unsupported_parameter`, so the logprob returned is the sampled token's behaviour probability. A score samples nothing and takes any.
 - Every sampled token's log-probability comes back (`RequestOutput.logprobs`; `logprobs: true` is implied over HTTP), computed on the host from the row's raw logits by the same function that scores a prompt, never by a device.
   A request's own `logprobs` N still adds its top N. Draft acceptance is exact (`accept: "rejection"` is `unsupported_parameter`).
 - Scoring: `max_tokens: 0` with `prompt_logprobs: N` (any mode) runs the prefill rows of the given tokens through the same step path and samples nothing; it needs two tokens.

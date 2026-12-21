@@ -143,10 +143,11 @@ def main(argv=None):
     ap.add_argument("--prompt", type=int, default=512, help="prompt tokens per request")
     ap.add_argument("--tokens", type=int, default=64, help="tokens per request")
     ap.add_argument("--vocab", type=int, default=1024, help="--nop, --ref: logits per row (the host sampler's width)")
-    ap.add_argument("--temperature", type=float, default=0.0, help="0: greedy; above 0: sampled, seed = request index")
+    ap.add_argument("--temperature", type=float, help="0: greedy; above 0: sampled, seed = request index (default 0; 1 in --mode rl, the only one it samples)")
     ap.add_argument("--mode", choices=("rl",), help="the engine's mode (rl: logprobs of every sampled token, host-scored)")
     ap.add_argument("--rows", action="store_true", help="one JSON line per step before the summary")
     args = ap.parse_args(argv)
+    args.temperature = float(args.mode == "rl") if args.temperature is None else args.temperature
     eng, vocab = engine(args)
     for i in range(args.batch):   # distinct prompts (no prefix hits), ids inside the vocabulary
         sp = SamplingParams(max_tokens=args.tokens, temperature=args.temperature, seed=i if args.temperature else None)

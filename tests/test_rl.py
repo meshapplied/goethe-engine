@@ -84,7 +84,7 @@ def test_rl_mode_accepts_drafts_exactly_and_refuses_what_it_cannot_reproduce():
     with pytest.raises(UnsupportedParameter) as x:
         e.add_request("r", [1, 2, 3], SP(temperature=1.0, accept="rejection"))
     assert x.value.param == "accept"
-    e.add_request("x", [1, 2, 3], SP(accept="exact"))
+    e.add_request("x", [1, 2, 3], SP(temperature=1.0, accept="exact"))
     assert e.live["x"][0].params.accept == "exact"
     with pytest.raises(InvalidParameter):
         ref_engine(mode="nope")
@@ -255,7 +255,7 @@ def test_http_rl_mode_returns_logprobs_unasked_scores_a_prompt_and_names_the_pol
     lp = j["choices"][0]["logprobs"]
     assert st == 200 and len(lp["token_logprobs"]) == 4 and all(x < 0 for x in lp["token_logprobs"])
     assert j["x_goethe_receipt"]["policy"] == dict(version=0, sha256=None) and j["x_goethe_receipt"] == s.receipt
-    st, c = call(base, "/v1/chat/completions", dict(messages=[{"role": "user", "content": "hi"}], max_tokens=3, temperature=0))
+    st, c = call(base, "/v1/chat/completions", dict(messages=[{"role": "user", "content": "hi"}], max_tokens=3, seed=1))
     assert st == 200 and len(c["choices"][0]["logprobs"]["content"]) == 3
     evs = sse(base, "/v1/completions", dict(prompt="hi", max_tokens=2))   # streamed too
     assert sum(len(e["choices"][0]["logprobs"]["token_logprobs"]) for e in evs if e["choices"][0].get("logprobs")) == 2
@@ -362,3 +362,43 @@ def test_http_a_score_with_n_two_answers_400_at_once(rl_srv):
     base, _ = rl_srv
     st, e = call(base, "/v1/completions", dict(prompt="hello", max_tokens=0, prompt_logprobs=0, n=2, temperature=1))
     assert st == 400 and e["error"]["param"] == "n", e
+
+
+def test_rl_mode_open_turns_off_a_prefix_cache_its_check_never_hit():
+    """critic 1.3: block_size 64 = max_model_len, so no prompt of the check shares a block; the check passed with cached_tokens 0 and the
+    cache stayed on, unproved."""
+    e = Engine(TorchBackend(RefModel(seed=0), 16, 64), Config(max_model_len=64), mode="rl")
+    assert e.kv.cache is None and e.kv.snaps is None and e.cfg.prefix_cache is False
+    assert ref_engine(mode="rl").kv.cache is not None   # where the check hit, the cache stays
+
+
+@pytest.mark.parametrize("kw", [dict(requests=1), dict(requests=0), dict(tokens=0), dict(tol=float("nan")), dict(tol=-1.0)])
+def test_the_check_refuses_sizes_that_prove_nothing_typed(kw):
+    """critic 1.3 / 1.8: one request has no neighbour and no cache hit, no token compares nothing; a NaN tolerance passes everything."""
+    with pytest.raises(InvalidParameter):
+        rl.check(ref_engine(), **kw)
+
+
+def test_the_cli_refuses_a_vacuous_check(capsys):
+    assert cli.main(["rl", "check", "--ref", "--requests", "1", "--tokens", "1"]) == 1
+
+
+@pytest.mark.parametrize("kw", [dict(logit_bias=((5, 100.0),)), dict(top_k=1), dict(top_p=0.5), dict(min_p=0.1), dict(temperature=2.0),
+                                dict(temperature=0.0), dict(repetition_penalty=1.2), dict(presence_penalty=1.0), dict(frequency_penalty=1.0),
+                                dict(allowed_token_ids=(1, 2)), dict(min_tokens=2), dict(grammar=("regex", "a+"))])
+def test_rl_mode_refuses_a_parameter_that_reshapes_the_sampling_distribution(kw):
+    """critic 1.7: the returned logprob is the model's own log-softmax; a request sampled from another distribution would carry a logprob that
+    is not its behaviour probability."""
+    k = next(iter(kw))
+    with pytest.raises(UnsupportedParameter) as x:
+        ref_engine(mode="rl").add_request("r", [1, 2, 3], SP(**dict(dict(temperature=1.0), **kw)))
+    assert x.value.param == k
+    if k != "grammar":   # the bare engine has no grammar compiler
+        ref_engine(mode="rl").add_request("s", [1, 2, 3], SP(**dict(dict(max_tokens=0, prompt_logprobs=0), **kw)))   # a score samples nothing
+        ref_engine().add_request("r", [1, 2, 3], SP(**dict(dict(temperature=1.0), **kw)))
+
+
+def test_http_rl_mode_refuses_logit_bias_400(rl_srv):
+    base, _ = rl_srv
+    st, e = call(base, "/v1/completions", dict(prompt="hello", max_tokens=2, seed=1, logit_bias={"65": 100}))
+    assert st == 400 and e["error"]["code"] == "unsupported_parameter" and e["error"]["param"] == "logit_bias", e
