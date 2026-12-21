@@ -10,12 +10,39 @@ per group by Platform.mesh_id. gc_work is untouched.
 
 consensus=True hashes each rank's sampled tokens (the argmax of a logits row, or the tokens it returned) per step and refuses a step
 where ranks differ: a diverged rank would otherwise silently decode another sequence."""
+import ctypes as C
+import ctypes.util
 import hashlib
+import re
 from concurrent.futures import ThreadPoolExecutor
 
 
 class MeshDivergence(RuntimeError):
     pass
+
+
+def unique_id():
+    """One ncclUniqueId (128 bytes) as 256 hex digits, from libnccl (the gc runtime does not export ncclGetUniqueId). Typed refusal without NCCL."""
+    lib = None
+    for n in filter(None, (ctypes.util.find_library("nccl"), "libnccl.so.2", "libnccl.so")):
+        try:
+            lib = C.CDLL(n)
+            break
+        except OSError:
+            pass
+    if lib is None:
+        raise NotImplementedError("a tp / ep mesh needs NCCL (libnccl not found): cannot make the communicator id")
+    buf = C.create_string_buffer(128)
+    if lib.ncclGetUniqueId(buf):
+        raise RuntimeError("ncclGetUniqueId failed")
+    return buf.raw.hex()
+
+
+def rank_blob(axis, rank, ranks, uid, algo=None, proto=None):
+    """The gcmesh blob of one rank (coll.h parse_mesh): head, optional algo / proto, then `AXIS RANK RANKS ID`; uid is 256 hex digits."""
+    if axis not in ("tp", "ep") or not 0 <= rank < ranks or not re.fullmatch(r"[0-9a-fA-F]{256}", uid):
+        raise ValueError(f"mesh blob: axis {axis!r} rank {rank} of {ranks}, id of {len(uid)} chars (want tp|ep and 256 hex digits)")
+    return "\n".join(["gcmesh 1"] + [f"{k} {v}" for k, v in (("algo", algo), ("proto", proto)) if v] + [f"{axis} {rank} {ranks} {uid.lower()}", ""]).encode()
 
 
 class MeshBackend:

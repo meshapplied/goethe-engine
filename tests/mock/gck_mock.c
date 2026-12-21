@@ -1,4 +1,4 @@
-/* Mock libgck: the whole gc.h ABI 1.7 (or 1.2 with -DGC_MOCK_ABI_12) on the CPU, deterministic, no model. Logits are a
+/* Mock libgck: the whole gc.h ABI 1.8 (or 1.2 with -DGC_MOCK_ABI_12) on the CPU, deterministic, no model. Logits are a
  * hash of the KV rows a sequence sees (same function as tests/conftest.py), so a wrong block table, stale row, wrong
  * tree path, or broken GC_W_PREV_TOKEN changes tokens. A step with prefill items costs PREFILL_US once (a runtime that batches
  * prefill), or once per prefill item with GCK_MOCK_SERIAL_PREFILL (one that serializes it), so pack check's TTFT cell can time it;
@@ -218,9 +218,22 @@ GC_API uint32_t gc_abi_version(void) {
 static uint32_t last_state_pages;   /* the snapshot pages the last gc_open was asked for (a test reads it) */
 GC_API uint32_t gck_mock_last_state_pages(void) { return last_state_pages; }
 
+/* 1.8: each open's mesh blob is recorded (a test reads them back; opens may run on several threads) */
+#define MESH_LOG 16
+static char mesh_log[MESH_LOG][4097];
+static int mesh_n;
+GC_API int gck_mock_mesh_count(void) { return mesh_n; }
+GC_API const char *gck_mock_mesh_blob(int i) { return i >= 0 && i < mesh_n && i < MESH_LOG ? mesh_log[i] : NULL; }
+GC_API void gck_mock_mesh_reset(void) { mesh_n = 0; }
+
 GC_API int gc_open(const gc_open_params *p, gc_handle **out) {
   *out = NULL;
   if (!p || p->size < sizeof(uint32_t) * 2 || !p->pack_dir || !out) return fail(NULL, GC_E_ARG, "bad params");
+  if (p->size >= offsetof(gc_open_params, mesh_len) + sizeof p->mesh_len && (p->mesh || p->mesh_len)) {   /* the tail is read only when size covers it */
+    if (!p->mesh || p->mesh_len < 1 || p->mesh_len > 4096) return fail(NULL, GC_E_ARG, "mesh pointer and mesh_len (1..4096) go together");
+    int i = __atomic_fetch_add(&mesh_n, 1, __ATOMIC_SEQ_CST);
+    if (i < MESH_LOG) memcpy(mesh_log[i], p->mesh, p->mesh_len), mesh_log[i][p->mesh_len] = 0;
+  }
   char path[4096];
   snprintf(path, sizeof path, "%s/manifest.json", p->pack_dir);
   FILE *f = fopen(path, "rb");

@@ -19,7 +19,7 @@ from .pack_backend import caps_of_bucket, numerics_of
 from .spec import cell_rate, rounds_off
 
 ABI_MAJOR, ABI_MINOR = 1, 0   # 1.1 adds state_pages, 1.2 embed/seq2seq, 1.3 device sample/bitmask/async/flat, 1.4 per-item accept, 1.5 edits,
-# 1.6 image rows and rope positions, 1.7 GC_KV_FP4_E4M3_B16
+# 1.6 image rows and rope positions, 1.7 GC_KV_FP4_E4M3_B16, 1.8 the mesh blob of gc_open_params (a tp / ep rank)
 OK, E_DEVICE, E_CAPACITY = 0, -4, -7
 OPEN_SPEC, OPEN_NO_CHECK = 1, 2
 L_PAGED, L_DEVICE_ARGMAX, L_SPEC, L_BOUNDED = 1, 2, 4, 8
@@ -85,7 +85,11 @@ class OpenParams(C.Structure):
     _fields_ = [("size", C.c_uint32), ("flags", C.c_uint32), ("pack_dir", C.c_char_p), ("weights", P_(C.c_char_p)),
                 ("n_weights", C.c_uint32), ("device", C.c_int32), ("buckets", P_(C.c_char_p)),
                 ("n_buckets", C.c_uint32), ("pool_blocks", C.c_uint32), ("spec_policy", C.c_char_p),
-                ("scratch_dir", C.c_char_p), ("state_pages", C.c_uint32)]
+                ("scratch_dir", C.c_char_p), ("state_pages", C.c_uint32),
+                ("mesh", C.c_void_p), ("mesh_len", C.c_uint32)]
+
+
+OPEN_PARAMS_17 = OpenParams.mesh.offset   # a non-mesh open passes this size: the library sees the 1.7 struct, as before
 
 
 class Layout(C.Structure):
@@ -291,8 +295,7 @@ class GcBackend:
         (index.json, index.sig). A pair's spec cell (pack check's record beside the pack, else the index entry of this manifest and arch)
         opens its target alone instead where it measured the pair slower at every count up to that concurrency, else the pair, whose
         rounds turn off per step where it measured them slower; cells=False reads none (pack check's own handles)."""
-        if mesh_blob is not None:   # shortcut: gc_open has no mesh blob / rank field yet (brazer R367 defines it), refuse rather than open one rank alone
-            raise NotImplementedError(f"rank {rank}: this gc ABI cannot open a tp / ep rank (no mesh blob in gc_open)")
+        self.mesh_blob = mesh_blob   # this rank's gcmesh blob (bytes) or None: handed to gc_open, which needs ABI 1.8
         if B is None:
             B = 1 if drafter_weights is not None else 8
         self.h = self.stage = None
@@ -446,9 +449,13 @@ class GcBackend:
         self.L = bind(libpath)
         paths = ws + ([None] + dws if self.spec and dws else [])     # groups: the target's files, a NULL, a drafter's (the runtime finds tensors by name)
         keep = [arr(C.c_char_p, [None if w is None else os.fsencode(w) for w in paths]), arr(C.c_char_p, [i.encode() for i in ids])]
-        p = OpenParams(C.sizeof(OpenParams), OPEN_NO_CHECK | (OPEN_SPEC if self.spec else 0), os.fsencode(self.stage.dir),
+        blob = C.create_string_buffer(self.mesh_blob, len(self.mesh_blob)) if self.mesh_blob else None
+        if blob and self.L.gc_abi_version() & 0xFFFF < 8:
+            raise P.PackError("this runtime speaks gc.h < 1.8: it cannot open a tp / ep rank (no mesh blob)")
+        p = OpenParams(C.sizeof(OpenParams) if blob else OPEN_PARAMS_17, OPEN_NO_CHECK | (OPEN_SPEC if self.spec else 0), os.fsencode(self.stage.dir),
                        keep[0], len(paths), device, keep[1], len(ids), pool_blocks or 0,
-                       pol_s.encode() if pol_s else None, None, state_pages)
+                       pol_s.encode() if pol_s else None, None, state_pages,
+                       C.cast(blob, C.c_void_p) if blob else None, len(self.mesh_blob) if blob else 0)
         h = C.c_void_p()
         rc = self.L.gc_open(C.byref(p), C.byref(h))
         if rc:
