@@ -175,3 +175,58 @@ def test_gc_c_refuses_a_weight_update_typed_until_the_runtime_ships_gc_update_we
     e.backend = be
     with pytest.raises(Refused, match="gc_update_weights"):
         e.update_weights({})
+
+
+from goethe_engine import cli, rl
+
+
+class Leaky(TorchBackend):
+    """Rows that depend on what is beside them: leak(work) -> an offset added to every row of the step."""
+    leak = staticmethod(lambda work: 0.0)
+
+    def step(self, work):
+        out = super().step(work)
+        return out + self.leak(work)
+
+
+def leaky(leak, **kw):
+    be = type("L", (Leaky,), dict(leak=staticmethod(leak)))
+    return ref_engine(be, **kw)
+
+
+def test_the_check_passes_bit_for_bit_on_the_reference_with_a_prefix_cache_and_split_chunks():
+    for kw in (dict(), dict(max_num_batched_tokens=5), dict(prefix_cache=False)):
+        r = rl.check(ref_engine(**kw))
+        assert r["ok"] and set(r["max_abs"]) == {"batch", "phase", "score_batch"} and not any(r["max_abs"].values())
+    assert r["cached_tokens"] == 0 and rl.check(ref_engine())["cached_tokens"] > 0   # the shared prefix is served from the cache
+
+
+def test_the_check_names_a_row_that_depends_on_its_neighbours_or_on_its_phase():
+    batch = rl.check(leaky(lambda work: 1e-3 * len(work)), tol=1e-9)
+    assert not batch["ok"] and batch["max_abs"]["batch"] > 1e-9
+    decode = rl.check(leaky(lambda work: 1e-3 * (len(work[0].tokens) == 1)), only=("phase",), tol=1e-9)   # a decode row is not a prefill row
+    assert not decode["ok"] and decode["max_abs"]["phase"] > 1e-9 and "batch" not in decode["max_abs"]
+    assert rl.check(leaky(lambda work: 1e-3 * len(work)), tol=1.0)["ok"]          # a tolerance is the caller's to give
+
+
+def test_rl_mode_allows_a_prefix_cache_only_where_a_hit_is_proved_to_change_nothing():
+    hit = lambda work: 1e-3 * (work[0].pos > 0 and len(work[0].tokens) > 1)   # a prefill chunk that starts past a cache hit
+    with pytest.raises(Refused, match="prefix cache"):
+        leaky(hit, mode="rl")
+    assert leaky(hit, mode="rl", prefix_cache=False).kv.cache is None
+    ok = ref_engine(mode="rl")
+    assert ok.kv.cache.nodes() == [ok.kv.cache.root] and ok.metrics()["steps"] == 0 and ok.m["generation_tokens"] == 0   # the proof left no trace
+
+
+def test_the_cli_checks_the_reference_model(capsys):
+    assert cli.main(["rl", "check", "--ref", "--requests", "2", "--tokens", "3"]) == 0
+    r = __import__("json").loads(capsys.readouterr().out)
+    assert r["ok"] and r["max_abs"] == dict(batch=0.0, phase=0.0, score_batch=0.0) and r["cached_tokens"] > 0
+
+
+def test_serve_refuses_the_mode_where_it_runs_no_single_decoder_engine():
+    from goethe_engine import serve
+    for flags in (["--ref", "--mode", "rl", "--ref-type", "embedding"], ["--ref", "--mode", "rl", "--dp", "2"]):
+        with pytest.raises(InvalidParameter, match="--mode rl"):
+            serve.build(serve.parser().parse_args(flags))
+    assert serve.build(serve.parser().parse_args(["--ref", "--mode", "rl"]))[0].mode == "rl"

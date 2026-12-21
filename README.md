@@ -43,6 +43,7 @@ ABI and the GPU before it loads anything, and refuses the pack if any check fail
 | Command | Purpose | Exit |
 |---|---|---|
 | `serve` | OpenAI-compatible server for a pack and its weights | 0, 1, 2 |
+| `rl check` | prove a rollout's logprobs are what prefill scores, whatever is batched beside it | 0, 1, 2 |
 | `turn` | what a model's turn holds (reasoning, tool calls), by its turn format | 0, 1, 2 |
 | `index verify` | check a signed pack index | 0, 1, 2 |
 | `index build` | write and sign a pack index from signed packs | 0, 1, 2 |
@@ -72,9 +73,21 @@ Exit 1: pack or flag refused, or `--pack`/`--weights` missing without `--ref`.
 - `--numerics TIER` (below), `--act auto|a8|a16`, `--kv auto|f16|fp8|fp4_e4m3_b16`
 - `--kv-pool-tokens N`: the KV pool holds N tokens instead of filling the device's free memory; needs a `--context-length` of at most
   N (one request at the served context), refused when it does not fit the free memory or the pack keeps no paged pool
+- `--mode rl`: the rl mode (below); one decoder engine, so no `--dp`, no embedding or speech model
 - `--ref`, `--ref-type decoder|embedding|encoder-decoder`
 
     goethe-engine serve --pack model.gcpack --weights model.gguf --numerics invariant
+
+### `rl check`
+
+Opens the engine as `serve` does in rl mode (so a tolerance pack is refused, exit 1) and runs a few seeded requests that share a prefix on it, checking, bit for bit (`--tol` allows a difference): `batch` the same tokens and logprobs alone and batched with staggered
+arrivals; `phase` the logprob decoding returned for each token equals the one prefill scoring gives it, alone and batched (`score_batch`). Prints `{"ok", "tol", "max_abs", "cached_tokens"}`; exit 0 when
+every difference is within `--tol`, 1 when not or when the open is refused. The same function, `goethe_engine.rl.check(engine)`, is what the engine runs on its prefix cache in rl mode (below).
+
+- `--ref` (the CPU reference model), or `--pack FILE` and `--weights PATH...`, `--numerics TIER`, `--device N`
+- `--requests N` (4), `--tokens N` (6), `--tol X` (0)
+
+    goethe-engine rl check --ref
 
 ### `turn`
 
@@ -268,6 +281,21 @@ a check fails.
   or `--no-cells` (default), `--cell-buckets ID...` (with `--cells` beside a passing record), `--prior CHECK_JSON` (carry unchanged buckets' proofs from a prior passing record)
 
     goethe-engine pack check model.gcpack --weights ./model ./model/mtp.safetensors --cells
+### rl mode
+
+`serve --mode rl` (`Engine(backend, cfg, mode="rl")`, `api.open(..., mode="rl")`) runs the engine as an RL rollout server: the log-probability a rollout reports for a token is the one a trainer
+computes for it. It is the engine's own primitives, switched on together; off, the engine reads none of it.
+
+- Refused at open, typed (`refused`), unless the bucket's tier is `invariant` or `reference` (`--numerics invariant`), and with a prefix cache unless the consistency check below passes on it
+  at open (else open with `prefix_cache=False`).
+- Every sampled token's log-probability comes back (`RequestOutput.logprobs`; `logprobs: true` is implied over HTTP), computed on the host from the row's raw logits by the same function that scores a prompt, never by a device.
+  A request's own `logprobs` N still adds its top N. Draft acceptance is exact (`accept: "rejection"` is `unsupported_parameter`).
+- Scoring: `max_tokens: 0` with `prompt_logprobs: N` (any mode) runs the prefill rows of the given tokens through the same step path and samples nothing; it needs two tokens.
+- `Engine.update_weights(weights)` swaps the loaded weights in place between steps and returns a job whose `result()` is the new policy `{version, sha256}`: it runs once the requests queued before it have
+  finished, requests queued after it wait, the prefix cache is dropped, and `version` goes up by one. The backend checks every tensor's name, shape and dtype against the loaded model first and refuses
+  (`refused`) with the old weights untouched. The reference model takes a name -> tensor mapping or one `torch.save` file; a gc-c pack refuses until its runtime ships `gc_update_weights` (proposed in `abi/gc.h`).
+  Every request's final `stats` carries `policy`.
+
 ### Numerics tiers
 
 `--numerics` on `serve`, `pack verify` and `pack need` (default `tolerance`). A tier is the least a request accepts: every bucket that meets it may serve, and the fastest (priced `step_us`; a pair by `pack check`'s measured tokens/s) runs. The receipt's `tier` names the bucket that ran, which can be stricter than the request.

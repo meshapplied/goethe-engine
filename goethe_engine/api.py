@@ -52,12 +52,13 @@ def files(weights):
 
 class Model:
     """A pack (a file, or [base, overlays...]) opened on one device for its task kind. B, ctx, plen, numerics, act, kv, drafter, pool_tokens
-    (the KV pool in tokens; default the largest that fits): decoder handles only. config: scheduler Config fields over the defaults the backend implies (its max_len, prefix cache, max_seqs cap)."""
+    (the KV pool in tokens; default the largest that fits), mode (an engine mode, registry.MODES): decoder handles only. config: scheduler Config fields over the defaults the backend implies (its max_len, prefix cache, max_seqs cap)."""
 
     def __init__(self, pack, weights, *, drafter=None, B=1, ctx=None, plen=None, numerics=NK.DEFAULT, act="auto", kv="auto", device=-1,
-                 sku=None, trusted=None, store=None, config=None, eos_ids=(), pool_tokens=None, **kw):
+                 sku=None, trusted=None, store=None, config=None, eos_ids=(), pool_tokens=None, mode=None, **kw):
         self.type = R.pack_type(pack)
         self.kind = KIND[self.type]
+        P.need(mode is None or self.type == "decoder", f"mode {mode}: a decoder model's, this is a {self.type} model")
         if self.type in ("decoder", "encoder-decoder"):
             kw.update(B=B, ctx=ctx, plen=plen, act=act, kv=kv, drafter_weights=drafter and files(drafter), seqs=(config or {}).get("max_num_seqs"),
                       pool_tokens=pool_tokens)
@@ -65,7 +66,7 @@ class Model:
             P.need(pool_tokens is None, f"this {self.type} model keeps no KV pool to size")
         self.backend = R.open_backend(pack, files(weights), mesh=R.Mesh.single(device), sku=sku, trusted=trusted, store=store,
                                       numerics=numerics, **kw)
-        self._kv, self._eos_ids = kv, eos_ids
+        self._kv, self._eos_ids, self._mode = kv, eos_ids, mode
         self._configure(config)
 
     def _configure(self, config):
@@ -84,7 +85,7 @@ class Model:
             self.cfg = replace(Config(max_model_len=getattr(be, "max_len", None) or 4096,
                                       prefix_cache=getattr(be, "prefix_cache", None), kv_dtype=kv_dtype),
                                **{k: v for k, v in c.items() if v is not None})
-        self.runner = R.runner(self.backend, self.cfg, **({"eos_ids": self._eos_ids} if self.type == "decoder" else {}))
+        self.runner = R.runner(self.backend, self.cfg, **({"eos_ids": self._eos_ids, **({"mode": self._mode} if self._mode else {})} if self.type == "decoder" else {}))
 
     def with_config(self, config):
         """This handle with a fresh runner of config: the backend (the device open) is shared, so only one of the two is closed."""

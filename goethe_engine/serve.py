@@ -26,7 +26,7 @@ import uuid
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import numerics_kw as NK, pack as P_
+from . import numerics_kw as NK, pack as P_, registry
 from .errors import DeviceFault, EngineError, InvalidParameter, Refused
 from .replicas import ReplicaSet
 from .tokenizer import ByteTokenizer, HFTokenizer, Turn, calls, kinds
@@ -1192,8 +1192,10 @@ def make_receipt(backend, args):
 
 def build(args):
     """(engine, tokenizer, ctx) from the CLI args: a pack backend, or the CPU reference model with --ref."""
-    from . import registry
     from .scheduler import Config
+    mode = getattr(args, "mode", None)   # a mode is a decoder engine's: not embedding, speech or data parallel
+    if mode and (args.dp > 1 or (args.ref and args.ref_type != "decoder")):
+        raise InvalidParameter(f"--mode {mode} runs one decoder engine: no --dp, no embedding or speech model", "mode")
     pool = args.kv_pool_tokens   # a pack's KV pool, checked before anything loads: it holds one request at the served context
     if pool is not None and args.ref:
         raise InvalidParameter("--kv-pool-tokens sizes a pack's KV pool; the reference model's is fixed", "kv_pool_tokens")
@@ -1234,7 +1236,7 @@ def build(args):
             return api.Model([args.pack] + list(args.overlay or []), args.weights if media else args.weights[0],
                            drafter=args.weights[1] if len(args.weights) > 1 and not media else None,
                            device=device, store=args.store, B=args.max_running_requests or 8, numerics=args.numerics, act=args.act, index=args.index,
-                           kv=args.kv, pool_tokens=pool, config=dict(max_num_seqs=args.max_running_requests, max_model_len=args.context_length,
+                           kv=args.kv, pool_tokens=pool, mode=mode, config=dict(max_num_seqs=args.max_running_requests, max_model_len=args.context_length,
                                                                      max_num_batched_tokens=args.max_num_batched_tokens,
                                                                      long_prefill_token_threshold=args.long_prefill_token_threshold,
                                                                      kv_dtype=None if args.kv == "auto" else args.kv))
@@ -1258,7 +1260,7 @@ def build(args):
     eng = registry.runner(be, Config(max_num_seqs=seqs, max_model_len=ctx, kv_dtype="f16" if args.kv == "auto" else args.kv, prefix_cache=getattr(be, "prefix_cache", True),
                                      long_prefill_token_threshold=args.long_prefill_token_threshold,
                                      **({"max_num_batched_tokens": args.max_num_batched_tokens} if args.max_num_batched_tokens is not None else {})),
-                 eos_ids=tok.eos_ids)
+                 eos_ids=tok.eos_ids, **({"mode": mode} if mode else {}))
     return eng, tok, ctx
 
 
@@ -1307,6 +1309,8 @@ def parser():
     ap.add_argument("--kv", choices=("auto", *P_.KV_AXIS), default="auto", help="KV cache dtype (auto: f16 when the pack has it, else its fp8 or fp4)")
     ap.add_argument("--kv-pool-tokens", type=int, metavar="N", help="KV pool size in tokens instead of all free device memory (a pack's "
                                                                     "paged pool; at least --context-length, which it needs)")
+    ap.add_argument("--mode", choices=sorted(registry.MODES), help="run the decoder engine in a mode (rl: rollouts whose logprobs a trainer reproduces; "
+                                                                   "needs --numerics invariant or reference, no --dp)")
     ap.add_argument("--ref", action="store_true", help="CPU reference model (dev, tests)")
     ap.add_argument("--ref-type", choices=("decoder", "embedding", "encoder-decoder"), default="decoder", help="model type of the --ref model")
     ap.add_argument("--overlay", action="append", metavar="FILE", help="signed overlay of the pack (more arches, formats): repeatable")
