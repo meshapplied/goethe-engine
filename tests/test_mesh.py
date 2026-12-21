@@ -175,7 +175,6 @@ def test_rank_blob_is_checked():
 
 
 def test_no_nccl_is_a_typed_refusal(monkeypatch):
-    import ctypes
     from goethe_engine import mesh as M
     monkeypatch.setattr(M.C, "CDLL", lambda n: (_ for _ in ()).throw(OSError(n)))
     with pytest.raises(NotImplementedError, match="NCCL"):
