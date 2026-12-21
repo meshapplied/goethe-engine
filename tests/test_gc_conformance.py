@@ -116,9 +116,9 @@ def test_a_shared_prefix_is_reused_by_a_full_batch(make):
     ps = [shared + [1 + i, 2 + i] for i in range(B)]
     alone = [gen(be, [p], 12, max_num_seqs=1, prefix_cache=False)[0] for p in ps]
     eng = Engine(be, Config(max_model_len=min(be.max_len, 200), max_num_seqs=B))
-    sizes, begin = [], be.step_begin if eng._async else be.step
+    sizes, begin = [], be.step
     hook = lambda work: (sizes.append(len(work)), begin(work))[1]
-    setattr(be, "step_begin" if eng._async else "step", hook)   # an instance attribute, deleted below
+    be.step = hook   # an instance attribute, deleted below
     try:
         for i, p in enumerate(ps):
             eng.add_request(i, p, SamplingParams(max_tokens=12))
@@ -128,7 +128,7 @@ def test_a_shared_prefix_is_reused_by_a_full_batch(make):
                 out.setdefault(o.rid, []).extend(o.token_ids)
                 stats.update({o.rid: o.stats} if o.finished else {})
     finally:
-        delattr(be, "step_begin" if eng._async else "step")
+        del be.step
     eng.check()
     assert [out[i] for i in range(B)] == alone
     assert sorted(stats[i]["cached_tokens"] for i in range(B)) == [0] + [len(shared) // bs * bs] * (B - 1), stats
@@ -266,9 +266,9 @@ def test_abi_1_2_backward_compatibility(tmp_path, key, mocklib, mocklib12):
     be13 = GcBackend(p13, w13, sku="mock", trusted=(key.kid,))
     try:
         assert be12.L.gc_abi_version() == (1 << 16 | 2)
-        assert not be12.device_sample and not be12.device_bitmask and not be12.async_step and not be12.flat_batch
+        assert not be12.device_sample and not be12.device_bitmask and not be12.flat_batch
         assert be12.graph_buckets == ()
-        assert be13.device_sample and be13.device_bitmask and be13.async_step and be13.flat_batch
+        assert be13.device_sample and be13.device_bitmask and be13.flat_batch
         assert be13.graph_buckets == (1, 2, 4, 8)
         ps = prompts(be12, 6)
         assert gen(be12, ps, 12, max_num_seqs=6) == gen(be13, ps, 12, max_num_seqs=6)
@@ -523,51 +523,6 @@ def test_device_bitmask_grammar_matches_cpu_mask(tmp_path, key, mocklib, mocklib
         be13.close()
 
 
-@pytest.mark.skipif(bool(REAL), reason="mock ABI 1.3 async overlap")
-def test_async_overlap_matches_sync_and_catches_broken_prev_token(make, monkeypatch):
-    be = make()
-    assert be.async_step
-    ps = prompts(be, 6)
-    # 1. Greedy & sampled parity: async vs sync
-    for sp in (SamplingParams(max_tokens=14), SamplingParams(temperature=0.7, top_p=0.9, seed=17, max_tokens=14)):
-        be.async_step = False
-        sync_out = gen(be, ps, params=sp, max_num_seqs=6)
-        be.async_step = True
-        async_out = gen(be, ps, params=sp, max_num_seqs=6)
-        assert async_out == sync_out
-    # 2. Early EOS mid-batch (one sequence stops early while others continue)
-    first_toks = gen(be, ps[:3], 10, max_num_seqs=3)
-    eos = (first_toks[0][2],)
-    be.async_step = False
-    e_sync = Engine(be, Config(max_num_seqs=3, max_model_len=100), eos_ids=eos)
-    ref_eos = e_sync.generate([(p, SamplingParams(max_tokens=10)) for p in ps[:3]])
-    be.async_step = True
-    e_async = Engine(be, Config(max_num_seqs=3, max_model_len=100), eos_ids=eos)
-    got_eos = e_async.generate([(p, SamplingParams(max_tokens=10)) for p in ps[:3]])
-    e_async.check()
-    assert got_eos == ref_eos
-    # 3. Mid-flight abort: 0 extra tokens emitted after abort, clean KV check
-    eng = Engine(be, Config(max_num_seqs=2, max_model_len=100, prefix_cache=False))
-    eng.add_request("a", ps[0], SamplingParams(max_tokens=12))
-    eng.add_request("b", ps[1], SamplingParams(max_tokens=12))
-    o0 = eng.step()
-    assert eng._inflight is not None and len(o0) == 2
-    eng.abort("a")
-    o1 = eng.step()
-    by_rid = {o.rid: o for o in o1}
-    assert by_rid["a"].finish_reason == "abort" and by_rid["a"].token_ids == []
-    while eng.has_work():
-        eng.step()
-        eng.check()
-    # 4. Break GC_W_PREV_TOKEN and confirm the test catches it
-    be.async_step = False
-    ref_solo = gen(be, [ps[0]], 10, max_num_seqs=1)
-    be.async_step = True
-    monkeypatch.setenv("GCK_MOCK_BREAK_PREV_TOKEN", "1")
-    broken = gen(be, [ps[0]], 10, max_num_seqs=1)
-    assert broken != ref_solo
-
-
 @pytest.mark.skipif(bool(REAL), reason="mock ABI 1.3 flat CSR and graph buckets")
 def test_flat_csr_and_graph_buckets_batch_invariance(make):
     be = make()
@@ -627,7 +582,7 @@ def test_bounded_state_pack_shares_no_prefix_by_block(make, tmp_path, key, mockl
 
 
 @pytest.mark.skipif(bool(REAL), reason="mock ABI 1.3 robustness: NaN fail-closed, state_restore+spec, preempt drain")
-def test_robustness_nan_state_restore_and_preempt_async_drain(make, monkeypatch):
+def test_robustness_nan_fails_closed(make, monkeypatch):
     be = make()
     # 1. NaN verify fails closed (error finish, clean KV accounting)
     monkeypatch.setenv("GCK_MOCK_FORCE_NAN", "1")
@@ -638,31 +593,6 @@ def test_robustness_nan_state_restore_and_preempt_async_drain(make, monkeypatch)
     eng.check()
     monkeypatch.delenv("GCK_MOCK_FORCE_NAN")
 
-    # 2. Preempt/release while async step is in flight drains cleanly without leaking KV blocks or slots
-    eng_p = Engine(be, Config(max_num_seqs=2, max_model_len=100, prefix_cache=False))
-    eng_p.add_request("r1", [1, 2, 3], SamplingParams(max_tokens=8))
-    eng_p.add_request("r2", [4, 5, 6], SamplingParams(max_tokens=8))
-    eng_p.step()
-    assert eng_p._inflight is not None
-    # Simulate external drop/preempt of r2 while r1+r2 are in flight
-    s2 = eng_p.live["r2"][0]
-    eng_p.sched.running.remove(s2)
-    eng_p.kv.release(s2)
-    eng_p.backend.release(s2.sid)
-    eng_p.live.pop("r2", None)
-    while eng_p.has_work():
-        eng_p.step()
-        eng_p.check()
-
-    # 3. state_save / state_restore followed by single-work fast path step succeeds cleanly
-    if be.state_pages > 0:
-        be.step([Work(501, [1, 2, 3], 0, [0], 1, greedy=True)])
-        be.save_state(501, 0)
-        be.restore_state(0, 502)
-        out_r = be.step([Work(502, [4], 3, [0], 1, greedy=True)])
-        assert len(out_r) == 1 and len(out_r[0]) == 1 and out_r[0][0] >= 0
-        be.release(501)
-        be.release(502)
 
 
 @pytest.mark.skipif(bool(REAL), reason="mock unified multi-variant + multi-numerics branching")

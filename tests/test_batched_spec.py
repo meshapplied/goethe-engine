@@ -20,7 +20,7 @@ class FakeBatchedSpecBackend:
         self.spec_width = spec_width
         self.paged, self.bounded, self.state_pages = True, False, 0
         self.device_argmax = self.device_sample = True
-        self.device_bitmask = self.async_step = False
+        self.device_bitmask = False
         self.geometry = KVGeometry(block_size, num_blocks, 1, 1, 4, "f16")
         self.caps = dict(verify=spec_width, tree=False, taps={}, recurrent=None, logits=False,
                          round="walk", drafters=None, state_restore=False, round_step=False)

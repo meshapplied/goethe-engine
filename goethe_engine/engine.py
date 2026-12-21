@@ -11,7 +11,7 @@ from .backend import Work
 from .errors import DeviceFault, InvalidParameter, UnsupportedParameter
 from .kv import KVManager
 from .sampling import SamplingParams, allowed_mask, dist, logprobs, mix, sample
-from .scheduler import Config, Item, Scheduler, Sequence, _EMPTY_TREE, strict
+from .scheduler import Config, Scheduler, Sequence, strict
 from .spec import Tree, caps_of, check, compatible, mss
 
 
@@ -90,15 +90,10 @@ class Engine:
                       spec_drafted=0, spec_accepted=0, spec_invalid=0, spec_rounds=0)
         self._out = {}
         self._sp, self.spec_window = {}, deque(maxlen=64)    # per live sequence [rounds, accepted, drafted]; the last 64 finished requests
-        self._async = bool(getattr(backend, "async_step", False))
-        self._spec_chain = bool(getattr(backend, "spec_prev_token", False))   # a spec round with GC_W_PREV_TOKEN takes its token and position from the device
         self._dev_sample = bool(getattr(backend, "device_sample", False))
         self._dev_bitmask = bool(getattr(backend, "device_bitmask", False))
         # host parameters a token row applies on the device (gc.h 1.5; allowed_token_ids as its bitmask)
         self._dev_params = frozenset(getattr(backend, "device_params", ())) | ({"allowed_token_ids"} if self._dev_bitmask else set())
-        self._inflight = None        # (items, work, handle) currently executing on device
-        self._inflight_sids = set()
-        self._discard = {}           # sid -> Sequence deferred release while still in _inflight
 
     def add_request(self, rid, prompt, params=None):
         """Validate now (ValueError), enqueue for the next step. Safe to call from another thread."""
@@ -156,15 +151,13 @@ class Engine:
         self.inbox.append(("abort", rid))
 
     def has_work(self):
-        return bool(self._inflight or self.inbox or self.sched.waiting or self.sched.running)
+        return bool(self.inbox or self.sched.waiting or self.sched.running)
 
     def warm(self):
         """Warm each advertised graph_bucket rung once (safe when idle; borrows one pool block if paged)."""
         fn = getattr(self.backend, "warm_buckets", None)
         if not fn or not getattr(self.backend, "graph_buckets", ()):
             return
-        if self._inflight:
-            self._drain_inflight()
         blk = 0
         took = False
         if getattr(self.backend, "paged", True) and self.kv.pool.free:
@@ -206,18 +199,12 @@ class Engine:
         if s.finished:
             return
         s.finished = reason
-        if reason in ("stop", "length") and s.sid not in self._inflight_sids:
+        if reason in ("stop", "length"):
             self._copy(self.kv.snapshot(s))
-        if s.sid in self._inflight_sids:
-            for q in (self.sched.waiting, self.sched.running):
-                if s in q:
-                    q.remove(s)
-            self._discard[s.sid] = s
-        else:
-            self.sched.remove(s)
-            self.backend.release(s.sid)
-            if hasattr(self.drafter, "release"):
-                self.drafter.release(s.sid)
+        self.sched.remove(s)
+        self.backend.release(s.sid)
+        if hasattr(self.drafter, "release"):
+            self.drafter.release(s.sid)
         w = self._sp.pop(s.sid, None)
         if w:
             self.spec_window.append(tuple(w))
@@ -229,27 +216,6 @@ class Engine:
         self.m["prefix_hit_tokens"] += s.hit or 0
         self.m["errors"] += reason == "error"
         self._emit(s, [], reason, error)
-
-    def _release_discarded(self):
-        if not self._discard:
-            return
-        for s in self._discard.values():
-            self.kv.release(s)
-            self.backend.release(s.sid)
-            if hasattr(self.drafter, "release"):
-                self.drafter.release(s.sid)
-        self._discard.clear()
-
-    def _drain_inflight(self):
-        if not self._inflight:
-            return
-        _, _, _, handle = self._inflight
-        self._inflight = None
-        self._inflight_sids = set()
-        try:
-            self.backend.step_wait(handle)
-        finally:
-            self._release_discarded()
 
     def _build_work(self, items):
         """One work row per item, O(items) in steady decode (token slices and sampling edits cost extra)."""
@@ -281,7 +247,7 @@ class Engine:
                 elif ds or dev:
                     use_samp = True
             work.append(Work(s.sid, tokens, pos, s.blocks, want, greedy, spec, parents, feats_on,
-                             use_samp, temperature, p.top_p, p.top_k, s.seed, s.nout, bm, False, s.blocks_ver,
+                             use_samp, temperature, p.top_p, p.top_k, s.seed, s.nout, bm, s.blocks_ver,
                              spec and use_samp and temperature > 0 and p.accept == "rejection", edits(s) if use_samp and dev else None))
         return work, total_want
 
@@ -301,95 +267,6 @@ class Engine:
             raise RuntimeError(f"backend returned logits of shape {tuple(logits.shape)}")
         return logits, feats
 
-    def _can_chain(self, items, work, dev_tok):
-        # an arrival (an add in the inbox, a waiting request) stops the chain only where admission can change the batch: a free slot
-        full = len(self.sched.running) >= self.cfg.max_num_seqs and all(op == "add" for op, _ in list(self.inbox))   # request threads append: a snapshot
-        if not (self._async and dev_tok and items) or (self.inbox or self.sched.waiting) and not full or self._discard:
-            return False
-        if self.drafter is not None or self.feats:
-            return False
-        if self.width and not self._spec_chain:   # each item of a chained round takes its own token and position from the device
-            return False
-        bs, pool, cache = self.kv.bs, self.kv.pool, self.kv.cache
-        need_free = 0
-        for it, w in zip(items, work):
-            s = it.seq
-            if it.want != 1 or it.spec != bool(self.width) or it.tree.tokens or s.finished or s.grammar is not None or s.gate is not None or s.forks or s.restore is not None:
-                return False
-            if w.edits is not None or w.bitmask is not None:   # penalties need the token in flight (task: bias, min_p, logprobs and allowed
-                return False                                    # ids could chain by copying their fields)
-            if not (w.greedy or w.sample) or s.nout + 1 >= s.limit:
-                return False
-            if self.width and (not (w.greedy or (w.sample and self.caps["round_step"])) or s.params.stop_sequences):
-                return False
-            pos, rows = self._chain_rows(s, w)
-            if rows > self.cfg.max_model_len:
-                return False
-            if cache and (pos // bs) > s.tpages:
-                return False
-            nb = len(s.blocks)
-            need = -(-rows // bs)
-            if any(pool.ref[s.blocks[i]] > 1 for i in range(s.computed // bs, min(nb, need))):
-                return False
-            if need > nb:
-                need_free += need - nb
-        return need_free <= len(pool.free)
-
-    def _chain_rows(self, s, w):
-        """(placeholder position, rows to reserve); a spec round's commit count is device-side, so bound it by width."""
-        if self.width:
-            return s.computed + 1, s.computed + 2 * self.width
-        npos = w.pos + len(w.tokens)
-        return npos, npos + 1
-
-    def _chain_next(self, items, work):
-        next_items, next_work = [], []
-        for it, w in zip(items, work):
-            s = it.seq
-            pos, rows = self._chain_rows(s, w)
-            pairs = self.kv.reserve(s, rows)
-            assert pairs == [], "chained reserve must not copy or fail"
-            next_items.append(Item(s, 1, _EMPTY_TREE, it.spec))
-            next_work.append(Work(s.sid, [0], pos, s.blocks, 1, w.greedy, it.spec, None, False,
-                                  w.sample, w.temperature, w.top_p, w.top_k, w.seed,
-                                  pos - s.nprompt + 1 if self.width else w.step_idx + 1,   # a pair's step follows its placeholder position
-                                  None, True, s.blocks_ver, w.reject))
-        return next_items, next_work
-
-    def _complete(self, items, work, total_want, handle, skip_rids=None, skip_sids=None):
-        try:
-            logits, feats = self._validate(work, total_want, self.backend.step_wait(handle))
-        except Exception as e:
-            if isinstance(e, DeviceFault):   # the handle is poisoned, not the batch: stop the engine (serve: 503)
-                raise
-            if self._inflight:
-                try:
-                    self._drain_inflight()
-                except Exception:
-                    pass
-            self._release_discarded()
-            for it in items:
-                self._finish(it.seq, "error", f"{type(e).__name__}: {e}")
-            return
-        if self._discard or skip_rids or skip_sids:
-            keep_items, keep_res = [], []
-            for ri, it in enumerate(items):
-                if (it.seq.sid in self._discard or (skip_rids and it.seq.rid in skip_rids)
-                        or (skip_sids and it.seq.sid in skip_sids)):
-                    continue
-                keep_items.append(it)
-                if isinstance(logits, list):
-                    keep_res.append(logits[ri])
-            self._release_discarded()
-            if keep_items:
-                self.m["steps"] += 1
-                self._post(keep_items, keep_res if isinstance(logits, list) else logits, feats)
-        else:
-            self.m["steps"] += 1
-            self._post(items, logits, feats)
-        if self._inflight and self._inflight_sids.issubset(self._discard):
-            self._drain_inflight()
-
     def _copy(self, pairs):
         if not pairs:
             return
@@ -408,42 +285,11 @@ class Engine:
 
     def step(self):
         """One scheduler step and one backend call. Returns the outputs (token deltas, finishes) of the step."""
-        if self._inflight is not None:
-            items, work, total_want, handle = self._inflight
-            abort_rids = {x for op, x in list(self.inbox) if op == "abort"} if self.inbox else None   # a snapshot, as above
-            running_set = set(self.sched.running)
-            ext_drop = {it.seq.sid for it in items if it.seq not in running_set and it.seq.sid not in self._discard}
-            if not abort_rids and not ext_drop and self._can_chain(items, work, handle[1]):
-                try:
-                    n_items, n_work = self._chain_next(items, work)
-                    n_handle = self.backend.step_begin(n_work)
-                    self._inflight = (n_items, n_work, len(n_work), n_handle)
-                    self._inflight_sids = {it.seq.sid for it in n_items}
-                except Exception as e:
-                    self._inflight, self._inflight_sids = None, set()
-                    if isinstance(e, DeviceFault):   # the handle is poisoned, not the batch: stop the engine (serve: 503)
-                        raise
-                    try:
-                        self.backend.step_wait(handle)
-                    except Exception:
-                        pass
-                    self._release_discarded()
-                    for it in items:
-                        self._finish(it.seq, "error", f"{type(e).__name__}: {e}")
-                    return self._flush()
-            else:
-                self._inflight, self._inflight_sids = None, set()
-            self._complete(items, work, total_want, handle, skip_rids=abort_rids, skip_sids=ext_drop)
-            if abort_rids and self.inbox:
-                self._drain()
-            return self._flush()
         if self.inbox:
             self._drain()
         items, copies = self.sched.schedule()
         self.m["spec_invalid"] += self.sched.invalid
         if self.sched.preempted:
-            if self._inflight:
-                self._drain_inflight()
             for sid in self.sched.preempted:
                 self.backend.release(sid)
                 if hasattr(self.drafter, "release"):
@@ -464,28 +310,11 @@ class Engine:
                     if it.seq.restore is not None:
                         self.backend.restore_state(it.seq.restore, it.seq.sid)
                         it.seq.restore = None
-            if self._async and "step" not in self.backend.__dict__:
-                handle = self.backend.step_begin(work)
-                if self._can_chain(items, work, handle[1]):
-                    try:
-                        n_items, n_work = self._chain_next(items, work)
-                        n_handle = self.backend.step_begin(n_work)
-                        self._inflight = (n_items, n_work, len(n_work), n_handle)
-                        self._inflight_sids = {it.seq.sid for it in n_items}
-                    except Exception:
-                        self._inflight, self._inflight_sids = None, set()
-                self._complete(items, work, total_want, handle)
-                return self._flush()
             self.m["steps"] += 1
             logits, feats = self._validate(work, total_want, self.backend.step(work))
         except Exception as e:
             if isinstance(e, DeviceFault):   # the handle is poisoned, not the batch: stop the engine (serve: 503)
                 raise
-            if self._inflight:
-                try:
-                    self._drain_inflight()
-                except Exception:
-                    pass
             for it in items:
                 self._finish(it.seq, "error", f"{type(e).__name__}: {e}")
             return self._flush()
@@ -725,4 +554,4 @@ class Engine:
                     kv_tree_blocks=sum(len(n.blocks) for n in self.kv.cache.nodes()) if self.kv.cache else 0)
 
     def check(self):
-        self.kv.check(self.sched.running + self.sched.waiting + list(self._discard.values()))
+        self.kv.check(self.sched.running + self.sched.waiting + [])

@@ -38,11 +38,11 @@ def test_a_device_sampling_stand_in_returns_no_logits(monkeypatch):
 
 
 def test_the_mock_runtime_splits_its_library_call_from_marshalling(tmp_path, key, mocklib):
-    """A gc-c handle: gc_step (or begin + wait) is lib, the backend's packing around it marshal; the library and the engine are unwrapped afterwards."""
+    """A gc-c handle: gc_step is lib, the backend's packing around it marshal; the library and the engine are unwrapped afterwards."""
     pack, w, _ = toy_pack(str(tmp_path), key, mocklib)
     be = GcBackend(pack, w, sku="mock", trusted=(key.kid,), B=2)
     try:
-        before = {n: getattr(be.L, n) for n in ("gc_step", "gc_step_begin", "gc_step_wait") if hasattr(be.L, n)}
+        before = {n: getattr(be.L, n) for n in ("gc_step",) if hasattr(be.L, n)}
         eng = Engine(be, Config(max_num_seqs=2, max_model_len=100))
         for i in range(2):
             eng.add_request(i, [1 + i, 2, 3, 4, 5], SamplingParams(max_tokens=6, temperature=0.0))
@@ -50,6 +50,6 @@ def test_the_mock_runtime_splits_its_library_call_from_marshalling(tmp_path, key
         booked(rows)
         assert all(r["lib_us"] > 0 and r["marshal_us"] > 0 for r in rows), rows
         assert {n: getattr(be.L, n) for n in before} == before
-        assert not {"step", "step_begin", "step_wait"} & set(vars(be)) and "_build_work" not in vars(eng) and "schedule" not in vars(eng.sched)
+        assert not "step" in vars(be) and "_build_work" not in vars(eng) and "schedule" not in vars(eng.sched)
     finally:
         be.close()

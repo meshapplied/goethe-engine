@@ -150,7 +150,7 @@ _WORK_SZ, _FLAT_SZ, _STEP_IN_SZ, _STEP_OUT_SZ = C.sizeof(Work), C.sizeof(BatchFl
 
 
 class _StepBuf:
-    """Reusable ctypes/CSR input + output staging slot (2 slots enable ABI 1.3 async overlap)."""
+    """Reusable ctypes/CSR input + output staging slot."""
 
     def __init__(self):
         self.ws_cap = self.cnt_cap = self.tok_cap = self.f_seq_cap = self.f_tok_cap = self.f_blk_cap = 0
@@ -167,7 +167,6 @@ class _StepBuf:
         self.blk_key = None
         self.one_sid = self.one_bv = -1
         self.one_ar = self.one_blks = None
-        self.in_flight = False
         self.meta = None
         self.lp_rows = []
 
@@ -238,8 +237,6 @@ def bind(path):
     L = C.CDLL(path)
     sig = dict(gc_abi_version=(C.c_uint32, []), gc_open=(C.c_int, [P_(OpenParams), P_(C.c_void_p)]),
                gc_layout_get=(C.c_int, [C.c_void_p, P_(Layout)]), gc_step=(C.c_int, [C.c_void_p, P_(StepIn), P_(StepOut)]),
-               gc_step_begin=(C.c_int, [C.c_void_p, P_(StepIn), P_(StepOut)]),
-               gc_step_wait=(C.c_int, [C.c_void_p, P_(StepOut)]),
                gc_commit=(C.c_int, [C.c_void_p, C.c_uint64, C.c_uint32, _P_U32, C.c_uint32]),
                gc_copy_blocks=(C.c_int, [C.c_void_p, _P_U32, _P_U32, C.c_uint32]),
                gc_state_save=(C.c_int, [C.c_void_p, C.c_uint64, C.c_uint32]),
@@ -473,8 +470,6 @@ class GcBackend:
         self.device_params = frozenset(k for bit, ks in DEVICE_PARAMS if lo.flags & bit for k in ks)
         self.media_image = bool(lo.flags & L_MEDIA_IMAGE) and hasattr(self.L, "gc_encode_media")
         self.logprobs_out = {}   # sid -> (log-probability, top [(token, log-probability)]) of its GC_W_LOGPROBS row in the last step unpacked
-        self.async_step = bool(lo.flags & L_ASYNC) and hasattr(self.L, "gc_step_begin") and hasattr(self.L, "gc_step_wait")
-        self.spec_prev_token = bool(self.async_step and self.spec and (b.get("spec_caps") or {}).get("prev_token"))
         self.flat_batch = bool(lo.flags & L_FLAT)
         self.graph_buckets = tuple(int(lo.graph_buckets[i]) for i in range(min(int(lo.n_graph_buckets), 16)) if lo.graph_buckets[i])
         if lo.flags & L_SPEC:
@@ -508,8 +503,7 @@ class GcBackend:
         return rows[:o.n_rows]
 
     def _init_bufs(self):
-        self._slots = (_StepBuf(), _StepBuf())
-        self._slot_i = 0
+        self._slots = (_StepBuf(),)
         self._blk_cache = {}
         self._bm_words = (self.vocab_size + 31) // 32
 
@@ -604,7 +598,7 @@ class GcBackend:
         return True if any_want else da
 
     def _item_flags(self, w, dev_tok):
-        fl = (W_SPEC if w.spec else 0) | (W_FEATS if w.feats else 0) | (W_PREV_TOKEN if w.prev_token else 0)
+        fl = (W_SPEC if w.spec else 0) | (W_FEATS if w.feats else 0)
         if w.media is not None:
             fl |= (W_ROWS if w.media[1] is not None else 0) | (W_POSITIONS if w.media[2] is not None else 0)
         if not dev_tok:
@@ -881,7 +875,7 @@ class GcBackend:
             slot.grow_ws(1)
         wi = slot.wi[0]
         wi.sid = w.sid
-        wi.flags = (W_SPEC if w.spec else 0) | (W_PREV_TOKEN if w.prev_token else 0) | W_GREEDY
+        wi.flags = (W_SPEC if w.spec else 0) | W_GREEDY
         wi.pos = w.pos
         wi.n_tokens = 1
         slot.tok_in[0][0] = w.tokens[0]
@@ -967,31 +961,6 @@ class GcBackend:
         self.stats["steps"] += 1
         return self._unpack(slot)
 
-    def step_begin(self, work, pad_cols=0):
-        """ABI 1.3 GC_L_ASYNC: enqueue step on the handle's FIFO queue (depth <= 2) and return slot token."""
-        self._own()
-        if not hasattr(self, "_slots"):
-            self._init_bufs()
-        self._slot_i ^= 1
-        slot = self._slots[self._slot_i]
-        if slot.in_flight:
-            raise RuntimeError("async step queue full (>2 in flight)")
-        dev_tok = self._pack(slot, work, pad_cols)
-        self._ck(self.L.gc_step_begin(self.h, slot.sin_ref, slot.out_ref))
-        slot.in_flight = True
-        return (slot, dev_tok)
-
-    def step_wait(self, handle):
-        """ABI 1.3 GC_L_ASYNC: wait for the oldest in-flight step and unpack its output."""
-        self._own()
-        slot, _ = handle
-        try:
-            self._ck(self.L.gc_step_wait(self.h, slot.out_ref))
-        finally:
-            slot.in_flight = False
-        self.stats["steps"] += 1
-        return self._unpack(slot)
-
     def warm_buckets(self, max_cols=None, dummy_block=0):
         """Warm each advertised graph_bucket rung once so graphs are captured before live traffic."""
         buckets = getattr(self, "graph_buckets", ())
@@ -1038,14 +1007,6 @@ class GcBackend:
 
     def close(self):
         if hasattr(self, "_slots"):
-            if self.h and getattr(self, "async_step", False):
-                for sl in self._slots:
-                    if sl.in_flight:
-                        try:
-                            self.L.gc_step_wait(self.h, sl.out_ref)
-                        except Exception:
-                            pass
-                        sl.in_flight = False
             for sl in self._slots:
                 sl.lg = sl.ft = sl.bm_buf = None
         if hasattr(self, "_blk_cache"):

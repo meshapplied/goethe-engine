@@ -1,5 +1,5 @@
 """Per-step timeline of the engine on a fixed workload: each step's host wall time booked to the kernel library or to the engine.
-  lib      the library's step calls (gc_step, or gc_step_begin + gc_step_wait): on a sync runtime the device's time and its launches
+  lib      the library's step calls (gc_step): on a sync runtime the device's time and its launches
   marshal  the backend's Python around them (packing work, unpacking rows)
   sched    scheduling and building the step's work
   post     the rest of the step: acceptance, sampling, stop rules, outputs
@@ -69,7 +69,7 @@ def timeline(eng):
     build = eng._build_work
     eng._build_work = lambda items: (work.extend((it.seq.computed < it.seq.nprompt, it.n) for it in items), build(items))[1]   # before the step moves them
     undo.append(lambda: setattr(eng, "_build_work", build))
-    for n in ("step", "step_begin", "step_wait"):
+    for n in ("step",):
         if hasattr(be, n):
             undo.append(wrap(be, n, acc, "backend"))
         if lib is not None and hasattr(lib, f"gc_{n}"):
