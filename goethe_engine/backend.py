@@ -59,7 +59,7 @@ class Backend(Protocol):
 
 # Optional: update_weights(weights) -> sha256 hex (the loaded weights swapped in place between steps; called with no sequence live; weights:
 # file paths as the open took them, or the backend's own mapping; all or nothing: a missing, extra or differently shaped or typed
-# tensor raises Refused and the old weights stay; a backend without it has no such attribute, or raises Refused on access),
+# tensor, or a non-finite value, raises Refused and the old weights stay; a backend without it has no such attribute, or raises Refused on access),
 # paged (False: a block is a whole sequence page, block_size = max_len: KV rows, window ring and recurrent state),
 # state_pages (a page backend: spare pages num_blocks ... num_blocks + state_pages - 1 for copy_blocks only, its prefix cache
 # keeps snapshots there; 0: no prefix cache), max_len (longest sequence the backend runs),

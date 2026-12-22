@@ -94,9 +94,16 @@ def enter(e):
     t = NK.tier(e.backend)
     if NK.ORDER.index(t) < NK.ORDER.index("invariant"):
         raise Refused(f"rl mode needs numerics tier invariant or reference: this backend's is {t} (serve --numerics invariant)")
+    e._dev_params -= {"logprobs"}   # one host function scores both phases: a device's float32 log-softmax is not the prefill scorer's float64
+    m, step_s = dict(e.m), e.step_s
+    lp = drive(e, [("rl", [1, 2, 3], SamplingParams(max_tokens=0, prompt_logprobs=0))])["rl"][2][1:]
+    e.m.update(m)
+    e.step_s = step_s
+    e.kv.flush()
+    if not all(map(math.isfinite, lp)):   # a NaN or inf weight reaches every row it touches: no policy, whatever backend holds it
+        raise Refused(f"rl mode: this model's log-probabilities are not finite ({lp}): its weights are no policy")
     e.admit = admit
     e.policy = dict(version=0, sha256=None)   # sha256 None until a weight update: the open's own weights are the pack's
-    e._dev_params -= {"logprobs"}   # one host function scores both phases: a device's float32 log-softmax is not the prefill scorer's float64
     if e.cfg.prefix_cache:   # allowed only where a cache hit is proved to change nothing
         r = check(e, only=("phase",))
         e.kv.flush()

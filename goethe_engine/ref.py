@@ -101,7 +101,7 @@ class TorchBackend:
 
     def update_weights(self, weights):
         """Copy weights (a name -> tensor mapping, or one torch.save file in a list) into the loaded model, in place, and return their sha256.
-        All or nothing: the names, shapes and dtypes must be exactly the loaded model's, else Refused and nothing changes."""
+        All or nothing: the names, shapes and dtypes must be exactly the loaded model's and every value finite, else Refused and nothing changes."""
         if isinstance(weights, (list, tuple)):
             if len(weights) != 1:
                 raise Refused("the reference model updates from one torch file or a name -> tensor mapping")
@@ -116,6 +116,9 @@ class TorchBackend:
             raise Refused("weights do not match the loaded model (name, shape, dtype): " + ", ".join(
                 f"{k} {tuple(weights[k].shape) if k in weights else 'missing'} {weights[k].dtype if k in weights else ''}".strip()
                 + (f" vs {tuple(cur[k].shape)} {cur[k].dtype}" if k in cur else " not in the model") for k in bad[:4]))
+        bad = [k for k in sorted(cur) if weights[k].is_floating_point() and not torch.isfinite(weights[k]).all()]
+        if bad:   # a NaN or inf weight reaches every row it touches: no token has a probability
+            raise Refused("weights not finite: " + ", ".join(bad[:4]))
         h = hashlib.sha256()
         for k in sorted(cur):
             cur[k].copy_(weights[k])

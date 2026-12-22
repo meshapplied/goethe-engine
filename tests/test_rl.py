@@ -154,6 +154,23 @@ def test_a_mismatched_update_is_refused_typed_and_changes_nothing():
     assert e.policy["version"] == 0 and e.backend.m.emb.equal(RefModel(seed=0).emb)
 
 
+def test_non_finite_weights_are_no_policy_refused_typed_at_update_and_at_open():
+    e = ref_engine(mode="rl")
+    for v in (float("nan"), float("inf")):
+        w = weights(1)
+        w["layers.1.dn"][3, 5] = v
+        job = e.update_weights(w)
+        e.step()
+        with pytest.raises(Refused, match="not finite: layers.1.dn"):
+            job.result(1)
+    assert e.policy["version"] == 0 and e.backend.m.emb.equal(RefModel(seed=0).emb)
+    m = RefModel(seed=0)
+    m.layers[1]["dn"][3, 5] = float("nan")
+    for cache in (True, False):   # the open's own weights, whatever the prefix cache asks the open to check
+        with pytest.raises(Refused, match="not finite"):
+            Engine(TorchBackend(m, 64, 4), Config(max_model_len=64, prefix_cache=cache), mode="rl")
+
+
 def test_a_weight_update_needs_the_mode_and_a_backend_that_has_one():
     with pytest.raises(Refused, match="policy"):
         ref_engine().update_weights(weights(1))
