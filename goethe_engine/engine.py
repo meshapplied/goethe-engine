@@ -15,6 +15,8 @@ from .sampling import SamplingParams, allowed_mask, dist, logprobs, mix, sample
 from .scheduler import Config, Item, Scheduler, Sequence, _EMPTY_TREE, strict
 from .spec import Tree, caps_of, check, compatible, mss
 
+FAULT_STEPS = 8   # backend calls in a row that fail naming no request: a broken device or binding, so the engine stops (DeviceFault)
+
 
 @dataclass(slots=True)
 class RequestOutput:
@@ -106,6 +108,7 @@ class Engine:
         self._inflight_sids = set()
         self._discard = {}           # sid -> Sequence deferred release while still in _inflight
         self._why = {}               # sid -> why its own work failed this step (_own); its "error" finish says it
+        self._faults = 0             # backend calls in a row that failed naming no request (FAULT_STEPS stops the engine)
         self.mode, self.policy, self.admit = mode, None, None   # a mode (registry.MODES) sets what it needs; off, they stay None
         if mode:
             from .registry import MODES
@@ -529,18 +532,24 @@ class Engine:
     def _fail(self, items, e):
         """The step of items raised e. A device fault stops the engine (the handle is poisoned: serve answers 503); a RequestFault fails the
         sequences it names and the rest run again (the backend ran nothing); any other error names no one, so the step's sequences fail
-        and the engine serves on."""
+        and the engine serves on, until FAULT_STEPS such calls in a row stop it."""
         if isinstance(e, DeviceFault):
             raise e
         if self._inflight:
             try:
                 self._drain_inflight()
-            except Exception:
+            except DeviceFault:
+                raise
+            except Exception:   # the queued step of the same sequences: they fail below
                 pass
         self._release_discarded()
         for it in items:
             if not isinstance(e, RequestFault) or it.seq.sid in e.sids:
                 self._finish(it.seq, "error", f"{type(e).__name__}: {e}")
+        if not isinstance(e, RequestFault):
+            self._faults += 1
+            if self._faults >= FAULT_STEPS:
+                raise DeviceFault(f"{FAULT_STEPS} steps in a row failed naming no request, the last: {type(e).__name__}: {e}") from e
 
     def _chain(self, items, work):
         """Queue the next decode of items behind the one in flight (async backends). One that cannot be queued is no chain: the next
@@ -611,6 +620,7 @@ class Engine:
         the target's seeded sample (exact) or, for a strict request at a node with children, multi-step speculative
         sampling; the walk follows the child holding it. Then commit the path (rows, recurrent state, KV tree).
         Plain device tokens cost O(items) before stop checks and KV work."""
+        self._faults = 0   # a backend call that answered
         if isinstance(res, list) and feats is None and self.drafter is None:
             m, kv, out = self.m, self.kv, self._out
             for it, toks in zip(items, res):

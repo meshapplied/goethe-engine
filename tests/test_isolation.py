@@ -183,3 +183,51 @@ def test_nan_rows_on_the_plain_sampler_stay_one_requests_error():
     for rid, p, sp in GOOD:
         e.add_request(rid, p, sp)
     check_alone(e, "b", "no valid token")
+
+
+def test_a_device_fault_on_the_queued_step_stops_the_engine_after_an_unattributed_failure():
+    """The step before fails for no one request, so _fail drains the chained step behind it: that one's DeviceFault is the handle's."""
+    from test_spec_chain import AsyncSpec, MML
+    from goethe_engine.errors import DeviceFault
+
+    class B(AsyncSpec):
+        n = 0
+
+        def step_wait(self, h=None):
+            self.n += 1
+            if self.n == 3:
+                raise RuntimeError("a host bug in this step's reply")
+            if self.n == 4:
+                raise DeviceFault("xid 79 on the queued step")
+            return super().step_wait(h)
+
+    e = Engine(B(), Config(max_model_len=MML, max_num_seqs=2))
+    e.add_request("a", [1, 2, 3], P(max_tokens=40))
+    with pytest.raises(DeviceFault, match="xid 79"):
+        for _ in range(12):
+            e.step()
+
+
+def test_steps_that_keep_failing_for_no_one_request_stop_the_engine():
+    """An error that names nobody fails its step; FAULT_STEPS of them in a row is a broken device or binding: the engine stops
+    (serve: /health 503) instead of failing every request while it looks healthy. One step that runs resets the count."""
+    from goethe_engine.engine import FAULT_STEPS
+    from goethe_engine.errors import DeviceFault
+
+    be = FakeBackend(64, 4)
+    e = Engine(be, Config(max_num_seqs=4))
+    for k in range(2):   # FAULT_STEPS - 1 failures, then one good step: the count starts again
+        be.fail = True
+        for i in range(FAULT_STEPS - 1):
+            e.add_request((k, i), [1, 2, 3], P(max_tokens=4))
+            assert [o.finish_reason for o in e.step()] == ["error"]
+        be.fail = False
+        e.add_request((k, "ok"), [1, 2, 3], P(max_tokens=2))
+        assert [o.finish_reason for o in run(e) if o.finished] == ["length"]
+    be.fail = True
+    for i in range(FAULT_STEPS - 1):
+        e.add_request(i, [1, 2, 3], P(max_tokens=4))
+        e.step()
+    e.add_request("last", [1, 2, 3], P(max_tokens=4))
+    with pytest.raises(DeviceFault, match=f"{FAULT_STEPS} steps in a row"):
+        e.step()
