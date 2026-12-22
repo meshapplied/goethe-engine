@@ -9,11 +9,13 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 
 from .backend import Work
-from .errors import DeviceFault, InvalidParameter, Refused, UnsupportedParameter
+from .errors import DeviceFault, InvalidParameter, Refused, RequestFault, UnsupportedParameter
 from .kv import KVManager
 from .sampling import SamplingParams, allowed_mask, dist, logprobs, mix, sample
 from .scheduler import Config, Item, Scheduler, Sequence, _EMPTY_TREE, strict
 from .spec import Tree, caps_of, check, compatible, mss
+
+FAULT_STEPS = 8   # backend calls in a row that fail naming no request: a broken device or binding, so the engine stops (DeviceFault)
 
 
 @dataclass(slots=True)
@@ -105,6 +107,8 @@ class Engine:
         self._inflight = None        # (items, work, handle) currently executing on device
         self._inflight_sids = set()
         self._discard = {}           # sid -> Sequence deferred release while still in _inflight
+        self._why = {}               # sid -> why its own work failed this step (_own); its "error" finish says it
+        self._faults = 0             # backend calls in a row that failed naming no request (FAULT_STEPS stops the engine)
         self.mode, self.policy, self.admit = mode, None, None   # a mode (registry.MODES) sets what it needs; off, they stay None
         if mode:
             from .registry import MODES
@@ -270,7 +274,8 @@ class Engine:
         self.m["prompt_tokens"] += s.nprompt
         self.m["prefix_hit_tokens"] += s.hit or 0
         self.m["errors"] += reason == "error"
-        self._emit(s, [], reason, error)
+        why = self._why.pop(s.sid, None)
+        self._emit(s, [], reason, (why or error) if reason == "error" else error)
 
     def _release_discarded(self):
         if not self._discard:
@@ -296,7 +301,7 @@ class Engine:
     def _build_work(self, items):
         """One work row per item, O(items) in steady decode (token slices and sampling edits cost extra)."""
         feats_on, ds, db = self.feats, self._dev_sample, self._dev_bitmask
-        work = []
+        work, kept = [], []
         total_want = 0
         for it in items:
             s = it.seq
@@ -306,7 +311,6 @@ class Engine:
             else:
                 tokens, want, parents = it.tokens, it.want, it.parents
             p, grammar, spec = s.params, s.grammar, it.spec
-            total_want += want
             hp = p.host_params   # the device applies them only to one token row of a request (gc.h 1.5), else its rows come back as logits
             dev = hp and want == 1 and not spec and not tree.tokens and hp <= self._dev_params
             temperature = p.temperature
@@ -315,17 +319,23 @@ class Engine:
             if want and not greedy and (not hp or dev) and not s.forks and not (tree.tokens and strict(s)):
                 if grammar is not None or p.allowed_token_ids:
                     if want == 1 and db and (grammar is None or hasattr(grammar, "bitmask")) and (temperature == 0 or ds):
-                        bm = grammar.bitmask() if grammar is not None else None
+                        try:
+                            bm = grammar.bitmask() if grammar is not None else None
+                        except Exception as e:
+                            self._finish(s, self._own(s, e))
+                            continue
                         if p.allowed_token_ids:
                             a = allowed_mask(p.allowed_token_ids, self.backend.vocab_size)
                             bm = a if bm is None else bm & a
                         use_samp = True
                 elif ds or dev:
                     use_samp = True
+            total_want += want
+            kept.append(it)
             work.append(Work(s.sid, tokens, pos, s.blocks, want, greedy, spec, parents, feats_on,
                              use_samp, temperature, p.top_p, p.top_k, s.seed, s.nout, bm, False, s.blocks_ver,
                              spec and use_samp and temperature > 0 and p.accept == "rejection", edits(s) if use_samp and dev else None))
-        return work, total_want
+        return work, total_want, kept
 
     def _validate(self, work, total_want, logits):
         feats = None
@@ -336,9 +346,10 @@ class Engine:
         if isinstance(logits, list):
             if len(logits) != len(work):
                 raise RuntimeError("backend returned tokens that do not match the work")
-            for w, t in zip(work, logits):
+            for i, (w, t) in enumerate(zip(work, logits)):
                 if not (((w.greedy or w.sample) and (len(t) == w.want or (w.spec and t))) or (not w.want and not t)):
-                    raise RuntimeError("backend returned tokens that do not match the work")
+                    logits[i] = [-1]   # that sequence's reply alone is wrong: it has no valid token
+                    self._why[w.sid] = "RuntimeError: backend returned tokens that do not match the work"
         elif tuple(logits.shape) != (total_want, self.backend.vocab_size):
             raise RuntimeError(f"backend returned logits of shape {tuple(logits.shape)}")
         return logits, feats
@@ -402,17 +413,7 @@ class Engine:
         try:
             logits, feats = self._validate(work, total_want, self.backend.step_wait(handle))
         except Exception as e:
-            if isinstance(e, DeviceFault):   # the handle is poisoned, not the batch: stop the engine (serve: 503)
-                raise
-            if self._inflight:
-                try:
-                    self._drain_inflight()
-                except Exception:
-                    pass
-            self._release_discarded()
-            for it in items:
-                self._finish(it.seq, "error", f"{type(e).__name__}: {e}")
-            return
+            return self._fail(items, e)
         if self._discard or skip_rids or skip_sids:
             keep_items, keep_res = [], []
             for ri, it in enumerate(items):
@@ -461,26 +462,9 @@ class Engine:
             abort_rids = {x for op, x in list(self.inbox) if op == "abort"} if self.inbox else None   # a snapshot, as above
             running_set = set(self.sched.running)
             ext_drop = {it.seq.sid for it in items if it.seq not in running_set and it.seq.sid not in self._discard}
+            self._inflight, self._inflight_sids = None, set()
             if not abort_rids and not ext_drop and self._can_chain(items, work, handle[1]):
-                try:
-                    n_items, n_work = self._chain_next(items, work)
-                    n_handle = self.backend.step_begin(n_work)
-                    self._inflight = (n_items, n_work, len(n_work), n_handle)
-                    self._inflight_sids = {it.seq.sid for it in n_items}
-                except Exception as e:
-                    self._inflight, self._inflight_sids = None, set()
-                    if isinstance(e, DeviceFault):   # the handle is poisoned, not the batch: stop the engine (serve: 503)
-                        raise
-                    try:
-                        self.backend.step_wait(handle)
-                    except Exception:
-                        pass
-                    self._release_discarded()
-                    for it in items:
-                        self._finish(it.seq, "error", f"{type(e).__name__}: {e}")
-                    return self._flush()
-            else:
-                self._inflight, self._inflight_sids = None, set()
+                self._chain(items, work)
             self._complete(items, work, total_want, handle, skip_rids=abort_rids, skip_sids=ext_drop)
             if abort_rids and self.inbox:
                 self._drain()
@@ -503,7 +487,9 @@ class Engine:
                 for s in list(self.sched.waiting):
                     self._finish(s, "error", "cannot be scheduled")
             return self._flush()
-        work, total_want = self._build_work(items)
+        work, total_want, items = self._build_work(items)
+        if not items:   # each one's own work failed (_own)
+            return self._flush()
         try:
             if copies:
                 self._copy(copies)
@@ -515,25 +501,11 @@ class Engine:
             if self._async and "step" not in self.backend.__dict__ and len(self._groups(items, work)) == 1:   # host-logit rows step apart (sync)
                 handle = self.backend.step_begin(work)
                 if self._can_chain(items, work, handle[1]):
-                    try:
-                        n_items, n_work = self._chain_next(items, work)
-                        n_handle = self.backend.step_begin(n_work)
-                        self._inflight = (n_items, n_work, len(n_work), n_handle)
-                        self._inflight_sids = {it.seq.sid for it in n_items}
-                    except Exception:
-                        self._inflight, self._inflight_sids = None, set()
+                    self._chain(items, work)
                 self._complete(items, work, total_want, handle)
                 return self._flush()
         except Exception as e:
-            if isinstance(e, DeviceFault):
-                raise
-            if self._inflight:
-                try:
-                    self._drain_inflight()
-                except Exception:
-                    pass
-            for it in items:
-                self._finish(it.seq, "error", f"{type(e).__name__}: {e}")
+            self._fail(items, e)
             return self._flush()
         for its, wk in self._groups(items, work):
             try:
@@ -544,13 +516,52 @@ class Engine:
                 self.step_s = dt if self.step_s is None else 0.9 * self.step_s + 0.1 * dt
                 logits, feats = self._validate(wk, sum(w.want for w in wk), res)
             except Exception as e:
-                if isinstance(e, DeviceFault):   # the handle is poisoned, not the batch: stop the engine (serve: 503)
-                    raise
-                for it in its:
-                    self._finish(it.seq, "error", f"{type(e).__name__}: {e}")
+                self._fail(its, e)
                 continue
             self._post(its, logits, feats)
         return self._flush()
+
+    def _own(self, s, e):
+        """Sequence s's own work raised e (its grammar, its logits row): s alone fails, "error" saying e, and the step goes on. A device
+        fault is the handle's, never one sequence's: it stops the engine."""
+        if isinstance(e, DeviceFault):
+            raise e
+        self._why[s.sid] = f"{type(e).__name__}: {e}"
+        return "error"
+
+    def _fail(self, items, e):
+        """The step of items raised e. A device fault stops the engine (the handle is poisoned: serve answers 503); a RequestFault fails the
+        sequences it names and the rest run again (the backend ran nothing); any other error names no one, so the step's sequences fail
+        and the engine serves on, until FAULT_STEPS such calls in a row stop it."""
+        if isinstance(e, DeviceFault):
+            raise e
+        if self._inflight:
+            try:
+                self._drain_inflight()
+            except DeviceFault:
+                raise
+            except Exception:   # the queued step of the same sequences: they fail below
+                pass
+        self._release_discarded()
+        for it in items:
+            if not isinstance(e, RequestFault) or it.seq.sid in e.sids:
+                self._finish(it.seq, "error", f"{type(e).__name__}: {e}")
+        if not isinstance(e, RequestFault):
+            self._faults += 1
+            if self._faults >= FAULT_STEPS:
+                raise DeviceFault(f"{FAULT_STEPS} steps in a row failed naming no request, the last: {type(e).__name__}: {e}") from e
+
+    def _chain(self, items, work):
+        """Queue the next decode of items behind the one in flight (async backends). One that cannot be queued is no chain: the next
+        step runs it as usual; a device fault stops the engine."""
+        try:
+            n_items, n_work = self._chain_next(items, work)
+            self._inflight = (n_items, n_work, len(n_work), self.backend.step_begin(n_work))
+            self._inflight_sids = {it.seq.sid for it in n_items}
+        except Exception as e:
+            self._inflight, self._inflight_sids = None, set()
+            if isinstance(e, DeviceFault):
+                raise
 
     def _groups(self, items, work):
         """[(items, work)] backend calls of one step. A pair's rounds need device picks (rt.cu refuses a round in a host-logits step), so rows
@@ -580,8 +591,11 @@ class Engine:
         toks = s.tokens
         toks.append(t)
         p = s.params
-        if s.grammar is not None and not s.grammar.accept(t):
-            return "error"
+        try:
+            if s.grammar is not None and not s.grammar.accept(t):
+                return "error"
+        except Exception as e:   # the request's own grammar: it fails alone (_own)
+            return self._own(s, e)
         if s.gate is not None and t == p.grammar_after:   # the reasoning block closed: the grammar constrains the next token on
             s.grammar, s.gate = s.gate, None
         if (self.eos and not p.ignore_eos and t in self.eos) or (p.stop_token_ids and t in p.stop_token_ids):
@@ -590,8 +604,11 @@ class Engine:
             for q in p.stop_sequences:
                 if toks[-len(q):] == list(q):
                     return "stop"
-        if s.grammar is not None and s.grammar.done():
-            return "stop"
+        try:
+            if s.grammar is not None and s.grammar.done():
+                return "stop"
+        except Exception as e:
+            return self._own(s, e)
         return "length" if len(toks) >= s.stop_len else None
 
     def _feed(self, s, pos, rows):
@@ -603,6 +620,7 @@ class Engine:
         the target's seeded sample (exact) or, for a strict request at a node with children, multi-step speculative
         sampling; the walk follows the child holding it. Then commit the path (rows, recurrent state, KV tree).
         Plain device tokens cost O(items) before stop checks and KV work."""
+        self._faults = 0   # a backend call that answered
         if isinstance(res, list) and feats is None and self.drafter is None:
             m, kv, out = self.m, self.kv, self._out
             for it, toks in zip(items, res):
@@ -720,13 +738,19 @@ class Engine:
             if isinstance(res, list):
                 toks = [res[e[2]][e[3]] for e in active]
             else:
-                ex = [k for k, e in enumerate(active) if not (strict(e[0].seq) and e[5][e[3]])]
-                toks = [None] * len(active)
+                toks, ex, ms = [None] * len(active), [], []
+                for k, e in enumerate(active):
+                    if not (strict(e[0].seq) and e[5][e[3]]):
+                        try:
+                            ms.append(ss[k].grammar.mask() if ss[k].grammar else None)
+                            ex.append(k)
+                        except Exception as x:
+                            self._own(ss[k], x)
+                            toks[k] = -1
                 if ex:
                     idx = [active[k][1] + active[k][3] for k in ex]
                     rows_in = res if len(idx) == len(res) and all(a == b for a, b in enumerate(idx)) else res[idx]
-                    got = sample(rows_in, [ss[k].params for k in ex], [ss[k].seed for k in ex],
-                                 [ss[k].nout for k in ex], [ss[k].grammar.mask() if ss[k].grammar else None for k in ex],
+                    got = sample(rows_in, [ss[k].params for k in ex], [ss[k].seed for k in ex], [ss[k].nout for k in ex], ms,
                                  [(ss[k].tokens, ss[k].nprompt) for k in ex])
                     for k, t in zip(ex, got):
                         toks[k] = t
@@ -736,9 +760,13 @@ class Engine:
                 hit = None
                 ku = kids[u]
                 if t is None:
-                    p = dist(res[o + u], s.params, s.grammar.mask() if s.grammar else None, (s.tokens, s.nprompt))
                     q = it.tree.q
-                    t, r = mss(p, [(it.tree.tokens[c - 1], q[c - 1] if q else None) for c in ku], s.seed, s.nout)
+                    try:
+                        t, r = mss(dist(res[o + u], s.params, s.grammar.mask() if s.grammar else None, (s.tokens, s.nprompt)),
+                                   [(it.tree.tokens[c - 1], q[c - 1] if q else None) for c in ku], s.seed, s.nout)
+                    except Exception as x:   # its grammar, or its row has no finite probability
+                        self._own(s, x)
+                        t, r = -1, None
                     hit = ku[r] if r is not None else None
                 elif t >= 0 and ku:
                     hit = next((c for c in ku if it.tree.tokens[c - 1] == t), None)

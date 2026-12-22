@@ -768,8 +768,7 @@ def sign_pack(path, priv_path, out=None):
     with open(path, "rb") as f:
         v, _, _, raw, _ = read_container_v(f, os.path.getsize(path))
     sig = sign.sign_digest(hashlib.sha256((DOMAIN4 if v == 4 else DOMAIN) + raw).hexdigest(), priv_path)
-    with open(out or path + ".sig", "wb") as f:
-        f.write(sig)
+    _atomic(out or path + ".sig", [sig])   # a stopped write leaves the old signature, never half of one
     return json.loads(sig)["keyid"]
 
 
@@ -911,6 +910,7 @@ def device(idx=None):
     i = vis[idx or 0] if vis else idx if idx is not None else os.environ.get("GC_GPU", "0")
     q = subprocess.run(["nvidia-smi", f"--id={i}", "--query-gpu=name,compute_cap,uuid", "--format=csv,noheader"],
                        capture_output=True, text=True, check=True).stdout.strip().split(", ")
+    need(len(q) == 3, f"nvidia-smi: no device {i} (answered {', '.join(q)!r})")
     hdr = subprocess.run(["nvidia-smi"], capture_output=True, text=True).stdout
     cv = re.search(r"CUDA Version:\s*([\d.]+)", hdr)
     cu, d, v = C.CDLL("libcuda.so.1"), C.c_int(), C.c_int()

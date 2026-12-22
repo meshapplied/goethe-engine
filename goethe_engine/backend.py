@@ -47,7 +47,9 @@ class Backend(Protocol):
         at position pos + depth(i) (spec.depths) and attends to rows < pos and to its ancestors' rows.
         If every item is greedy the backend may instead return one token list per item: want tokens (the argmax of
         each wanted row), or for a spec item 1 .. spec_width tokens (a round: the engine takes them as accepted drafts).
-        If any item has feats: returns (rows, feats), feats [sum(len(tokens) of feats items), sum(tap widths)]."""
+        If any item has feats: returns (rows, feats), feats [sum(len(tokens) of feats items), sum(tap widths)].
+        A failure: errors.RequestFault(sids) when it is those sequences' own and nothing ran (they fail, the rest run again), DeviceFault
+        when the handle is not trusted again (the engine stops), anything else fails the step's sequences. A token -1: that item has none."""
 
     def copy_blocks(self, pairs: list) -> None:
         """KV rows of block src into block dst, for each (src, dst)."""
@@ -57,7 +59,7 @@ class Backend(Protocol):
 
 # Optional: update_weights(weights) -> sha256 hex (the loaded weights swapped in place between steps; called with no sequence live; weights:
 # file paths as the open took them, or the backend's own mapping; all or nothing: a missing, extra or differently shaped or typed
-# tensor raises Refused and the old weights stay; a backend without it has no such attribute, or raises Refused on access),
+# tensor, or a non-finite value, raises Refused and the old weights stay; a backend without it has no such attribute, or raises Refused on access),
 # paged (False: a block is a whole sequence page, block_size = max_len: KV rows, window ring and recurrent state),
 # state_pages (a page backend: spare pages num_blocks ... num_blocks + state_pages - 1 for copy_blocks only, its prefix cache
 # keeps snapshots there; 0: no prefix cache), max_len (longest sequence the backend runs),

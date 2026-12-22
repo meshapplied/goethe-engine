@@ -3,7 +3,8 @@
 Every rank runs the identical Work in its own graph (the brazer runtime does the collectives inside it), so the engine sees one
 backend: step / copy_blocks / release / commit / save_state / restore_state fan out to all ranks, each on its own thread (the only
 thread that calls that handle, as with replicas), and rank 0's outputs come back (sampling is replicated on identical logits). Any
-rank's error fails the call for all, after every rank has returned (no rank is left inside a collective); the mesh is then dead.
+rank's error fails the call for all, after every rank has returned (no rank is left inside a collective); the mesh is then dead, and
+says so as a DeviceFault (its engine stops, serve's /health turns 503) on that call and every one after.
 
 The mesh blob is data handed to every rank's open (rank, blob): the runtime's opaque communicator id (NCCL unique id bytes), built once
 per group by Platform.mesh_id. gc_work is untouched.
@@ -16,8 +17,10 @@ import hashlib
 import re
 from concurrent.futures import ThreadPoolExecutor
 
+from .errors import DeviceFault
 
-class MeshDivergence(RuntimeError):
+
+class MeshDivergence(DeviceFault):
     pass
 
 
@@ -65,7 +68,7 @@ class MeshBackend:
     def _all(self, name, *args):
         """name(*args) on every rank in parallel; every rank's result in rank order; the first error after all have returned."""
         if self.dead is not None:
-            raise RuntimeError(f"mesh is dead after: {self.dead!r}")
+            raise DeviceFault(f"mesh is dead after: {self.dead!r}")
         fs = [p.submit(getattr(r, name), *args) for p, r in zip(self.pools, self.ranks)]
         res, err = [], None
         for f in fs:
@@ -75,7 +78,7 @@ class MeshBackend:
                 err = err or e
         if err is not None:
             self.dead = err
-            raise err
+            raise err if isinstance(err, DeviceFault) else DeviceFault(f"mesh: a rank failed, the group is dead: {type(err).__name__}: {err}") from err
         return res
 
     @staticmethod

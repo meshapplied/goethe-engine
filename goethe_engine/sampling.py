@@ -270,5 +270,7 @@ def logprobs(row, t, n):
 def draw(q, u):
     """Inverse CDF of probabilities q (vocabulary order) at u in [0, 1)."""
     q = host(q)
-    c = np.cumsum(q)
-    return int(min(int((c < u * c[-1]).sum()), int(np.nonzero(q > 0)[0][-1])))
+    c, nz = np.cumsum(q), np.nonzero(q > 0)[0]
+    if not len(nz):   # a row without a finite choice (NaN logits, an empty mask)
+        raise ValueError("no valid token: no probability above 0")
+    return int(min(int((c < u * c[-1]).sum()), int(nz[-1])))

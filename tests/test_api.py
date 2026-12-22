@@ -109,6 +109,45 @@ def test_a_failed_request_raises(tmp_path, key, mocklib):
             m.generate([[1, 2, 3]], 4)
 
 
+
+def test_a_request_that_fails_beside_others_leaves_no_work_behind(tmp_path, key, mocklib):
+    """generate raises the first failed request and aborts the rest of its call, so the next call starts on an idle engine (its request
+    ids are 0 .. n - 1 again), never with the last call's tokens mixed in."""
+    pack, w, _ = toy_pack(str(tmp_path), key, mocklib)
+    with api.open(pack, w, B=2, sku="mock", trusted=(key.kid,)) as m:
+        step = m.backend.step
+        m.backend.step = lambda work: [[-1] * len(t) if wk.sid == 1 else t for wk, t in zip(work, step(work))]   # sequence 1 has no token
+        with pytest.raises(RuntimeError, match="request 0: no valid token"):
+            m.generate([[1, 2, 3], [9, 9]], 6)
+        assert not m.runner.has_work()
+        m.backend.step = step
+        assert m.generate([[4, 5], [9, 9]], 3) == [fake_greedy([4, 5], 3), fake_greedy([9, 9], 3)]
+
+
+def test_transcribe_raises_a_failed_request_instead_of_its_partial_tokens():
+    from goethe_engine.engine import RequestOutput
+
+    class Runner:
+        steps = [[RequestOutput(0, 0, [5, 6])], [RequestOutput(0, 0, [], True, "error", "no valid token")]]
+
+        def add_request(self, *a, **k):
+            pass
+
+        def has_work(self):
+            return bool(self.steps)
+
+        def step(self):
+            return self.steps.pop(0)
+
+        def abort(self, rid):
+            pass
+
+    m = api.Model.__new__(api.Model)
+    m.type, m.runner, m._need, m.check = "encoder-decoder", Runner(), lambda kind: None, lambda **r: r
+    with pytest.raises(RuntimeError, match="no valid token"):
+        m.transcribe(np.zeros((4, 3), np.float32), [1, 2], 8)
+
+
 def test_fp8_only_pack_kv_auto_and_explicit(tmp_path, key, mocklib, monkeypatch):
     """An fp8-KV-only pack verifies with default kv=auto and opens through api.open under both kv=auto and kv=fp8; explicit
     mismatched kv_dtype or kv=f16 still fails closed."""
@@ -137,3 +176,11 @@ def test_a_checkpoint_dir_stands_for_the_files_its_index_names(tmp_path):
     (tmp_path / "model.safetensors.index.json").write_text('{"weight_map": {"a": "model-00001-of-00001.safetensors"}}')
     assert api.files(str(tmp_path)) == [str(tmp_path / "model-00001-of-00001.safetensors")]
     assert api.files([str(tmp_path / "mtp.safetensors")]) == [str(tmp_path / "mtp.safetensors")]
+
+
+def test_a_malformed_checkpoint_index_is_refused_typed(tmp_path):
+    from goethe_engine.errors import Refused
+    for body in ("{not json", '{"no": "weight_map"}'):
+        (tmp_path / "model.safetensors.index.json").write_text(body)
+        with pytest.raises(Refused, match="model.safetensors.index.json"):
+            api.files(str(tmp_path))

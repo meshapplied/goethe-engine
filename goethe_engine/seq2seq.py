@@ -13,7 +13,7 @@ import numpy as np
 
 from .backend import KVGeometry
 from .engine import Engine
-from .errors import UnsupportedParameter
+from .errors import DeviceFault, RequestFault, UnsupportedParameter
 from .embed import Layout12
 from .gc_c import GcBackend, Layout
 from .scheduler import Config
@@ -63,12 +63,25 @@ class _Encoded:
     def __getattr__(self, k):
         return getattr(self._be, k)
 
-    def step(self, work):
+    def _encode(self, work):
+        """A sequence's audio that does not encode is its own fault (RequestFault): the step has run nothing, the others run again."""
         for w in work:
             if w.sid not in self._done:
-                self._be.encode(w.sid, self._frames_of(w.sid))
+                try:
+                    self._be.encode(w.sid, self._frames_of(w.sid))
+                except DeviceFault:
+                    raise
+                except Exception as e:
+                    raise RequestFault(f"{type(e).__name__}: {e}", [w.sid]) from e
                 self._done.add(w.sid)
+
+    def step(self, work):
+        self._encode(work)
         return self._be.step(work)
+
+    def step_begin(self, work):   # an async backend: the engine queues steps here instead
+        self._encode(work)
+        return self._be.step_begin(work)
 
     def release(self, sid):
         self._done.discard(sid)

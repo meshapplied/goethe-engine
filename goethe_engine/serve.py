@@ -526,10 +526,11 @@ class Handler(BaseHTTPRequestHandler):
     def _post(self):
         path = self.path.split("?")[0]
         try:
-            n = int(self.headers.get("Content-Length") or 0)
-            if n > MAX_BODY:
+            n = int(c) if (c := self.headers.get("Content-Length") or "0").isascii() and c.isdigit() else -1
+            if not 0 <= n <= MAX_BODY:
                 self.close_connection = True     # the body stays unread: the connection cannot carry another request
-                raise ApiError(413, "body too large", code="invalid_request")
+                raise ApiError(413, "body too large", code="invalid_request") if n > MAX_BODY else ApiError(400, "Content-Length must be a byte count",
+                                                                                                    code="invalid_request")
             raw = self.rfile.read(n)             # read before any refusal, else a kept-alive connection parses it as the next request
             if not self._authed():
                 raise ApiError(401, "invalid api key", "authentication_error")
@@ -573,6 +574,11 @@ class Handler(BaseHTTPRequestHandler):
             self._error(ApiError(503, f"engine stopped: {self.srv.dead}", "server_error", code="device_fault"))
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             pass
+        except Exception as e:   # this request's own failure (its tokenizer, its media): it alone gets a 500, the server serves on
+            if self.status is None:
+                self._error(ApiError(500, f"{type(e).__name__}: {e}", "server_error"))
+            else:   # an answer is under way: only closing the connection ends it
+                self.close_connection = True
 
     def _weights(self, raw):
         """POST /v1/rl/weights {"weights": path | [paths]}: swap the model's weights in place once the requests queued before it finished;
@@ -618,9 +624,11 @@ class Handler(BaseHTTPRequestHandler):
             be = getattr(s.engine, "be", None) or getattr(s.engine, "backend", None)
             items = [list(t)[:min(be.max_len, be.max_cols)] for t in items]
         try:
-            res = s.engine.submit(items, norm=r["normalize"] and "dimensions" not in r).get()
+            res = s.engine.submit(items, norm=r["normalize"] and "dimensions" not in r).get(timeout=s.request_timeout)
         except P_.PackError as e:
             raise ApiError(400, str(e), code=e.code)
+        except queue.Empty:
+            raise ApiError(504, f"request timed out after {s.request_timeout:g}s", "server_error", code="timeout")
         if isinstance(res, DeviceFault):
             raise res
         if isinstance(res, BaseException):
@@ -861,15 +869,17 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, TimeoutError):   # gone, or stalled past Handler.timeout: free the engine's work
             s.cancel(rid)
             self.close_connection = True
-        except ApiError as e:
+        except Exception as e:   # an ApiError, or this request's own failure (its tokenizer): it alone fails, its engine work is aborted
             s.cancel(rid)
+            if not isinstance(e, ApiError):
+                e = ApiError(500, f"{type(e).__name__}: {e}", "server_error")
             if started:   # headers are out: an error event, then end the stream
                 w.error(e)
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
                 self.close_connection = True
             else:
-                raise
+                raise e
         finally:
             s.release(rid)
 

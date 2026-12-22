@@ -174,3 +174,13 @@ def test_v1_embeddings(esrv):
         be.bucket = old
     assert call(base, "/v1/embeddings", dict(input=[]))[0] == 400
     assert call(base, "/v1/completions", dict(prompt="hi"))[0] == 400
+
+
+def test_an_embedding_past_the_request_timeout_is_a_504(esrv, monkeypatch):
+    """--request-timeout bounds an embedding as it does a completion: a launch that never answers is a 504, not a request held forever."""
+    import queue
+    base, s = esrv
+    monkeypatch.setattr(s, "request_timeout", 0.2)
+    monkeypatch.setattr(s.engine, "submit", lambda items, norm=True: queue.Queue())   # a device that never returns
+    st, r = call(base, "/v1/embeddings", dict(input="hello"))
+    assert st == 504 and r["error"]["code"] == "timeout", r
