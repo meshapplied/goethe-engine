@@ -178,8 +178,6 @@ def test_registry_refuses_what_it_cannot_open_with_a_clear_message():
     for p in ("rocm", "vulkan"):   # no stub: a name no table or installed plugin has
         with pytest.raises(ValueError, match=f"platform '{p}': one of .*entry point group goethe_engine.platforms"):
             R.open_backend("x.gcpack", [], platform=p)
-    with pytest.raises(NotImplementedError, match="platform metal: serves only"):
-        R.open_backend("x.gcpack", [], platform="metal", model_type="decoder")
     with pytest.raises(NotImplementedError, match="in lockstep, not pp"):
         R.open_backend("x.gcpack", [], mesh=R.Mesh((0, 1), {"pp": 2}), platform="cuda")
     with pytest.raises(ValueError):

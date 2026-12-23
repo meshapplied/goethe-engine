@@ -1,5 +1,6 @@
 """Tensor / expert parallel lockstep: R mock ranks behind a MeshBackend are one backend to the engine (and to ReplicaSet)."""
 import math
+from dataclasses import replace
 
 import pytest
 
@@ -310,8 +311,9 @@ def test_an_axis_the_platform_cannot_run_is_refused_typed_before_any_open(monkey
     mesh = R.Mesh(tuple(range(math.prod(axes.values()))), axes)
     with pytest.raises(NotImplementedError, match="not " + " ".join(sorted(set(axes) - {"tp", "ep"}))):
         R.open_backend("x.gcpack", [], mesh=mesh, platform="fake")
-    with pytest.raises(NotImplementedError, match="runs no parallel axes"):   # metal runs none
-        R.open_backend(None, [], mesh=R.Mesh((0, 1), {"tp": 2}), platform="metal")
+    monkeypatch.setitem(R.PLATFORMS, "axisless", replace(R.PLATFORMS["fake"], axes=frozenset()))
+    with pytest.raises(NotImplementedError, match="runs no parallel axes"):
+        R.open_backend(None, [], mesh=R.Mesh((0, 1), {"tp": 2}), platform="axisless")
     assert ids == []
 
 

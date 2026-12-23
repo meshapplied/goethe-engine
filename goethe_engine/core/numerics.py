@@ -18,9 +18,6 @@ def resolve(numerics, act="auto"):
     return ("invariant" if n == "invariant-hp" else n), ("a16" if n == "invariant-hp" and act == "auto" else act)
 
 
-CHOICES = KEYWORDS
-
-
 TIERS = {"exact": "reference", "batch_invariant": "invariant", "tolerance": "tolerance"}   # buckets[].determinism -> tier
 ORDER = ("tolerance", "invariant", "reference")                                            # weakest to strictest contract
 

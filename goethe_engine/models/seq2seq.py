@@ -6,7 +6,7 @@ Seq2SeqRunner  Engine whose requests carry frames; a sequence is encoded the fir
                release frees both pools, the encoder is deterministic), and the prefix cache is off (a decoder prefix depends on its audio);
                a temperature above 0 only where the backend's sampling is proved (GcSeq2Seq: its pack check record lists it as sampled)
 GcSeq2Seq      backend over a gc-c pack whose library reports GC_L_SEQ2SEQ: gc.h 1.2 gc_encode, then gc_step as for a decoder
-RefSeq2Seq     CPU reference model and its backend: ref_seq2seq.py (torch), importable from here"""
+RefSeq2Seq     CPU reference model and its backend: backends/ref_seq2seq.py (torch)"""
 import ctypes as C
 
 import numpy as np
@@ -20,13 +20,6 @@ from ..backends.gc.abi import Layout
 from ..core.scheduler import Config
 
 L_SEQ2SEQ = 1 << 5
-
-
-def __getattr__(name):   # the torch reference model loads only when asked for
-    if name in ("RefSeq2Seq", "RefSeq2SeqBackend"):
-        from ..backends import ref_seq2seq
-        return getattr(ref_seq2seq, name)
-    raise AttributeError(name)
 
 
 class GcSeq2Seq(GcBackend):

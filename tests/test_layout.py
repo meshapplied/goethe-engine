@@ -11,8 +11,8 @@ ALLOWED = {"core": {"core"}, "pack": {"core", "pack"}, "text": {"core", "text"},
            "models": {"core", "pack", "text", "backends", "models"}, "modes": {"core", "modes"}}   # a layer -> what it may import
 APP = {"api", "check", "conformance", "plugins"}   # the top modules: anything but serve
 CORE_THIRD_PARTY = {"numpy"}
-CAP, BUDGET = 500, 11503
-WAIVED = {"check.py": 1012, "backends/gc/backend.py": 838, "core/engine.py": 863, "serve/handler.py": 541}   # file -> lines, only down
+CAP, BUDGET = 500, 11343
+WAIVED = {"check.py": 1012, "backends/gc/backend.py": 837, "core/engine.py": 863, "serve/handler.py": 541}   # file -> lines, only down
 
 
 def modules():

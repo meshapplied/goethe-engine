@@ -49,7 +49,6 @@ API `goethe_engine.serve` serves (`goethe_engine.serve.handler`, `goethe_engine.
 - Parallelism: `plugins.Mesh`, `plugins.open_replicas`, tensor and expert parallel ranks `goethe_engine.backends.mesh`, data parallel
   `goethe_engine.backends.replicas`.
 - The `receipt` (`x_goethe_receipt`, `system_fingerprint`, `/v1/receipts/`): it has no version field yet.
-- The metal platform `goethe_engine.backends.mlx_exec` (reference models only).
 - Model types past the decoder: `goethe_engine.models.embed`, `goethe_engine.models.seq2seq`, `goethe_engine.models.media`.
 
 ## Internal
@@ -57,6 +56,6 @@ API `goethe_engine.serve` serves (`goethe_engine.serve.handler`, `goethe_engine.
 Everything else, imported only through the names above: `goethe_engine.api` (the Python handle `serve` and `pack check` open),
 `goethe_engine.pack.build` (the pack builder), `goethe_engine.check` (`pack check`), `goethe_engine.pack.select`, `goethe_engine.pack.fit`,
 `goethe_engine.pack.branch`, `goethe_engine.backends.gc.abi` and `goethe_engine.backends.gc.backend` (the gc-c backend),
-`goethe_engine.backends.gc.pack_backend`, `goethe_engine.core.kv`, `goethe_engine.serve.server`, `goethe_engine.text.grammar`,
+`goethe_engine.core.kv`, `goethe_engine.serve.server`, `goethe_engine.text.grammar`,
 `goethe_engine.pack.structure`, `goethe_engine.text.tokenizer`, and the reference models
 `goethe_engine.backends.ref` and `goethe_engine.backends.ref_seq2seq` (the `[ref]` extra, a test oracle).

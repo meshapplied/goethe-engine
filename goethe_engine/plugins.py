@@ -2,7 +2,7 @@
 and the device mesh a backend opens on.
 
 platform  a device family and its runtime (Platform: backend factory, device query with its arch rule, free memory, availability,
-          the parallel axes it runs as rank handles in lockstep): cuda (gc-c, abi/gc.h) now; metal is a spike (mlx executor, reference models only)
+          the parallel axes it runs as rank handles in lockstep): cuda (gc-c, abi/gc.h); any other is an entry point plugin
 mode      a way to run the decoder engine, a composition of its own primitives (an engine.Mode: rl, rollouts a trainer's logprobs match)
 drafter   a host drafter factory (spec.Drafter): ngram, tree (drafters.py)
 model type  how a model is served: decoder (Engine: prefill, decode, speculative rounds), embedding (EmbedRunner: one pooled encoder
@@ -41,28 +41,6 @@ def _gc_c(pack, weights, *, mesh, model_type="decoder", **kw):
         return GcSeq2Seq(pack, weights, device=mesh.devices[0], **kw)
     from .backends.gc.backend import GcBackend
     return GcBackend(pack, weights, device=mesh.devices[kw.get("rank", 0)], **kw)   # a rank handle: its own device of the group
-
-
-def _metal(pack, weights, *, mesh, model_type="decoder", **kw):
-    """Spike: serves a ref.RefModel passed as weights (pack None) through the mlx executor; pack files are not served on metal yet."""
-    from .backends.ref import RefModel
-    if model_type != "decoder" or not isinstance(weights, RefModel):
-        raise NotImplementedError("platform metal: serves only decoder reference models (weights=RefModel, pack=None) so far")
-    from .backends.mlx_exec import MlxBackend
-    return MlxBackend(weights, **kw)
-
-
-def _metal_device(i=None):
-    from .backends.mlx_exec import device
-    return device(i)
-
-
-def _metal_available():
-    try:
-        from .backends.mlx_exec import available
-        return available()
-    except ImportError:
-        return False
 
 
 def _cuda_available():
@@ -162,8 +140,7 @@ class Table(dict):
 
 
 PLATFORMS = Table("goethe_engine.platforms", {"cuda": Platform(_gc_c, PS.device, PF.device_free, _cuda_available, axes=frozenset({"tp", "ep"}),
-                                                               mesh_id=lambda pack, mesh: unique_id()),
-                                              "metal": Platform(_metal, _metal_device, lambda i: None, _metal_available)}, Platform)
+                                                               mesh_id=lambda pack, mesh: unique_id())}, Platform)
 MODES = Table("goethe_engine.modes", {"rl": _rl})   # name -> () -> its engine.Mode hooks (open_mode, rl.py)
 
 
@@ -248,7 +225,7 @@ def platform_of(pack):
     have = [p for p in named if p in PLATFORMS]
     if len(have) == 1:
         return have[0]
-    seen = [p for p in (have or [k for k in PLATFORMS if k != "metal"]) if PLATFORMS[p].available()]  # metal serves no pack: never a fallback guess
+    seen = [p for p in (have or list(PLATFORMS)) if PLATFORMS[p].available()]
     if len(seen) == 1:
         return seen[0]
     raise PM.PackError(f"platform: the pack names {named or 'none readable'}, visible plugins {seen or 'none'}; pass platform= explicitly")

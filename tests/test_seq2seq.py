@@ -11,7 +11,8 @@ from goethe_engine.serve import cli as SC
 from goethe_engine import plugins as R
 from goethe_engine.core.sampling import SamplingParams
 from goethe_engine.core.scheduler import Config
-from goethe_engine.models.seq2seq import GcSeq2Seq, RefSeq2Seq, RefSeq2SeqBackend, Seq2SeqRunner
+from goethe_engine.backends.ref_seq2seq import RefSeq2Seq, RefSeq2SeqBackend
+from goethe_engine.models.seq2seq import GcSeq2Seq, Seq2SeqRunner
 
 
 def frames(seed, T):

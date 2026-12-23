@@ -36,7 +36,7 @@ def build(args):
         raise InvalidParameter(f"--long-prefill-token-threshold {args.long_prefill_token_threshold} exceeds --max-num-batched-tokens {budget}",
                                "long_prefill_token_threshold")
     if args.ref and args.ref_type == "encoder-decoder":
-        from ..models.seq2seq import RefSeq2Seq, RefSeq2SeqBackend
+        from ..backends.ref_seq2seq import RefSeq2Seq, RefSeq2SeqBackend
         tok, ctx = ByteTokenizer(), args.context_length or 64
         seqs = args.max_running_requests or 4
         be = RefSeq2SeqBackend(RefSeq2Seq(vocab=257, seed=0), num_blocks=seqs * (-(-ctx // 4)) + 8, block_size=4, max_seqs=seqs)
@@ -142,7 +142,7 @@ def parser():
                                                                  "its projector, then its text model)")
     ap.add_argument("--instruction", help="media models: the transcription instruction when the pack's bucket declares none (io.instruction)")
     ap.add_argument("--tokenizer", metavar="DIR", help="Hugging Face tokenizer dir (default: the weights' dir)")
-    ap.add_argument("--numerics", choices=NK.CHOICES, default=NK.DEFAULT,
+    ap.add_argument("--numerics", choices=NK.KEYWORDS, default=NK.DEFAULT,
                     help="the least a request accepts; the fastest bucket meeting it runs. tolerance (default): KL-bounded, an invariant bucket "
                          "meets it; invariant: independent of the batch (invariant-hp: 16-bit activations); reference: bitwise llama.cpp, one stream")
     ap.add_argument("--act", choices=("auto", "a8", "a16"), default="auto", help="activation precision of deterministic buckets")

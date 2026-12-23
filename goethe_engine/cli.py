@@ -36,7 +36,7 @@ def rl_parser():
     ap.add_argument("--ref", action="store_true", help="the CPU reference model")
     ap.add_argument("--pack", metavar="FILE")
     ap.add_argument("--weights", nargs="+", metavar="PATH")
-    ap.add_argument("--numerics", choices=numerics.CHOICES, default=numerics.DEFAULT)
+    ap.add_argument("--numerics", choices=numerics.KEYWORDS, default=numerics.DEFAULT)
     ap.add_argument("--device", type=int, default=-1)
     ap.add_argument("--requests", type=int, default=4)
     ap.add_argument("--tokens", type=int, default=6)

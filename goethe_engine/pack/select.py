@@ -168,9 +168,6 @@ def single_stream(m, *, sku=None, dev=None, contract=None, ctx=None, want=None):
     return next((b for b in cs if b["ncol"] == 1 and not b["batch"]), None)
 
 
-DETERMINISM = ("exact", "batch_invariant", "tolerance")   # buckets[].determinism
-
-
 def feature(b, k):
     """A bucket's numerics axis k ("determinism", "act", "kv"): its record."""
     return b[k]

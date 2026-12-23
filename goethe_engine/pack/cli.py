@@ -92,7 +92,7 @@ what each variant downloads, its device/host state and resident bytes, and wheth
     ap.add_argument("--partial", action="store_true")
     ap.add_argument("--model-dir")
     ap.add_argument("--sku")
-    ap.add_argument("--numerics", default=NK.DEFAULT, choices=NK.CHOICES)
+    ap.add_argument("--numerics", default=NK.DEFAULT, choices=NK.KEYWORDS)
     ap.add_argument("--act", default="auto")
     ap.add_argument("--kv", default="auto")
     ap.add_argument("--out", help="build: the pack file to write")

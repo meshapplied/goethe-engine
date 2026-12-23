@@ -3,7 +3,7 @@
 The pack is staged into a private directory and verified there (pack.stage); the library is loaded from that copy and
 gc_open gets the same directory, so what was verified is what runs. Weights are identified by structure (tensor table and
 metadata keys, pack.check_weights), never hashed: GC_OPEN_NO_CHECK tells the runtime the loader made that check. One handle, not thread safe: the engine calls it from one thread. Capabilities come from the
-manifest (pack_backend.caps_of_bucket), never from symbols."""
+manifest (manifest.caps_of_bucket), never from symbols."""
 import array
 import ctypes as C
 import os
@@ -18,7 +18,6 @@ from ...pack import index as I, sign
 from ...core import numerics as NK
 from ...core.backend import Caps, KVGeometry, Work as W
 from ...core.errors import DeviceFault, OutOfMemory
-from .pack_backend import caps_of_bucket, numerics_of
 from ...core.spec import cell_rate, rounds_off
 from . import abi as GA
 
@@ -251,7 +250,7 @@ class GcBackend:
             self.max_len = lo.max_ctx - 2 * lo.spec_width - 2
         if lim:
             self.max_len, self.limit = min(self.max_len, lim[0]), lim   # the engine refuses longer sequences (max_model_len)
-        self.spec_caps = caps_of_bucket(b, dict(kind=pol["kind"]) if self.spec else None)
+        self.spec_caps = PM.caps_of_bucket(b, dict(kind=pol["kind"]) if self.spec else None)
         # a pair's acceptance rules a request may pick, its default first: every declared one where the runtime reads GC_W_REJECT per item
         # (1.4), else the one its open policy fixes
         sc, per_item = b.get("spec_caps") or {}, (self.L.gc_abi_version() & 0xFFFF) >= 4
@@ -259,7 +258,7 @@ class GcBackend:
         dflt = pa[1] if pa else sc.get("default_accept") or "exact"   # an open policy that fixes the rule outranks the pack's default
         self.accepts = (dflt,) + tuple(a for a in sc.get("accept") or () if per_item and a != dflt) if self.spec else None
         self.reject_bit = GA.W_REJECT if per_item else 0
-        self.numerics = numerics_of(m, b)
+        self.numerics = PM.numerics_of(m, b)
         self.prefill_rows, self.prefill_invariant = pf and pf["prefill"], PM.prefill_invariant(b)   # the scheduler's canonical prefill schedule
         self.stats = dict(steps=0)
         self.spec_off = rounds_off(got.get("cell"), self.max_seqs) if self.spec else frozenset()   # validated by the pick above
