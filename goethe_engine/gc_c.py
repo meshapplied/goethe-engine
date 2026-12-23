@@ -20,7 +20,7 @@ from .pack_backend import caps_of_bucket, numerics_of
 from .spec import cell_rate, rounds_off
 
 ABI_MAJOR, ABI_MINOR = 1, 0   # 1.1 adds state_pages, 1.2 embed/seq2seq, 1.3 device sample/bitmask/async/flat, 1.4 per-item accept, 1.5 edits,
-# 1.6 image rows and rope positions, 1.7 GC_KV_FP4_E4M3_B16, 1.8 the mesh blob of gc_open_params (a tp / ep rank), 1.9 a mesh open slices weights
+# 1.6 image rows and rope positions, 1.7 GC_KV_FP4_E4M3_B16, 1.8 the mesh blob of gc_open_params (a mesh rank), 1.9 a mesh open slices weights
 OK, E_DEVICE, E_CAPACITY = 0, -4, -7
 OPEN_SPEC, OPEN_NO_CHECK = 1, 2
 L_PAGED, L_DEVICE_ARGMAX, L_SPEC, L_BOUNDED = 1, 2, 4, 8
@@ -452,7 +452,7 @@ class GcBackend:
         keep = [arr(C.c_char_p, [None if w is None else os.fsencode(w) for w in paths]), arr(C.c_char_p, [i.encode() for i in ids])]
         blob = C.create_string_buffer(self.mesh_blob, len(self.mesh_blob)) if self.mesh_blob else None
         if blob and self.L.gc_abi_version() & 0xFFFF < 9:   # 1.8 reads the blob but loads whole weights: a rank must hold its slice only
-            raise P.PackError("this runtime speaks gc.h < 1.9: it cannot slice a rank's weights by the pack's plan (gc_open_params.mesh), so it cannot open a tp / ep rank")
+            raise P.PackError("this runtime speaks gc.h < 1.9: it cannot slice a rank's weights by the pack's plan (gc_open_params.mesh), so it cannot open a mesh rank")
         p = OpenParams(C.sizeof(OpenParams) if blob else OPEN_PARAMS_17, OPEN_NO_CHECK | (OPEN_SPEC if self.spec else 0), os.fsencode(self.stage.dir),
                        keep[0], len(paths), device, keep[1], len(ids), pool_blocks or 0,
                        pol_s.encode() if pol_s else None, None, state_pages,

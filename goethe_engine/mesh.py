@@ -1,4 +1,4 @@
-"""Tensor / expert parallel lockstep: R rank handles (one per device of a tp x ep group) behind one Backend.
+"""Lockstep parallelism: R rank handles (one per device of a mesh group over any of its axes but dp, e.g. tp x ep) behind one Backend.
 
 Every rank runs the identical Work in its own graph (the brazer runtime does the collectives inside it), so the engine sees one
 backend: step / copy_blocks / release / commit / save_state / restore_state fan out to all ranks, each on its own thread (the only
@@ -7,7 +7,7 @@ rank's error fails the call for all, after every rank has returned (no rank is l
 says so as a DeviceFault (its engine stops, serve's /health turns 503) on that call and every one after.
 
 The mesh blob is data handed to every rank's open (rank, blob): the runtime's opaque communicator id (NCCL unique id bytes), built once
-per group by Platform.mesh_id. gc_work is untouched.
+per group (Mesh.groups) by Platform.mesh_id. gc_work is untouched.
 
 consensus=True hashes each rank's sampled tokens (the argmax of a logits row, or the tokens it returned) per step and refuses a step
 where ranks differ: a diverged rank would otherwise silently decode another sequence."""
@@ -18,6 +18,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 
 from .errors import DeviceFault
+from .pack import MESH_AXES
 
 
 class MeshDivergence(DeviceFault):
@@ -34,18 +35,24 @@ def unique_id():
         except OSError:
             pass
     if lib is None:
-        raise NotImplementedError("a tp / ep mesh needs NCCL (libnccl not found): cannot make the communicator id")
+        raise NotImplementedError("a lockstep mesh needs NCCL (libnccl not found): cannot make the communicator id")
     buf = C.create_string_buffer(128)
     if lib.ncclGetUniqueId(buf):
         raise RuntimeError("ncclGetUniqueId failed")
     return buf.raw.hex()
 
 
-def rank_blob(axis, rank, ranks, uid, algo=None, proto=None):
-    """The gcmesh blob of one rank (coll.h parse_mesh): head, optional algo / proto, then `AXIS RANK RANKS ID`; uid is 256 hex digits."""
-    if axis not in ("tp", "ep") or not 0 <= rank < ranks or not re.fullmatch(r"[0-9a-fA-F]{256}", uid):
-        raise ValueError(f"mesh blob: axis {axis!r} rank {rank} of {ranks}, id of {len(uid)} chars (want tp|ep and 256 hex digits)")
-    return "\n".join(["gcmesh 1"] + [f"{k} {v}" for k, v in (("algo", algo), ("proto", proto)) if v] + [f"{axis} {rank} {ranks} {uid.lower()}", ""]).encode()
+def rank_blob(groups, algo=None, proto=None):
+    """The gcmesh blob of one rank (coll.h parse_mesh): head, optional algo / proto, then one `AXIS RANK RANKS ID` line per axis;
+    groups: {axis: (rank in that axis's group, the group's size, its id as 256 hex digits)} (Mesh.groups with the ids)."""
+    lines = []
+    for a, (rank, ranks, uid) in sorted(groups.items()):
+        if a not in MESH_AXES or a == "dp" or not 0 <= rank < ranks or not re.fullmatch(r"[0-9a-fA-F]{256}", uid):
+            raise ValueError(f"mesh blob: axis {a!r} rank {rank} of {ranks}, id of {len(uid)} chars (want a mesh axis but dp and 256 hex digits)")
+        lines.append(f"{a} {rank} {ranks} {uid.lower()}")
+    if not lines:
+        raise ValueError("mesh blob: no group")
+    return "\n".join(["gcmesh 1"] + [f"{k} {v}" for k, v in (("algo", algo), ("proto", proto)) if v] + lines + [""]).encode()
 
 
 class MeshBackend:

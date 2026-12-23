@@ -1,4 +1,6 @@
 """Tensor / expert parallel lockstep: R mock ranks behind a MeshBackend are one backend to the engine (and to ReplicaSet)."""
+import math
+
 import pytest
 
 from conftest import FakeBackend
@@ -106,7 +108,7 @@ def blob(rank, n):
 def test_registry_opens_ranks_where_the_pack_declares_the_mesh(fake, tmp_path, key, mocklib, monkeypatch):  # noqa: F811
     ids = []
     monkeypatch.setitem(R.PLATFORMS, "fake", R.Platform(RankBackend, lambda i: dict(FAKE_DEV), lambda i: 1 << 40, lambda: True,
-                                                        max_devices=2, lockstep=True, mesh_id=lambda p, m: ids.append(m) or "%0256d" % len(ids)))
+                                                        axes=frozenset({"tp", "ep"}), mesh_id=lambda p, m: ids.append(m) or "%0256d" % len(ids)))
     pack, w, _ = fake_pack(tmp_path, key, mocklib)
     t = (key.kid,)
     b = R.open_backend(pack, w, mesh=R.Mesh((0, 1), {"tp": 2}), trusted=t)
@@ -119,7 +121,7 @@ def test_registry_opens_ranks_where_the_pack_declares_the_mesh(fake, tmp_path, k
         R.open_backend(pack, w, mesh=R.Mesh((0, 1, 2, 3), {"dp": 2, "tp": 2}), trusted=t)
     g = R.open_replicas(pack, w, R.Mesh((0, 1, 2, 3), {"dp": 2, "tp": 2}), trusted=t)   # dp x tp: one communicator per replica
     assert [[r.device for r in x.ranks] for x in g] == [[0, 1], [2, 3]] and [x.ranks[0].blob for x in g] == [blob(0, 2), blob(0, 3)]
-    with pytest.raises(NotImplementedError, match="only the dp axis"):
+    with pytest.raises(NotImplementedError, match="not pp"):
         R.open_replicas(pack, w, R.Mesh((0, 1), {"pp": 2}), trusted=t)
 
 
@@ -135,7 +137,7 @@ def test_a_failed_rank_open_closes_the_others(fake, tmp_path, key, mocklib, monk
             self.close = lambda: setattr(self, "closed", True)
 
     monkeypatch.setitem(R.PLATFORMS, "fake", R.Platform(Flaky, lambda i: dict(FAKE_DEV), lambda i: 1 << 40, lambda: True,
-                                                        max_devices=2, lockstep=True, mesh_id=lambda p, m: "0" * 256))
+                                                        axes=frozenset({"tp", "ep"}), mesh_id=lambda p, m: "0" * 256))
     pack, w, _ = fake_pack(tmp_path, key, mocklib)
     with pytest.raises(RuntimeError, match="rank 1 open failed"):
         R.open_backend(pack, w, mesh=R.Mesh((0, 1), {"tp": 2}), trusted=(key.kid,))
@@ -145,7 +147,7 @@ def test_a_failed_rank_open_closes_the_others(fake, tmp_path, key, mocklib, monk
 def test_cuda_refuses_what_it_cannot_declare_or_open():
     with pytest.raises(PK.PackError, match="unreadable"):
         R.open_backend("x.gcpack", [], mesh=R.Mesh((0, 1), {"tp": 2}), platform="cuda")
-    with pytest.raises(NotImplementedError, match="only the dp axis"):
+    with pytest.raises(NotImplementedError, match="not pp"):
         R.open_replicas("x.gcpack", [], R.Mesh((0, 1), {"pp": 2}), platform="cuda")
 
 
@@ -156,7 +158,7 @@ def test_each_rank_opens_with_its_own_blob(tmp_path, key, mocklib):
     uid = "ab" * 128
     pack, w, _ = toy_pack(str(tmp_path), key, mocklib)
     from goethe_engine.gc_c import GcBackend
-    bs = [GcBackend(pack, w, sku="mock", trusted=(key.kid,), B=2, rank=r, mesh_blob=M.rank_blob("tp", r, 2, uid, "Ring", "Simple")) for r in range(2)]
+    bs = [GcBackend(pack, w, sku="mock", trusted=(key.kid,), B=2, rank=r, mesh_blob=M.rank_blob({"tp": (r, 2, uid)}, "Ring", "Simple")) for r in range(2)]
     for r, b in enumerate(bs):   # each open loads its own copy of the library: its record is that rank's
         b.L.gck_mock_mesh_blob.restype = C.c_char_p
         assert b.L.gck_mock_mesh_count() == 1
@@ -170,10 +172,11 @@ def test_each_rank_opens_with_its_own_blob(tmp_path, key, mocklib):
 
 def test_rank_blob_is_checked():
     from goethe_engine import mesh as M
-    assert M.rank_blob("ep", 1, 2, "0" * 256).decode().splitlines() == ["gcmesh 1", "ep 1 2 " + "0" * 256]
-    for bad in (("tp", 2, 2, "0" * 256), ("tp", 0, 2, "0" * 255), ("pp", 0, 2, "0" * 256)):
+    assert M.rank_blob({"tp": (2, 3, "1" * 256), "ep": (1, 4, "0" * 256)}).decode().splitlines() == \
+        ["gcmesh 1", "ep 1 4 " + "0" * 256, "tp 2 3 " + "1" * 256]   # one line per axis, sorted
+    for bad in ({"tp": (2, 2, "0" * 256)}, {"tp": (0, 2, "0" * 255)}, {"dp": (0, 2, "0" * 256)}, {"xx": (0, 2, "0" * 256)}, {}):
         with pytest.raises(ValueError):
-            M.rank_blob(*bad)
+            M.rank_blob(bad)
 
 
 def test_no_nccl_is_a_typed_refusal(monkeypatch):
@@ -187,7 +190,7 @@ def test_model_opens_a_tp_mesh_in_lockstep(fake, tmp_path, key, mocklib, monkeyp
     from goethe_engine import api
     ids = []
     monkeypatch.setitem(R.PLATFORMS, "fake", R.Platform(RankBackend, lambda i: dict(FAKE_DEV), lambda i: 1 << 40, lambda: True,
-                                                        max_devices=2, lockstep=True, mesh_id=lambda p, m: ids.append(m) or "%0256d" % len(ids)))
+                                                        axes=frozenset({"tp", "ep"}), mesh_id=lambda p, m: ids.append(m) or "%0256d" % len(ids)))
     pack, w, _ = fake_pack(tmp_path, key, mocklib)
     m = api.Model(pack, w, mesh=R.Mesh((0, 1), {"tp": 2}), platform="fake", trusted=(key.kid,))
     be = m.backend
@@ -215,11 +218,96 @@ def test_a_runtime_that_does_not_slice_weights_is_refused(tmp_path, key, mocklib
         return L
     monkeypatch.setattr(gc_c, "bind", old)
     with pytest.raises(PK.PackError, match="slice"):
-        gc_c.GcBackend(pack, w, sku="mock", trusted=(key.kid,), B=2, rank=0, mesh_blob=M.rank_blob("tp", 0, 2, "0" * 256))
+        gc_c.GcBackend(pack, w, sku="mock", trusted=(key.kid,), B=2, rank=0, mesh_blob=M.rank_blob({"tp": (0, 2, "0" * 256)}))
 
 
 def test_serve_tp_flag_is_a_mesh():
     from goethe_engine import serve
-    assert serve.mesh_of(tp=2, dp=1, device=-1) == R.Mesh((0, 1), {"tp": 2})
-    assert serve.mesh_of(tp=2, dp=2, device=-1, replica=1) == R.Mesh((2, 3), {"tp": 2})
-    assert serve.mesh_of(tp=1, dp=1, device=3) == R.Mesh.single(3)
+    assert serve.mesh_of({"tp": 2}, dp=1, device=-1) == R.Mesh((0, 1), {"tp": 2})
+    assert serve.mesh_of({"tp": 2}, dp=2, device=-1, replica=1) == R.Mesh((2, 3), {"tp": 2})
+    assert serve.mesh_of({"tp": 1, "ep": 1}, dp=1, device=3) == R.Mesh.single(3)
+    assert serve.mesh_of({"tp": 3, "ep": 2}, dp=2, device=-1, replica=1).devices == tuple(range(6, 12))
+    a = serve.parser().parse_args(["--pack", "p", "--weights", "w", "--tp", "4", "--ep", "2"])
+    assert {k: getattr(a, k) for k in serve.RANK_AXES} == {"tp": 4, "pp": 1, "ep": 2, "sp": 1}
+
+
+def test_groups_is_the_collective_plan():
+    m = R.Mesh(tuple(range(12)), {"tp": 3, "ep": 2, "pp": 2})   # sorted axes ep, pp, tp: tp fastest
+    assert m.groups(0) == {"ep": (0, 0, 2), "pp": (0, 0, 2), "tp": (0, 0, 3)}
+    assert m.groups(7) == {"ep": (1, 1, 2), "pp": (4, 0, 2), "tp": (2, 1, 3)}   # 7 = ep 1, pp 0, tp 1; pp group = ep * 3 + tp
+    assert R.Mesh((5,), {"tp": 1}).groups(0) == {}
+
+
+def parse(blob):
+    """What coll.h parse_mesh reads: {axis: (rank, ranks, id)} after the head line."""
+    head, *lines = blob.decode().split("\n")[:-1]
+    assert head == "gcmesh 1"
+    return {a: (int(r), int(n), uid) for a, r, n, uid in (ln.split() for ln in lines)}
+
+
+def lockstep(monkeypatch, ids):
+    monkeypatch.setitem(R.PLATFORMS, "fake", R.Platform(RankBackend, lambda i: dict(FAKE_DEV), lambda i: 1 << 40, lambda: True,
+                                                        axes=frozenset({"tp", "ep"}), mesh_id=lambda p, m: ids.append(m) or "%0256d" % len(ids)))
+
+
+def check_groups(be, mesh):
+    """Every group a fake runtime would join is consistent: one id per group, its members are the ranks sharing every other
+    coordinate, ranks 0 .. n-1 once each, no id shared across groups."""
+    seen = {}
+    for r, x in enumerate(be.ranks):
+        for a, (i, n, uid) in parse(x.blob).items():
+            g, i2, n2 = mesh.groups(r)[a]
+            assert (i, n) == (i2, n2) == (i, mesh.axes[a])
+            seen.setdefault(uid, set()).add((a, g, i))
+    for members in seen.values():
+        assert len({(a, g) for a, g, _ in members}) == 1 and sorted(i for *_, i in members) == list(range(len(members)))
+    return seen
+
+
+@pytest.mark.parametrize("n", [1, 2, 3, 4, 8])
+def test_tp_of_any_size_opens_n_ranks_in_lockstep(fake, tmp_path, key, mocklib, monkeypatch, n):  # noqa: F811
+    from test_platforms import fake_pack as fp
+    ids = []
+    lockstep(monkeypatch, ids)
+    pack, w, _ = fp(tmp_path, key, mocklib, meshes=({"tp": n},) if n > 1 else ())
+    mesh = R.Mesh(tuple(range(10, 10 + n)), {"tp": n})
+    be = R.open_backend(pack, w, mesh=mesh, trusted=(key.kid,))
+    if n == 1:   # no axis above 1: the plain one-device backend, no group, no id
+        assert isinstance(be, RankBackend) and be.device == 10 and be.blob is None and ids == []
+        return
+    assert isinstance(be, MeshBackend) and len(ids) == 1 and [r.device for r in be.ranks] == list(mesh.devices)
+    assert len(check_groups(be, mesh)) == 1
+    assert gen(be) == gen(FakeBackend(64, 4)) and all(r.steps == be.ranks[0].steps for r in be.ranks)
+    be.close()
+
+
+def test_tp_x_ep_opens_one_communicator_per_group(fake, tmp_path, key, mocklib, monkeypatch):  # noqa: F811
+    from test_platforms import fake_pack as fp
+    ids = []
+    lockstep(monkeypatch, ids)
+    pack, w, _ = fp(tmp_path, key, mocklib, meshes=({"tp": 4, "ep": 2},))
+    mesh = R.Mesh(tuple(range(8)), {"tp": 4, "ep": 2})
+    be = R.open_backend(pack, w, mesh=mesh, trusted=(key.kid,), consensus=True)
+    assert len(be.ranks) == 8 and len(ids) == 2 + 4   # 2 tp groups of 4, 4 ep groups of 2
+    seen = check_groups(be, mesh)
+    assert sorted(len(v) for v in seen.values()) == [2, 2, 2, 2, 4, 4]
+    assert parse(be.ranks[5].blob) == {"ep": (1, 2, "%0256d" % 2), "tp": (1, 4, "%0256d" % 6)}   # rank 5 = ep 1, tp 1; ids in (axis, group) order
+    assert gen(be) == gen(FakeBackend(64, 4))
+    with pytest.raises(ValueError, match="6 groups"):   # one explicit id cannot name six communicators
+        R.open_backend(pack, w, mesh=mesh, trusted=(key.kid,), mesh_blob="0" * 256)
+    g = R.open_replicas(pack, w, R.Mesh(tuple(range(16)), {"dp": 2, "tp": 4, "ep": 2}), trusted=(key.kid,))   # dp x tp x ep
+    assert [[r.device for r in x.ranks] for x in g] == [list(range(8)), list(range(8, 16))] and len(ids) == 6 * 3
+    for x in [be] + g:
+        x.close()
+
+
+@pytest.mark.parametrize("axes", [{"pp": 2}, {"sp": 3}, {"tp": 2, "pp": 2}, {"ep": 2, "sp": 2}])
+def test_an_axis_the_platform_cannot_run_is_refused_typed_before_any_open(monkeypatch, axes):
+    ids = []
+    lockstep(monkeypatch, ids)
+    mesh = R.Mesh(tuple(range(math.prod(axes.values()))), axes)
+    with pytest.raises(NotImplementedError, match="not " + " ".join(sorted(set(axes) - {"tp", "ep"}))):
+        R.open_backend("x.gcpack", [], mesh=mesh, platform="fake")
+    with pytest.raises(NotImplementedError, match="runs no parallel axes"):   # metal runs none
+        R.open_backend(None, [], mesh=R.Mesh((0, 1), {"tp": 2}), platform="metal")
+    assert ids == []

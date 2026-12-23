@@ -27,6 +27,8 @@ class FakeBackend:
         self.mesh, self.model_type = mesh, model_type
         st.close()
 
+    geometry = vocab_size = max_seqs = None   # what a MeshBackend compares across ranks
+
 
 @pytest.fixture
 def fake(monkeypatch):
@@ -37,16 +39,16 @@ def fake(monkeypatch):
     monkeypatch.setattr(ctypes, "CDLL", lambda n, *r, **k: no_cuda(n) if "libcuda" in str(n) else real_cdll(n, *r, **k))
     monkeypatch.setattr(torch.cuda, "get_device_properties", no_cuda)
     monkeypatch.setitem(R.PLATFORMS, "fake", R.Platform(FakeBackend, lambda i: dict(FAKE_DEV), lambda i: 1 << 40, lambda: True,
-                                                        max_devices=2))
+                                                        axes=frozenset({"tp", "ep"}), mesh_id=lambda p, m: "0" * 256))
 
 
-def fake_pack(tmp_path, key, lib, both=False):
-    """Toy pack whose buckets are platform fake, arch fk_1: ncol 2 and 8 on one device and on a tp 2 mesh (and the cuda ones if both)."""
+def fake_pack(tmp_path, key, lib, both=False, meshes=({"tp": 2},)):
+    """Toy pack whose buckets are platform fake, arch fk_1: ncol 2 and 8 on one device and on each of meshes (and the cuda ones if both)."""
     def mut(m):
         cuda = [dict(b) for b in m["buckets"]]
         fk = []
         for b in cuda:
-            for mesh in ({}, {"tp": 2}):
+            for mesh in ({},) + tuple(meshes):
                 fk.append(dict(b, id=b["id"] + ".fake" + "".join(f".{k}{v}" for k, v in mesh.items()), platform="fake",
                                requires=dict(b["requires"], arch="fk_1", cc="1.0"), **({"mesh": mesh} if mesh else {})))
         m["buckets"] = fk + (cuda if both else [])
@@ -61,9 +63,11 @@ def test_fake_platform_is_chosen_from_the_pack_and_selects_by_mesh(fake, tmp_pat
     assert isinstance(one, FakeBackend) and one.bucket["id"].endswith(".fake") and one.model_type == "decoder"
     tp = R.open_backend(pack, w, mesh=R.Mesh((0, 1), {"tp": 2}), trusted=(key.kid,))
     assert tp.bucket["mesh"] == {"tp": 2} and tp.bucket["platform"] == "fake"
-    with pytest.raises(NotImplementedError, match="not implemented on fake"):
+    with pytest.raises(ValueError, match="open_replicas"):
         R.open_backend(pack, w, mesh=R.Mesh((0, 1, 2, 3), {"dp": 2, "tp": 2}), trusted=(key.kid,))
-    with pytest.raises(P.PackError, match="no bucket for platform fake, mesh {'pp': 2}"):
+    with pytest.raises(P.PackError, match="no bucket for platform fake, mesh {'ep': 2}"):   # the platform runs ep, the pack declares none
+        R.open_backend(pack, w, mesh=R.Mesh((0, 1), {"ep": 2}), trusted=(key.kid,))
+    with pytest.raises(NotImplementedError, match="runs ep tp parallel axes in lockstep, not pp"):
         R.open_backend(pack, w, mesh=R.Mesh((0, 1), {"pp": 2}), trusted=(key.kid,))
 
 
@@ -92,7 +96,7 @@ def test_selector_takes_the_platform_arch_rule(fake, tmp_path, key, mocklib):
 
 def test_dp_mesh_opens_one_backend_per_device(fake, tmp_path, key, mocklib):
     pack, w, _ = fake_pack(tmp_path, key, mocklib)
-    bs = R.open_replicas(pack, w, R.Mesh((0, 1, 2), {"dp": 3}), trusted=(key.kid,))   # past max_devices 2: replicas are one device each
+    bs = R.open_replicas(pack, w, R.Mesh((0, 1, 2), {"dp": 3}), trusted=(key.kid,))   # replicas are one device each
     assert [b.mesh.devices for b in bs] == [(0,), (1,), (2,)] and all(b.bucket["id"].endswith(".fake") for b in bs)
-    with pytest.raises(NotImplementedError, match="only the dp axis"):
-        R.open_replicas(pack, w, R.Mesh((0, 1), {"tp": 2}), trusted=(key.kid,))
+    with pytest.raises(NotImplementedError, match="not pp"):
+        R.open_replicas(pack, w, R.Mesh((0, 1), {"pp": 2}), trusted=(key.kid,))

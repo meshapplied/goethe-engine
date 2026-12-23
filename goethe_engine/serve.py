@@ -1309,7 +1309,7 @@ def build(args):
         def open_one(replica):
             return api.Model([args.pack] + list(args.overlay or []), args.weights if media else args.weights[0],
                            drafter=args.weights[1] if len(args.weights) > 1 and not media else None,
-                           mesh=mesh_of(args.tp, args.dp, args.device, replica), store=args.store, B=args.max_running_requests or 8, numerics=args.numerics, act=args.act, index=args.index,
+                           mesh=mesh_of({a: getattr(args, a) for a in RANK_AXES}, args.dp, args.device, replica), store=args.store, B=args.max_running_requests or 8, numerics=args.numerics, act=args.act, index=args.index,
                            kv=args.kv, pool_tokens=pool, mode=mode, config=dict(max_num_seqs=args.max_running_requests, max_model_len=args.context_length,
                                                                      max_num_batched_tokens=args.max_num_batched_tokens,
                                                                      long_prefill_token_threshold=args.long_prefill_token_threshold,
@@ -1337,12 +1337,16 @@ def build(args):
     return eng, tok, ctx
 
 
-def mesh_of(tp, dp, device, replica=0):
-    """The mesh of dp replica `replica`: one device (--device) alone; else its tp devices of the dp x tp ordinals 0 .. dp*tp-1."""
-    from .registry import Mesh
-    if tp == dp == 1:
-        return Mesh.single(device)
-    return Mesh(tuple(range(replica * tp, (replica + 1) * tp)), {"tp": tp} if tp > 1 else {})
+RANK_AXES = tuple(a for a in P_.MESH_AXES if a != "dp")   # a flag each: the axes of one replica's lockstep group
+
+
+def mesh_of(axes, dp, device, replica=0):
+    """The mesh of dp replica `replica` over {axis: size} (RANK_AXES): one device (--device) alone; else its prod(sizes) devices of the
+    ordinals 0 .. dp*prod(sizes)-1."""
+    r = math.prod(axes.values())
+    if r == dp == 1:
+        return registry.Mesh.single(device)
+    return registry.Mesh(tuple(range(replica * r, (replica + 1) * r)), axes)
 
 
 def positive(v):
@@ -1401,8 +1405,9 @@ def parser():
                                                    "its target alone where the pack has no pack check record")
     ap.add_argument("--dp", type=positive, default=1, metavar="N", help="data parallel: N replicas of the pack on devices 0 .. N-1 (decoder packs), "
                                                                         "routed by cached prefix then load; --device is ignored")
-    ap.add_argument("--tp", type=positive, default=1, metavar="R", help="tensor parallel: each replica spans R devices (ranks in lockstep; a decoder pack "
-                                                                        "with rank programs for tp R); devices 0 .. dp*R-1, --device is ignored")
+    for a in RANK_AXES:
+        ap.add_argument(f"--{a}", type=positive, default=1, metavar="N", help=f"{a} parallel: each replica's lockstep group spans N times the devices "
+                        f"(a decoder pack with rank programs of that mesh, a platform that runs the axis); devices 0 .. dp*group-1, --device is ignored")
     ap.add_argument("--device", type=int, default=-1, help="device ordinal (default: the current device)")
     return ap
 

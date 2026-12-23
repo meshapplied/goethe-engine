@@ -54,7 +54,7 @@ def files(weights):
 
 
 class Model:
-    """A pack (a file, or [base, overlays...]) opened on one device (or on mesh: a tp / ep group of ranks in lockstep) for its task kind. B, ctx, plen, numerics, act, kv, drafter, pool_tokens
+    """A pack (a file, or [base, overlays...]) opened on one device (or on mesh: a group of ranks in lockstep over its axes) for its task kind. B, ctx, plen, numerics, act, kv, drafter, pool_tokens
     (the KV pool in tokens; default the largest that fits), mode (an engine mode, registry.MODES): decoder handles only. config: scheduler Config fields over the defaults the backend implies (its max_len, prefix cache, max_seqs cap)."""
 
     def __init__(self, pack, weights, *, drafter=None, B=1, ctx=None, plen=None, numerics=NK.DEFAULT, act="auto", kv="auto", device=-1,
