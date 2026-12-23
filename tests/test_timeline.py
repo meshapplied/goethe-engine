@@ -31,7 +31,7 @@ def test_a_stand_in_device_is_booked_to_lib():
 
 def test_a_device_sampling_stand_in_returns_no_logits(monkeypatch):
     """--nop --device-sample at T=1: the engine never samples on the host, so the rows book the engine without the host sampler."""
-    monkeypatch.setattr("goethe_engine.engine.sample", lambda *a: (_ for _ in ()).throw(AssertionError("host sample")))
+    monkeypatch.setattr("goethe_engine.core.engine.sample", lambda *a: (_ for _ in ()).throw(AssertionError("host sample")))
     rows = T.main(["--nop", "--device-sample", "--temperature", "1.0", "--vocab", "4096", "--batch", "2", "--prompt", "64", "--tokens", "8"])
     booked(rows)
     assert len(rows) == 8, rows
