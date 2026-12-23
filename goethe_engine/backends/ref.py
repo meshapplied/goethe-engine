@@ -90,7 +90,8 @@ class TorchBackend:
         self.m, self.vocab_size, self.max_seqs, self.taps = model, model.V, max_seqs, tuple(taps)
         self.geometry = KVGeometry(block_size, num_blocks, kv)
         self.kc, self.vc = model.cache(num_blocks * block_size, kv)
-        self.caps = Caps(tree=True, taps={t: model.d for t in taps}, recurrent="tree" if model.rec else None, commit=True, update_weights=True)
+        self.caps = Caps(tree=True, taps={t: model.d for t in taps}, recurrent="tree" if model.rec else None, commit=True, update_weights=True,
+                         numerics=dict(contract="ref", bodies={}, desc=None, determinism="exact"))
         self.state, self.nodes, self.blk = {}, {}, {}  # committed state; state after each token of the step; table
 
     @property

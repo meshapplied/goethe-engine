@@ -75,7 +75,7 @@ class Caps:
     async_step: bool = False  # implements AsyncStep
     graph_buckets: tuple = ()  # step widths the device captures graphs for: the backend has warm_buckets(max_cols, dummy_block=)
     update_weights: bool = False  # update_weights(weights) -> sha256 hex (rl mode, rl.py)
-    numerics: dict | None = None  # {contract, bodies, desc} of the bucket that runs (manifest.numerics_of)
+    numerics: dict | None = None  # {contract, bodies, desc, determinism} of the bucket that runs (manifest.numerics_of); none: tier tolerance
 
 
 class Backend(Protocol):

@@ -16,7 +16,7 @@ def test_loader_is_the_pinned_abi():
 def test_caps_and_numerics_of_a_bucket(toy, key):
     m = PV.verify(toy[0], trusted=(key.kid,))
     b = PS.select(m, sku="mock", B=8)
-    assert PM.numerics_of(m, b) == dict(contract="K1", bodies={}, desc=None)
+    assert PM.numerics_of(m, b) == dict(contract="K1", bodies={}, desc=None, determinism=b["determinism"])
     assert PM.caps_of_bucket(b)["tree"] and PM.caps_of_bucket(b)["taps"] == {"result_norm": 4}
 
 
@@ -496,7 +496,7 @@ def test_contract_and_body_labels_are_opaque():
     b = PS.select(m, sku="s")
     assert b["id"] == "b"                                    # default = first label the pack lists, any string
     assert PS.select(m, sku="s", contract="Yp")["id"] == "a"  # exact-string match
-    assert PM.numerics_of(m, b) == dict(contract="Zq", bodies={"f": "w9"}, desc="text")
+    assert PM.numerics_of(m, b) == dict(contract="Zq", bodies={"f": "w9"}, desc="text", determinism=None)
     assert PS.usable(m, b) == ""
 
 

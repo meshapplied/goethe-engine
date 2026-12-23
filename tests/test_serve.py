@@ -1033,7 +1033,7 @@ def test_every_completion_carries_one_stable_receipt(srv):
 def test_a_pack_receipt_names_what_the_open_knows_and_nothing_else(tmp_path):
     from types import SimpleNamespace as N
     st, b = N(manifest_sha256="ab" * 32, keyid="k1"), dict(prefill_invariant=True, determinism="batch_invariant", requires=dict(arch="sm_90"))
-    be = N(stage=st, bucket=b, record=lambda p: {})
+    be = N(stage=st, bucket=b, record=lambda p: {}, caps=N(numerics=dict(determinism="batch_invariant")))
     r = SS.make_receipt(be, N(numerics="invariant", pack=str(tmp_path / "p.gcpack")))
     assert (r["pack"], r["signer"], r["tier"], r["det"], r["arch"], r["check"]) == ("ab" * 32, "k1", "invariant", "invariant", "sm_90", None)
     (tmp_path / "p.gcpack.check.json").write_bytes(b"{}")

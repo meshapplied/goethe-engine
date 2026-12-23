@@ -5,10 +5,24 @@ from types import SimpleNamespace as N
 from goethe_engine.core import numerics as NK
 
 
-def test_a_backend_tier_is_its_bucket_s_contract_and_a_packless_one_is_reference():
-    be = lambda d: N(stage=N(), bucket=dict(determinism=d))
+def test_a_backend_tier_is_its_caps_numerics_and_no_contract_is_the_weakest():
+    from goethe_engine.core.backend import Caps
+    be = lambda d: N(caps=Caps(numerics=dict(contract="K1", bodies={}, desc=None, determinism=d)))
     assert [NK.tier(be(d)) for d in ("tolerance", "batch_invariant", "exact")] == ["tolerance", "invariant", "reference"]
-    assert NK.tier(N()) == "reference" and NK.ORDER.index("invariant") > NK.ORDER.index("tolerance")
+    assert NK.tier(N()) == NK.tier(be(None)) == NK.tier(be("bitwise?")) == "tolerance" and NK.ORDER.index("invariant") > NK.ORDER.index("tolerance")
+    assert NK.tier(N(stage=N(), bucket=dict(determinism="exact"))) == "tolerance"   # attributes outside the port say nothing
+
+
+def test_rl_refuses_a_backend_whose_caps_numerics_says_tolerance():
+    """critic-4 e4 b: a pack-less plugin states its tier only through Caps.numerics."""
+    from goethe_engine.core.backend import Caps
+    from goethe_engine.core.errors import Refused
+    b = TorchBackend(RefModel(seed=0), 64, 4)
+    b.caps = Caps(numerics=dict(contract="tolerance", bodies=[], desc="lossy"))
+    assert NK.tier(b) == "tolerance"
+    with pytest.raises(Refused, match="tier"):
+        Engine(b, Config(max_model_len=64), mode=registry.open_mode("rl"))
+    assert NK.tier(TorchBackend(RefModel(seed=0), 64, 4)) == "reference"   # the reference model says so in its caps
 
 
 import pytest
@@ -58,12 +72,7 @@ class Tier(TorchBackend):
     """The reference backend as a pack of the given determinism, with a device that would log-softmax in float32."""
     def __init__(self, *a, det="batch_invariant", **k):
         super().__init__(*a, **k)
-        self.caps = replace(self.caps, device_params=frozenset(("logprobs", "min_p")))
-        self.stage, self.bucket_ = N(), dict(determinism=det)
-
-    @property
-    def bucket(self):
-        return self.bucket_
+        self.caps = replace(self.caps, device_params=frozenset(("logprobs", "min_p")), numerics=dict(determinism=det))
 
 
 def tier_engine(det):

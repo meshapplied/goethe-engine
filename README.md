@@ -308,7 +308,7 @@ computes for it. It is the engine's own primitives, switched on together; off, t
 
 ### Numerics tiers
 
-`--numerics` on `serve`, `pack verify` and `pack need` (default `tolerance`). A tier is the least a request accepts: every bucket that meets it may serve, and the fastest (priced `step_us`; a pair by `pack check`'s measured tokens/s) runs. The receipt's `tier` names the bucket that ran, which can be stricter than the request.
+`--numerics` on `serve`, `pack verify` and `pack need` (default `tolerance`). A tier is the least a request accepts: every bucket that meets it may serve, and the fastest (priced `step_us`; a pair by `pack check`'s measured tokens/s) runs. The receipt's `tier` names the bucket that ran, which can be stricter than the request. A backend states its tier in `Caps.numerics["determinism"]` (a pack bucket's `determinism`); one that states none is `tolerance`.
 
 | Tier | Contract |
 |---|---|
