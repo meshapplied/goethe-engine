@@ -311,3 +311,32 @@ def test_an_axis_the_platform_cannot_run_is_refused_typed_before_any_open(monkey
     with pytest.raises(NotImplementedError, match="runs no parallel axes"):   # metal runs none
         R.open_backend(None, [], mesh=R.Mesh((0, 1), {"tp": 2}), platform="metal")
     assert ids == []
+
+
+def test_a_weight_update_reaches_every_rank():
+    """critic-3 1.2 (repro e2): a mutator the mesh does not fan out never reaches rank 0 alone."""
+    from goethe_engine.ref import RefModel, TorchBackend
+    new = {k: t.clone() for k, t in RefModel(seed=1).state().items()}
+    mb = MeshBackend([TorchBackend(RefModel(seed=0), 64, 4) for _ in range(2)], consensus=True)
+    e = Engine(mb, Config(max_model_len=64), mode="rl")
+    bad = e.update_weights({"emb": new["emb"]})   # refused by every rank before any copied: the group lives on
+    e.step()
+    from goethe_engine.errors import Refused
+    with pytest.raises(Refused):
+        bad.result(1)
+    assert mb.dead is None
+    job = e.update_weights(new)
+    e.step()
+    assert job.result(1)["version"] == 1 and all(r.m.emb.equal(new["emb"]) for r in mb.ranks)
+    e.add_request("a", [1, 2, 3], P(max_tokens=8, temperature=1.0, seed=1))
+    while e.has_work():
+        e.step()   # MeshDivergence if one rank kept the old weights
+
+
+def test_a_mesh_forwards_only_what_it_names():
+    mb = mesh(2)
+    assert (mb.geometry, mb.vocab_size, mb.max_seqs) == (mb.ranks[0].geometry, mb.ranks[0].vocab_size, mb.ranks[0].max_seqs)
+    mb.ranks[0].poke = lambda: None   # a name a rank grows later is not the mesh's until it is named there
+    with pytest.raises(AttributeError):
+        mb.poke
+    assert not hasattr(MeshBackend, "__getattr__")

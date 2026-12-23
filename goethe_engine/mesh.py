@@ -1,7 +1,7 @@
 """Lockstep parallelism: R rank handles (one per device of a mesh group over any of its axes but dp, e.g. tp x ep) behind one Backend.
 
 Every rank runs the identical Work in its own graph (the brazer runtime does the collectives inside it), so the engine sees one
-backend: step / copy_blocks / release / commit / save_state / restore_state fan out to all ranks, each on its own thread (the only
+backend: step / copy_blocks / release / commit / save_state / restore_state / warm_buckets / update_weights fan out to all ranks, each on its own thread (the only
 thread that calls that handle, as with replicas), and rank 0's outputs come back (sampling is replicated on identical logits). Any
 rank's error fails the call for all, after every rank has returned (no rank is left inside a collective); the mesh is then dead, and
 says so as a DeviceFault (its engine stops, serve's /health turns 503) on that call and every one after.
@@ -18,7 +18,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
-from .errors import DeviceFault
+from .errors import DeviceFault, Refused
 from .pack import MESH_AXES
 from .spec import caps_of
 
@@ -58,6 +58,8 @@ def rank_blob(groups, algo=None, proto=None):
 
 
 class MeshBackend:
+    READ = ("bucket", "stage", "m", "logprobs_out", "record")   # read from rank 0 (the ranks are copies of one program); nothing else is forwarded
+
     def __init__(self, ranks, consensus=False):
         if not ranks:
             raise ValueError("a mesh needs at least one rank")
@@ -66,27 +68,27 @@ class MeshBackend:
         for i, r in enumerate(self.ranks[1:], 1):
             if (r.geometry, r.vocab_size, r.max_seqs) != (r0.geometry, r0.vocab_size, r0.max_seqs):
                 raise ValueError(f"rank {i} disagrees with rank 0 on geometry / vocab / max_seqs")
+        self.geometry, self.vocab_size, self.max_seqs = r0.geometry, r0.vocab_size, r0.max_seqs
         # one single-thread pool per rank: a handle is driven from one thread only (GcBackend.bind_thread)
         self.pools = [ThreadPoolExecutor(1, thread_name_prefix=f"rank-{i}", initializer=getattr(r, "bind_thread", None))
                       for i, r in enumerate(self.ranks)]
         self.caps = replace(caps_of(r0), async_step=False)   # step_begin / step_wait are not fanned out: the engine takes the synchronous step
-        for name in ("commit", "save_state", "restore_state"):   # optional Backend methods, present when the ranks have them
-            if hasattr(r0, name):
-                setattr(self, name, lambda *a, _n=name: self._all(_n, *a)[0])
 
-    def _all(self, name, *args):
+    def _all(self, name, *args, **kw):
         """name(*args) on every rank in parallel; every rank's result in rank order; the first error after all have returned."""
         if self.dead is not None:
             raise DeviceFault(f"mesh is dead after: {self.dead!r}")
-        fs = [p.submit(getattr(r, name), *args) for p, r in zip(self.pools, self.ranks)]
-        res, err = [], None
+        fs = [p.submit(getattr(r, name), *args, **kw) for p, r in zip(self.pools, self.ranks)]
+        res, errs = [], []
         for f in fs:
             try:
                 res.append(f.result())
             except BaseException as e:   # wait for every rank first: none may be left inside a collective
-                err = err or e
-        if err is not None:
-            self.dead = err
+                errs.append(e)
+        if errs and len(errs) == len(fs) and all(isinstance(e, Refused) for e in errs):
+            raise errs[0]   # every rank refused before it changed anything: the group is still one program
+        if errs:
+            self.dead = err = errs[0]
             raise err if isinstance(err, DeviceFault) else DeviceFault(f"mesh: a rank failed, the group is dead: {type(err).__name__}: {err}") from err
         return res
 
@@ -106,12 +108,32 @@ class MeshBackend:
                 raise self.dead
         return outs[0]
 
+    # every mutator fans out to all ranks (the engine calls the optional ones only where caps, rank 0's, say the ranks have them)
     def copy_blocks(self, pairs):
         self._all("copy_blocks", pairs)
 
     def release(self, sid):
         if self.dead is None:   # a dead mesh holds nothing the engine can still free
             self._all("release", sid)
+
+    def commit(self, sid, base, path):
+        self._all("commit", sid, base, path)
+
+    def save_state(self, sid, snap):
+        self._all("save_state", sid, snap)
+
+    def restore_state(self, snap, sid):
+        self._all("restore_state", snap, sid)
+
+    def warm_buckets(self, max_cols=None, dummy_block=0):
+        self._all("warm_buckets", max_cols, dummy_block=dummy_block)
+
+    def update_weights(self, weights):
+        """Every rank swaps (each verifies before it copies); rank 0's sha256. Refused by every rank: nothing changed; by some: the ranks
+        may now differ, so the mesh is dead, as after any rank error."""
+        if not self.caps.update_weights:
+            raise Refused("these ranks cannot update their weights in place")
+        return self._all("update_weights", weights)[0]
 
     def close(self):
         for p, r in zip(self.pools, self.ranks):
@@ -120,7 +142,6 @@ class MeshBackend:
             finally:
                 p.shutdown()
 
-    def __getattr__(self, name):   # geometry, vocab_size, caps, spec_width, bucket, ...: the ranks are copies of one program
-        if name in ("ranks", "pools", "dead"):
-            raise AttributeError(name)
-        return getattr(self.ranks[0], name)
+
+for _n in MeshBackend.READ:
+    setattr(MeshBackend, _n, property(lambda self, _n=_n: getattr(self.ranks[0], _n)))
