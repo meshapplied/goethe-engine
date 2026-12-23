@@ -25,7 +25,8 @@ goethe-engine = "goethe_engine.cli:main"
 include = ["goethe_engine*"]
 
 [tool.setuptools.package-data]
-"goethe_engine.pack" = ["schema/*.json", "schema/params/*.json"]
+"goethe_engine.core" = ["schema/*.json", "schema/params/*.json"]
+"goethe_engine.pack" = ["schema/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

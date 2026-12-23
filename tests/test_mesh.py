@@ -7,7 +7,7 @@ import pytest
 from conftest import FakeBackend
 from goethe_engine.pack import manifest as PM
 from goethe_engine import Config, Engine, SamplingParams as P, plugins as R
-from goethe_engine.core.errors import DeviceFault
+from goethe_engine.core.errors import DeviceFault, RequestFault
 from goethe_engine.backends.mesh import MeshBackend, MeshDivergence
 from goethe_engine.backends.replicas import ReplicaSet
 from test_platforms import FAKE_DEV, fake, fake_pack  # noqa: F401  (fixture)
@@ -344,3 +344,29 @@ def test_a_mesh_forwards_only_what_it_names():
     with pytest.raises(AttributeError):
         mb.poke
     assert not hasattr(MeshBackend, "__getattr__")
+
+
+class Own(FakeBackend):   # sequence 1's own input does not run (seq2seq raises exactly this); nothing ran
+    def step(self, work):
+        if any(w.sid == 1 for w in work):
+            raise RequestFault("its audio does not encode", [1])
+        return super().step(work)
+
+
+def test_the_same_request_fault_on_every_rank_fails_that_request_and_the_mesh_lives():
+    """critic-4 e2 b: the port's RequestFault contract answered the same way by one handle and a mesh of 2."""
+    def run(be):
+        e = Engine(be, Config(max_model_len=64))
+        e.add_request("bad", [1, 2, 3], P(max_tokens=4))
+        e.add_request("good", [4, 5, 6], P(max_tokens=4))
+        outs = []
+        while e.has_work():
+            outs += e.step()
+        return sorted((o.rid, o.finish_reason) for o in outs if o.finished)
+    m = mesh(2, Own)
+    assert run(m) == run(Own(64, 4)) == [("bad", "error"), ("good", "length")]
+    assert m.dead is None
+    m.ranks[1].step = lambda work: (_ for _ in ()).throw(RequestFault("other", [0]))   # ranks that disagree on the fault: the group is dead
+    with pytest.raises(DeviceFault):
+        m.step([type("W", (), {"sid": 0})()])
+    m.close()

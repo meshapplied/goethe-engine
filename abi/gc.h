@@ -372,20 +372,6 @@ GC_API int gc_copy_blocks(gc_handle *h, const uint32_t *src, const uint32_t *dst
 GC_API int gc_state_save(gc_handle *h, uint64_t sid, uint32_t snap);
 GC_API int gc_state_restore(gc_handle *h, uint32_t snap, uint64_t sid);
 
-/* PROPOSED (after 1.8; not in GC_ABI_MINOR, no runtime exports it yet): in-place weight update for RL rollouts that follow a trainer.
- * A runtime that implements it exports gc_update_weights and sets the proposed gc_layout.flags bit 15, GC_L_WEIGHT_UPDATE; the engine's gc-c
- * backend refuses an update, typed (Refused), until then.
- *   gc_update_weights(h, weights, n_weights, out_sha256): replaces the weights of the open handle with the tensors of these files
- *     (paths as gc_open_params.weights takes them, the target's files only; a pair's drafter keeps its own).
- *   Caller: no step in flight and no live sequence (every sid gc_release'd), else GC_E_STATE; it drops its prefix cache, since every KV
- *     row, snapshot page and device-side state was computed with the old weights and is meaningless after the call.
- *   Library: every tensor is matched by name against the layout the handle opened with, same shape and same dtype or quant format
- *     (the manifest's); a missing, extra or differing tensor is GC_E_WEIGHTS naming it, and the old weights stay in use (stage the new
- *     ones, then swap: all or nothing). Kernels, scratch, KV pool and graphs are kept: no reopen of the pack.
- *   *out_sha256 (32 bytes): sha256 over the loaded tensors in sorted name order, each as name, shape, format label, bytes; the engine
- *     records it as the policy's hash. Numerics are those of the opened bucket: a step after the call is as if opened with these weights. */
-GC_API int gc_update_weights(gc_handle *h, const char *const *weights, uint32_t n_weights, uint8_t out_sha256[32]);
-
 /* Releases a sequence's slot, recurrent state and spec state. Unknown sid is not an error. */
 GC_API int gc_release(gc_handle *h, uint64_t sid);
 

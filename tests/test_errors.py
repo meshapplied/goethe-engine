@@ -1,4 +1,4 @@
-"""goethe_engine.errors carries no class the package never raises or builds on, and pack/schema/errors.json names every class's code."""
+"""goethe_engine.errors carries no class the package never raises or builds on, and core/schema/errors.json names every class's code."""
 import ast
 import json
 import os
@@ -28,4 +28,4 @@ def test_every_error_class_is_raised_or_built_on_and_its_code_is_in_the_spec():
     used = _used_names() | {c.__base__.__name__ for c in classes}
     assert [c.__name__ for c in classes if c.__name__ not in used] == [], "never raised"
     codes = json.load(open(os.path.join(params.SPEC, "errors.json")))["codes"]
-    assert [c.code for c in classes if c is not errors.EngineError and c.code not in codes] == [], "not in pack/schema/errors.json"
+    assert [c.code for c in classes if c is not errors.EngineError and c.code not in codes] == [], "not in core/schema/errors.json"

@@ -1,6 +1,6 @@
 """Published types stay frozen: every gc.h / gcm.h struct field keeps its offset and size (and the engine's ctypes mirror agrees with the C
 compiler) and every constant its value; every manifest schema field keeps its type and its enum values, and an object's required fields
-may only shrink; every Python port name (python_surface) keeps its fields, parameters and values; a new field, constant, value, optional
+may only shrink; every Python port name (python_surface) (the core and plugin ports) keeps its fields, their defaults, parameters and values, and each registry its entry-point group; a new field, constant, value, optional
 parameter or method is free. tests/frozen.json is the golden: `python tests/test_frozen.py` merges the current
 layout into it once a change is meant to be published, and refuses one that moves or retypes a published entry."""
 import dataclasses
@@ -13,8 +13,10 @@ import sys
 
 from goethe_engine.backends.gc import abi as GA
 from goethe_engine.pack import manifest as PM
-from goethe_engine.core import backend, engine, errors, numerics as numerics_kw, params, sampling, scheduler, spec
+from goethe_engine.core import backend, engine, errors, numerics as numerics_kw, sampling, scheduler, spec
 from goethe_engine.models import embed, media
+from goethe_engine import plugins
+from goethe_engine.modes import rl
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 GOLDEN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "frozen.json")
@@ -67,16 +69,20 @@ def schema_types(node, path="", out=None):
 
 PORTS = {"Engine": engine.Engine, "RequestOutput": engine.RequestOutput, "Backend": backend.Backend, "Caps": backend.Caps,
          "KVGeometry": backend.KVGeometry, "Work": backend.Work, "AsyncStep": backend.AsyncStep, "Snapshots": backend.Snapshots,
-         "Verify": backend.Verify, "Tree": spec.Tree, "SamplingParams": sampling.SamplingParams, "Config": scheduler.Config}
+         "Verify": backend.Verify, "WarmBuckets": backend.WarmBuckets, "UpdateWeights": backend.UpdateWeights, "LogprobsOut": backend.LogprobsOut,
+         "Tree": spec.Tree, "SamplingParams": sampling.SamplingParams, "Config": scheduler.Config,
+         "Mode": engine.Mode, "Drafter": spec.Drafter, "Platform": plugins.Platform, "Table": plugins.Table, "Mesh": plugins.Mesh, "Update": rl.Update}
+TABLES = {"PLATFORMS": plugins.PLATFORMS, "MODES": plugins.MODES, "MODEL_TYPES": plugins.MODEL_TYPES, "DRAFTERS": plugins.DRAFTERS}
 
 
 def members(cls):
-    """{name: what a caller binds}: a dataclass field {positional, required}; a public method (and a plain class's __init__) its parameters
+    """{name: what a caller binds}: a dataclass field {positional, required, default: its repr unless required}; a public method (and a plain class's __init__) its parameters
     [name, kind, required]; a property "property"; a declared Protocol attribute "attribute". O(members)."""
     out, dc = {}, dataclasses.is_dataclass(cls)
     fs = {f.name: f for f in dataclasses.fields(cls)} if dc else {}
     for n, f in fs.items():
-        out[n] = {"positional": not f.kw_only, "required": f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING}
+        d = f.default if f.default_factory is dataclasses.MISSING else f.default_factory()
+        out[n] = {"positional": not f.kw_only, "required": d is dataclasses.MISSING} | ({} if d is dataclasses.MISSING else {"default": repr(d)})
     for n in vars(cls).get("__annotations__", {}):
         if n not in fs and not n.startswith("_"):
             out[n] = "attribute"
@@ -94,19 +100,19 @@ def members(cls):
 
 
 def python_surface():
-    return {**{f"class {k}": members(c) for k, c in PORTS.items()},
-            "values ACCEPT": list(PM.ACCEPT), "values ORDER": list(numerics_kw.ORDER),
+    return {**{f"class {k}": members(getattr(sys.modules[c.__module__], c.__qualname__)) for k, c in PORTS.items()},   # as the module has it now
+            "values entry_points": {k: t.group for k, t in TABLES.items()}, "values ACCEPT": list(PM.ACCEPT), "values ORDER": list(numerics_kw.ORDER),
             "values errors": {c.__name__: c.code for c in vars(errors).values() if isinstance(c, type) and issubclass(c, errors.EngineError)}}
 
 
 def current(tmp):
     abi, consts = c_layout(tmp)
-    with open(os.path.join(params.SPEC, "manifest.schema.json")) as f:
+    with open(os.path.join(os.path.dirname(PM.__file__), "schema", "manifest.schema.json")) as f:
         return {"abi": abi, "constants": consts, "manifest": schema_types(json.load(f)), "python": python_surface()}
 
 
 def broken_python(gold, now):
-    """A port name renamed or removed, a field made keyword-only or required, a parameter dropped, renamed, moved, rekinded or made
+    """A port name renamed or removed, a field made keyword-only or required or given another default, a parameter dropped, renamed, moved, rekinded or made
     required, a required parameter or field added, a value dropped (ORDER: reordered), an error code changed. O(golden entries)."""
     out = []
     for k, g in gold.items():
@@ -124,7 +130,8 @@ def broken_python(gold, now):
         for m, v in g.items():
             w = n.get(m)
             if isinstance(v, dict):   # a field
-                bad = not isinstance(w, dict) or w["positional"] != v["positional"] or w["required"] and not v["required"]
+                bad = not isinstance(w, dict) or w["positional"] != v["positional"] or w["required"] and not v["required"] \
+                    or "default" in v and w.get("default") != v["default"]
             elif isinstance(v, list):   # a method: the golden parameters keep name, place and kind, none turns required; a new one is optional
                 bad = not isinstance(w, list) or len(w) < len(v) or any(a[:2] != b[:2] or b[2] and not a[2] for a, b in zip(v, w)) \
                     or any(p[2] for p in w[len(v):])
@@ -195,7 +202,10 @@ def test_a_renamed_port_name_breaks_the_golden_and_an_added_one_does_not():
                lambda n: n["class Engine"]["step"].append(["now", "KEYWORD_ONLY", True]),
                lambda n: n["values errors"].update(Refused="refusal"),
                lambda n: n["values ORDER"].reverse(),
-               lambda n: n["values ACCEPT"].remove("rejection"))
+               lambda n: n["values ACCEPT"].remove("rejection"),
+               lambda n: n["class Caps"]["paged"].update(default="False"),
+               lambda n: n["class SamplingParams"]["max_tokens"].update(default="17"),
+               lambda n: n["values entry_points"].update(PLATFORMS="goethe_engine.devices"))
     for edit in renames:
         now = json.loads(json.dumps(gold))
         edit(now)
@@ -208,6 +218,18 @@ def test_a_renamed_port_name_breaks_the_golden_and_an_added_one_does_not():
     now["values errors"]["Busy"] = "busy"
     now["values ORDER"].insert(1, "invariant-lite")
     assert broken_python(gold, now) == []
+
+
+
+def test_the_golden_pins_every_plugin_port_its_entry_point_group_and_every_default():
+    """critic-4 e5: the plugin axes, their entry-point group names and the defaults a plugin relies on were not pinned."""
+    with open(GOLDEN) as f:
+        gold = json.load(f)["python"]
+    assert {f"class {n}" for n in ("Mode", "Platform", "Table", "Drafter", "Mesh", "Update", "WarmBuckets", "UpdateWeights", "LogprobsOut")} <= set(gold)
+    assert gold["values entry_points"] == {"PLATFORMS": "goethe_engine.platforms", "MODES": "goethe_engine.modes",
+                                           "MODEL_TYPES": "goethe_engine.model_types", "DRAFTERS": "goethe_engine.drafters"}
+    for c in ("Caps", "Config", "SamplingParams"):
+        assert all("default" in v for v in gold[f"class {c}"].values() if isinstance(v, dict) and not v["required"]), c
 
 
 if __name__ == "__main__":   # the golden's generator: merges the current layout in after a change meant to be published, never a breaking one

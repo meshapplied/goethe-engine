@@ -5,10 +5,24 @@ from types import SimpleNamespace as N
 from goethe_engine.core import numerics as NK
 
 
-def test_a_backend_tier_is_its_bucket_s_contract_and_a_packless_one_is_reference():
-    be = lambda d: N(stage=N(), bucket=dict(determinism=d))
+def test_a_backend_tier_is_its_caps_numerics_and_no_contract_is_the_weakest():
+    from goethe_engine.core.backend import Caps
+    be = lambda d: N(caps=Caps(numerics=dict(contract="K1", bodies={}, desc=None, determinism=d)))
     assert [NK.tier(be(d)) for d in ("tolerance", "batch_invariant", "exact")] == ["tolerance", "invariant", "reference"]
-    assert NK.tier(N()) == "reference" and NK.ORDER.index("invariant") > NK.ORDER.index("tolerance")
+    assert NK.tier(N()) == NK.tier(be(None)) == NK.tier(be("bitwise?")) == "tolerance" and NK.ORDER.index("invariant") > NK.ORDER.index("tolerance")
+    assert NK.tier(N(stage=N(), bucket=dict(determinism="exact"))) == "tolerance"   # attributes outside the port say nothing
+
+
+def test_rl_refuses_a_backend_whose_caps_numerics_says_tolerance():
+    """critic-4 e4 b: a pack-less plugin states its tier only through Caps.numerics."""
+    from goethe_engine.core.backend import Caps
+    from goethe_engine.core.errors import Refused
+    b = TorchBackend(RefModel(seed=0), 64, 4)
+    b.caps = Caps(numerics=dict(contract="tolerance", bodies=[], desc="lossy"))
+    assert NK.tier(b) == "tolerance"
+    with pytest.raises(Refused, match="tier"):
+        Engine(b, Config(max_model_len=64), mode=registry.open_mode("rl"))
+    assert NK.tier(TorchBackend(RefModel(seed=0), 64, 4)) == "reference"   # the reference model says so in its caps
 
 
 import pytest
@@ -58,12 +72,8 @@ class Tier(TorchBackend):
     """The reference backend as a pack of the given determinism, with a device that would log-softmax in float32."""
     def __init__(self, *a, det="batch_invariant", **k):
         super().__init__(*a, **k)
-        self.caps = replace(self.caps, device_params=frozenset(("logprobs", "min_p")))
-        self.stage, self.bucket_ = N(), dict(determinism=det)
-
-    @property
-    def bucket(self):
-        return self.bucket_
+        self.caps = replace(self.caps, device_params=frozenset(("logprobs", "min_p")), numerics=dict(determinism=det))
+        self.logprobs_out = {}
 
 
 def tier_engine(det):
@@ -184,10 +194,14 @@ def test_a_weight_update_needs_the_mode_and_a_backend_that_has_one():
         ref_engine(NoUpdate, mode="rl").update_weights(weights(1))
 
 
-def test_gc_c_refuses_a_weight_update_typed_until_the_runtime_ships_gc_update_weights():
-    """No runtime exports gc.h's proposed gc_update_weights yet: a gc-c handle's caps never claim an update, so the engine refuses it typed."""
+def test_gc_c_refuses_a_weight_update_typed_and_gc_h_holds_no_proposal():
+    """gc.h has no weight update (critic-4 R14: an unshipped proposal is not ABI): a gc-c handle's caps never claim one, so the engine
+    refuses it typed."""
+    import os
     from goethe_engine.backends.gc.backend import GcBackend
     assert not hasattr(GcBackend, "update_weights")
+    h = open(os.path.join(os.path.dirname(__file__), "..", "abi", "gc.h")).read()
+    assert "PROPOSED" not in h and "gc_update_weights" not in h and "GC_ABI_MINOR 9" in h
 
 
 from goethe_engine import cli
@@ -519,6 +533,29 @@ def test_an_abort_removes_its_own_add_queued_behind_a_weight_update():
             break
         got += e.step()
     assert job2.result(0)["version"] == 2 and [o.finish_reason for o in got if o.rid == "c" and o.finished] == ["length"]
+
+
+def test_an_abort_applied_behind_the_barrier_leaves_the_inbox_so_a_retry_under_its_id_runs():
+    """critic-4 e1: the barrier's abort scan applied a queued abort on every step and left it queued, so a request re-added under the
+    aborted id died too."""
+    e = ref_engine(mode="rl")
+    e.add_request("a", [1, 2, 3], SP(max_tokens=40, temperature=1.0, seed=1, ignore_eos=True))
+    e.step()
+    job = e.update_weights(weights(0))
+    e.add_request("b", [4, 5, 6], SP(max_tokens=3, temperature=1.0, seed=2))
+    e.abort("b")
+    assert [(o.rid, o.finish_reason) for o in e.step() if o.rid == "b"] == [("b", "abort")] and "abort" not in [op for op, _ in e.inbox]
+    e.add_request("b", [4, 5, 6], SP(max_tokens=3, temperature=1.0, seed=2, ignore_eos=True))   # the client retries under the same id: b is not live
+    outs = []
+    for _ in range(500):
+        if not e.has_work():
+            break
+        outs += e.step()
+    assert job.result(0)["version"] == 1 and [o.finish_reason for o in outs if o.rid == "b" and o.finished] == ["length"]
+    assert sum(len(o.token_ids) for o in outs if o.rid == "b") == 3
+    e.check()
+    e.kv.flush()
+    assert len(e.kv.pool.free) == e.backend.geometry.num_blocks   # what the retry cached is the prefix cache's, nothing leaked
 
 
 def test_a_mode_is_a_declared_hook_object_and_writes_no_engine_private(monkeypatch):

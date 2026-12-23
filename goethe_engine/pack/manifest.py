@@ -373,11 +373,11 @@ def caps_of_bucket(b, spec=None):
 
 
 def numerics_of(m, b):
-    """{contract, bodies, desc} of bucket b: its numerics contract, the per-format body labels the pack declares for it
-    (ABI 1.1 buckets[].bodies, {} where it does not say) and the manifest's contract_desc text (None before 1.1).
-    All strings pass through unchanged."""
+    """{contract, bodies, desc, determinism} of bucket b: its numerics contract, the per-format body labels the pack declares for it
+    (ABI 1.1 buckets[].bodies, {} where it does not say), the manifest's contract_desc text (None before 1.1) and its determinism
+    (numerics.tier). All strings pass through unchanged."""
     return dict(contract=b["contract"], bodies=b.get("bodies") or {},
-                desc=(m.get("contract_desc") or {}).get(b["contract"]))
+                desc=(m.get("contract_desc") or {}).get(b["contract"]), determinism=b.get("determinism"))
 
 
 def pool_price(bs):
