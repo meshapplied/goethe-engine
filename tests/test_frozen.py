@@ -1,14 +1,17 @@
 """Published types stay frozen: every gc.h / gcm.h struct field keeps its offset and size (and the engine's ctypes mirror agrees with the C
 compiler) and every constant its value; every manifest schema field keeps its type and its enum values, and an object's required fields
-may only shrink; a new field, constant or value is free. tests/frozen.json is the golden: `python tests/test_frozen.py` merges the current
+may only shrink; every Python port name (python_surface) keeps its fields, parameters and values; a new field, constant, value, optional
+parameter or method is free. tests/frozen.json is the golden: `python tests/test_frozen.py` merges the current
 layout into it once a change is meant to be published, and refuses one that moves or retypes a published entry."""
+import dataclasses
+import inspect
 import json
 import os
 import re
 import subprocess
 import sys
 
-from goethe_engine import embed, gc_c, media, params
+from goethe_engine import backend, embed, engine, errors, gc_c, media, numerics_kw, pack, params, sampling, scheduler, spec
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 GOLDEN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "frozen.json")
@@ -59,10 +62,75 @@ def schema_types(node, path="", out=None):
     return out
 
 
+PORTS = {"Engine": engine.Engine, "RequestOutput": engine.RequestOutput, "Backend": backend.Backend, "Caps": backend.Caps,
+         "KVGeometry": backend.KVGeometry, "Work": backend.Work, "AsyncStep": backend.AsyncStep, "Snapshots": backend.Snapshots,
+         "Verify": backend.Verify, "Tree": spec.Tree, "SamplingParams": sampling.SamplingParams, "Config": scheduler.Config}
+
+
+def members(cls):
+    """{name: what a caller binds}: a dataclass field {positional, required}; a public method (and a plain class's __init__) its parameters
+    [name, kind, required]; a property "property"; a declared Protocol attribute "attribute". O(members)."""
+    out, dc = {}, dataclasses.is_dataclass(cls)
+    fs = {f.name: f for f in dataclasses.fields(cls)} if dc else {}
+    for n, f in fs.items():
+        out[n] = {"positional": not f.kw_only, "required": f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING}
+    for n in vars(cls).get("__annotations__", {}):
+        if n not in fs and not n.startswith("_"):
+            out[n] = "attribute"
+    plain_init = not dc and not getattr(cls, "_is_protocol", False)
+    for n, v in vars(cls).items():
+        if n in fs or n.startswith("_") and not (n == "__init__" and plain_init):
+            continue
+        if isinstance(v, property):
+            out[n] = "property"
+        elif callable(v) or isinstance(v, (staticmethod, classmethod)):
+            ps = inspect.signature(getattr(cls, n)).parameters.values()
+            out[n] = [[p.name, p.kind.name, p.default is inspect.Parameter.empty and p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)]
+                      for p in ps if p.name != "self"]
+    return out
+
+
+def python_surface():
+    return {**{f"class {k}": members(c) for k, c in PORTS.items()},
+            "values ACCEPT": list(pack.ACCEPT), "values ORDER": list(numerics_kw.ORDER),
+            "values errors": {c.__name__: c.code for c in vars(errors).values() if isinstance(c, type) and issubclass(c, errors.EngineError)}}
+
+
 def current(tmp):
     abi, consts = c_layout(tmp)
     with open(os.path.join(params.SPEC, "manifest.schema.json")) as f:
-        return {"abi": abi, "constants": consts, "manifest": schema_types(json.load(f))}
+        return {"abi": abi, "constants": consts, "manifest": schema_types(json.load(f)), "python": python_surface()}
+
+
+def broken_python(gold, now):
+    """A port name renamed or removed, a field made keyword-only or required, a parameter dropped, renamed, moved, rekinded or made
+    required, a required parameter or field added, a value dropped (ORDER: reordered), an error code changed. O(golden entries)."""
+    out = []
+    for k, g in gold.items():
+        n = now.get(k)
+        if k.startswith("values "):
+            if isinstance(g, dict):
+                ok = isinstance(n, dict) and all(n.get(c) == v for c, v in g.items())
+            else:
+                ok = isinstance(n, list) and all(x in n for x in g) and (k != "values ORDER" or [x for x in n if x in g] == g)
+            out += [] if ok else [f"{k} was {g}, now {n}"]
+            continue
+        if n is None:
+            out.append(f"{k} is gone")
+            continue
+        for m, v in g.items():
+            w = n.get(m)
+            if isinstance(v, dict):   # a field
+                bad = not isinstance(w, dict) or w["positional"] != v["positional"] or w["required"] and not v["required"]
+            elif isinstance(v, list):   # a method: the golden parameters keep name, place and kind, none turns required; a new one is optional
+                bad = not isinstance(w, list) or len(w) < len(v) or any(a[:2] != b[:2] or b[2] and not a[2] for a, b in zip(v, w)) \
+                    or any(p[2] for p in w[len(v):])
+            else:
+                bad = w != v
+            if bad:
+                out.append(f"{k}.{m} was {v}, now {w}")
+        out += [f"{k}.{m} is a new required field" for m, w in n.items() if m not in g and isinstance(w, dict) and w["required"]]
+    return out
 
 
 def broken(gold, now):
@@ -77,7 +145,7 @@ def broken(gold, now):
             out.append(f"manifest field {p} was {v}, now {n or None} (it keeps its type and its enum values)")
         if "required" in v and not set(n.get("required", [])) <= set(v["required"]):   # absent: a golden from before required was kept
             out.append(f"manifest object {p} requires {sorted(set(n['required']) - set(v.get('required', [])))} newly (required only shrinks)")
-    return out
+    return out + broken_python(gold.get("python", {}), now.get("python", {}))
 
 
 def test_the_ctypes_mirrors_lay_out_as_the_headers(tmp_path):
@@ -111,16 +179,46 @@ def test_the_golden_only_shrinks_required_and_keeps_every_constant():
     assert broken(gold, now) == []   # required shrinks, a value or constant is added
 
 
+def test_a_renamed_port_name_breaks_the_golden_and_an_added_one_does_not():
+    """broken_python() on the live surface: renaming a field, a parameter, an error code or a tier fails; adding optional names passes."""
+    gold = python_surface()
+    assert broken_python(gold, python_surface()) == []
+    renames = (lambda n: n["class Work"].update(greedy_=n["class Work"].pop("greedy")),
+               lambda n: n["class Caps"].pop("paged"),
+               lambda n: n["class Engine"]["add_request"][1].__setitem__(0, "tokens"),
+               lambda n: n["class Engine"].pop("abort"),
+               lambda n: n["class Work"]["want"].update(positional=False),
+               lambda n: n["class Config"].update(new_knob={"positional": False, "required": True}),
+               lambda n: n["class Engine"]["step"].append(["now", "KEYWORD_ONLY", True]),
+               lambda n: n["values errors"].update(Refused="refusal"),
+               lambda n: n["values ORDER"].reverse(),
+               lambda n: n["values ACCEPT"].remove("rejection"))
+    for edit in renames:
+        now = json.loads(json.dumps(gold))
+        edit(now)
+        assert broken_python(gold, now), edit
+    now = json.loads(json.dumps(gold))
+    now["class Caps"]["new_cap"] = {"positional": False, "required": False}
+    now["class Engine"]["add_request"].append(["priority", "KEYWORD_ONLY", False])
+    now["class Engine"]["drain"] = []
+    now["values ACCEPT"].append("typical")
+    now["values errors"]["Busy"] = "busy"
+    now["values ORDER"].insert(1, "invariant-lite")
+    assert broken_python(gold, now) == []
+
+
 if __name__ == "__main__":   # the golden's generator: merges the current layout in after a change meant to be published, never a breaking one
     import tempfile
     with tempfile.TemporaryDirectory() as d:
         now = current(d)
-    gold = json.load(open(GOLDEN)) if os.path.exists(GOLDEN) else {"abi": {}, "constants": {}, "manifest": {}}
+    gold = json.load(open(GOLDEN)) if os.path.exists(GOLDEN) else {"abi": {}, "constants": {}, "manifest": {}, "python": {}}
     bad = broken(gold, now)
     if bad:
         sys.exit("refused: a published entry changed (the golden is kept):\n" + "\n".join(bad))
     merged = {k: {**gold.get(k, {}), **now[k]} for k in now}
+    merged["python"] = now["python"]   # broken() proved every golden name kept: the current surface is a superset
     merged["abi"] = {s: {**gold["abi"].get(s, {}), **fs} for s, fs in now["abi"].items()}
     with open(GOLDEN, "w") as f:
-        f.write(re.sub(r"\[\s+(\d+),\s+(\d+)\s+\]", r"[\1, \2]", json.dumps(merged, indent=1, sort_keys=True)) + "\n")   # [offset, size]
+        text = re.sub(r"\[\s+(\d+),\s+(\d+)\s+\]", r"[\1, \2]", json.dumps(merged, indent=1, sort_keys=True))   # [offset, size]
+        f.write(re.sub(r'\[\s+("\w+"),\s+("\w+"),\s+(true|false)\s+\]', r"[\1, \2, \3]", text) + "\n")   # [parameter, kind, required]
     print(f"merged into {GOLDEN}", file=sys.stderr)

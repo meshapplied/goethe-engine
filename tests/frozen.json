@@ -902,5 +902,527 @@
   ".variants.*.weights[]": {
    "type": "integer"
   }
+ },
+ "python": {
+  "class AsyncStep": {
+   "step_begin": [
+    ["work", "POSITIONAL_OR_KEYWORD", true]
+   ],
+   "step_wait": [
+    ["handle", "POSITIONAL_OR_KEYWORD", true]
+   ]
+  },
+  "class Backend": {
+   "copy_blocks": [
+    ["pairs", "POSITIONAL_OR_KEYWORD", true]
+   ],
+   "geometry": "attribute",
+   "max_seqs": "attribute",
+   "release": [
+    ["sid", "POSITIONAL_OR_KEYWORD", true]
+   ],
+   "step": [
+    ["work", "POSITIONAL_OR_KEYWORD", true]
+   ],
+   "vocab_size": "attribute"
+  },
+  "class Caps": {
+   "accepts": {
+    "positional": false,
+    "required": false
+   },
+   "async_step": {
+    "positional": false,
+    "required": false
+   },
+   "bounded": {
+    "positional": false,
+    "required": false
+   },
+   "cache_unit": {
+    "positional": false,
+    "required": false
+   },
+   "commit": {
+    "positional": false,
+    "required": false
+   },
+   "device_bitmask": {
+    "positional": false,
+    "required": false
+   },
+   "device_params": {
+    "positional": false,
+    "required": false
+   },
+   "device_sample": {
+    "positional": false,
+    "required": false
+   },
+   "drafters": {
+    "positional": false,
+    "required": false
+   },
+   "graph_buckets": {
+    "positional": false,
+    "required": false
+   },
+   "host_rows": {
+    "positional": false,
+    "required": false
+   },
+   "logits": {
+    "positional": false,
+    "required": false
+   },
+   "max_cols": {
+    "positional": false,
+    "required": false
+   },
+   "max_len": {
+    "positional": false,
+    "required": false
+   },
+   "numerics": {
+    "positional": false,
+    "required": false
+   },
+   "paged": {
+    "positional": false,
+    "required": false
+   },
+   "prefill_invariant": {
+    "positional": false,
+    "required": false
+   },
+   "prefill_rows": {
+    "positional": false,
+    "required": false
+   },
+   "prefix_cache": {
+    "positional": false,
+    "required": false
+   },
+   "recurrent": {
+    "positional": false,
+    "required": false
+   },
+   "round": {
+    "positional": false,
+    "required": false
+   },
+   "round_step": {
+    "positional": false,
+    "required": false
+   },
+   "spec_off": {
+    "positional": false,
+    "required": false
+   },
+   "spec_prev_token": {
+    "positional": false,
+    "required": false
+   },
+   "spec_width": {
+    "positional": false,
+    "required": false
+   },
+   "state_pages": {
+    "positional": false,
+    "required": false
+   },
+   "state_restore": {
+    "positional": false,
+    "required": false
+   },
+   "taps": {
+    "positional": false,
+    "required": false
+   },
+   "tree": {
+    "positional": false,
+    "required": false
+   },
+   "update_weights": {
+    "positional": false,
+    "required": false
+   },
+   "verify": {
+    "positional": false,
+    "required": false
+   }
+  },
+  "class Config": {
+   "kv_dtype": {
+    "positional": true,
+    "required": false
+   },
+   "long_prefill_token_threshold": {
+    "positional": true,
+    "required": false
+   },
+   "max_model_len": {
+    "positional": true,
+    "required": false
+   },
+   "max_num_batched_tokens": {
+    "positional": true,
+    "required": false
+   },
+   "max_num_seqs": {
+    "positional": true,
+    "required": false
+   },
+   "policy": {
+    "positional": true,
+    "required": false
+   },
+   "prefix_cache": {
+    "positional": true,
+    "required": false
+   },
+   "spec_k": {
+    "positional": true,
+    "required": false
+   },
+   "spec_off": {
+    "positional": true,
+    "required": false
+   }
+  },
+  "class Engine": {
+   "__init__": [
+    ["backend", "POSITIONAL_OR_KEYWORD", true],
+    ["cfg", "POSITIONAL_OR_KEYWORD", false],
+    ["drafter", "POSITIONAL_OR_KEYWORD", false],
+    ["grammar", "POSITIONAL_OR_KEYWORD", false],
+    ["eos_ids", "POSITIONAL_OR_KEYWORD", false],
+    ["mode", "POSITIONAL_OR_KEYWORD", false]
+   ],
+   "abort": [
+    ["rid", "POSITIONAL_OR_KEYWORD", true]
+   ],
+   "add_request": [
+    ["rid", "POSITIONAL_OR_KEYWORD", true],
+    ["prompt", "POSITIONAL_OR_KEYWORD", true],
+    ["params", "POSITIONAL_OR_KEYWORD", false]
+   ],
+   "check": [],
+   "generate": [
+    ["reqs", "POSITIONAL_OR_KEYWORD", true]
+   ],
+   "has_work": [],
+   "metrics": [],
+   "numerics": [],
+   "policy": "property",
+   "spec_algorithms": [],
+   "step": [],
+   "update_weights": [
+    ["weights", "POSITIONAL_OR_KEYWORD", true]
+   ],
+   "warm": []
+  },
+  "class KVGeometry": {
+   "block_size": {
+    "positional": true,
+    "required": true
+   },
+   "dtype": {
+    "positional": true,
+    "required": false
+   },
+   "num_blocks": {
+    "positional": true,
+    "required": true
+   }
+  },
+  "class RequestOutput": {
+   "error": {
+    "positional": true,
+    "required": false
+   },
+   "finish_reason": {
+    "positional": true,
+    "required": false
+   },
+   "finished": {
+    "positional": true,
+    "required": false
+   },
+   "index": {
+    "positional": true,
+    "required": true
+   },
+   "logprobs": {
+    "positional": true,
+    "required": false
+   },
+   "prompt_logprobs": {
+    "positional": true,
+    "required": false
+   },
+   "rid": {
+    "positional": true,
+    "required": true
+   },
+   "stats": {
+    "positional": true,
+    "required": false
+   },
+   "token_ids": {
+    "positional": true,
+    "required": true
+   }
+  },
+  "class SamplingParams": {
+   "accept": {
+    "positional": true,
+    "required": false
+   },
+   "allowed_token_ids": {
+    "positional": true,
+    "required": false
+   },
+   "checkpoint": {
+    "positional": true,
+    "required": false
+   },
+   "frequency_penalty": {
+    "positional": true,
+    "required": false
+   },
+   "grammar": {
+    "positional": true,
+    "required": false
+   },
+   "grammar_after": {
+    "positional": true,
+    "required": false
+   },
+   "ignore_eos": {
+    "positional": true,
+    "required": false
+   },
+   "logit_bias": {
+    "positional": true,
+    "required": false
+   },
+   "logprobs": {
+    "positional": true,
+    "required": false
+   },
+   "max_tokens": {
+    "positional": true,
+    "required": false
+   },
+   "min_p": {
+    "positional": true,
+    "required": false
+   },
+   "min_stop": {
+    "positional": true,
+    "required": false
+   },
+   "min_tokens": {
+    "positional": true,
+    "required": false
+   },
+   "n": {
+    "positional": true,
+    "required": false
+   },
+   "presence_penalty": {
+    "positional": true,
+    "required": false
+   },
+   "priority": {
+    "positional": true,
+    "required": false
+   },
+   "prompt_logprobs": {
+    "positional": true,
+    "required": false
+   },
+   "repetition_penalty": {
+    "positional": true,
+    "required": false
+   },
+   "seed": {
+    "positional": true,
+    "required": false
+   },
+   "stop_sequences": {
+    "positional": true,
+    "required": false
+   },
+   "stop_token_ids": {
+    "positional": true,
+    "required": false
+   },
+   "temperature": {
+    "positional": true,
+    "required": false
+   },
+   "top_k": {
+    "positional": true,
+    "required": false
+   },
+   "top_p": {
+    "positional": true,
+    "required": false
+   },
+   "validate": []
+  },
+  "class Snapshots": {
+   "restore_state": [
+    ["snap", "POSITIONAL_OR_KEYWORD", true],
+    ["sid", "POSITIONAL_OR_KEYWORD", true]
+   ],
+   "save_state": [
+    ["sid", "POSITIONAL_OR_KEYWORD", true],
+    ["snap", "POSITIONAL_OR_KEYWORD", true]
+   ]
+  },
+  "class Tree": {
+   "chain": [
+    ["tokens", "POSITIONAL_OR_KEYWORD", true],
+    ["q", "POSITIONAL_OR_KEYWORD", false]
+   ],
+   "cut": [
+    ["n", "POSITIONAL_OR_KEYWORD", true]
+   ],
+   "fit": [
+    ["n", "POSITIONAL_OR_KEYWORD", true],
+    ["depth", "POSITIONAL_OR_KEYWORD", true]
+   ],
+   "is_chain": "property",
+   "kids": [],
+   "ok": [
+    ["vocab", "POSITIONAL_OR_KEYWORD", true]
+   ],
+   "parents": {
+    "positional": true,
+    "required": true
+   },
+   "q": {
+    "positional": true,
+    "required": false
+   },
+   "tokens": {
+    "positional": true,
+    "required": true
+   }
+  },
+  "class Verify": {
+   "commit": [
+    ["sid", "POSITIONAL_OR_KEYWORD", true],
+    ["base", "POSITIONAL_OR_KEYWORD", true],
+    ["path", "POSITIONAL_OR_KEYWORD", true]
+   ]
+  },
+  "class Work": {
+   "bitmask": {
+    "positional": false,
+    "required": false
+   },
+   "blocks": {
+    "positional": true,
+    "required": true
+   },
+   "blocks_ver": {
+    "positional": false,
+    "required": false
+   },
+   "edits": {
+    "positional": false,
+    "required": false
+   },
+   "feats": {
+    "positional": false,
+    "required": false
+   },
+   "greedy": {
+    "positional": false,
+    "required": false
+   },
+   "media": {
+    "positional": false,
+    "required": false
+   },
+   "parents": {
+    "positional": false,
+    "required": false
+   },
+   "pos": {
+    "positional": true,
+    "required": true
+   },
+   "prev_token": {
+    "positional": false,
+    "required": false
+   },
+   "reject": {
+    "positional": false,
+    "required": false
+   },
+   "sample": {
+    "positional": false,
+    "required": false
+   },
+   "seed": {
+    "positional": false,
+    "required": false
+   },
+   "sid": {
+    "positional": true,
+    "required": true
+   },
+   "spec": {
+    "positional": false,
+    "required": false
+   },
+   "step_idx": {
+    "positional": false,
+    "required": false
+   },
+   "temperature": {
+    "positional": false,
+    "required": false
+   },
+   "tokens": {
+    "positional": true,
+    "required": true
+   },
+   "top_k": {
+    "positional": false,
+    "required": false
+   },
+   "top_p": {
+    "positional": false,
+    "required": false
+   },
+   "want": {
+    "positional": true,
+    "required": true
+   }
+  },
+  "values ACCEPT": [
+   "exact",
+   "rejection"
+  ],
+  "values ORDER": [
+   "tolerance",
+   "invariant",
+   "reference"
+  ],
+  "values errors": {
+   "DeviceFault": "device_fault",
+   "EngineError": "error",
+   "InvalidParameter": "invalid_parameter",
+   "OutOfMemory": "oom",
+   "Refused": "refused",
+   "RequestFault": "request_fault",
+   "UnsupportedParameter": "unsupported_parameter"
+  }
  }
 }
