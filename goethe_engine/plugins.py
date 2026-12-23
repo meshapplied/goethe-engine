@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 
 from .pack import fit as PF, manifest as PM, select as PS, verify as PV
 from .backends.mesh import unique_id
+from .core.errors import InvalidParameter
 
 
 def _gc_c(pack, weights, *, mesh, model_type="decoder", **kw):
@@ -82,9 +83,9 @@ class Platform:
     mesh_id: object = None  # (pack, mesh) -> the id every rank of one group opens with (NCCL unique id), made once per group
 
 
-def _decoder(backend, cfg, **kw):
+def _decoder(backend, cfg, mode=None, **kw):
     from .core.engine import Engine
-    return Engine(backend, cfg, **kw)
+    return Engine(backend, cfg, mode=None if mode is None else open_mode(mode), **kw)
 
 
 def _embedding(backend, cfg):
@@ -108,12 +109,12 @@ def _rl():
 
 
 def _ngram(**kw):
-    from .core.drafters import NgramDrafter
+    from .models.drafters import NgramDrafter
     return NgramDrafter(**kw)
 
 
 def _tree(m, **kw):
-    from .core.drafters import TreeDrafter
+    from .models.drafters import TreeDrafter
     return TreeDrafter(m, **kw)
 
 
@@ -163,7 +164,21 @@ class Table(dict):
 PLATFORMS = Table("goethe_engine.platforms", {"cuda": Platform(_gc_c, PS.device, PF.device_free, _cuda_available, axes=frozenset({"tp", "ep"}),
                                                                mesh_id=lambda pack, mesh: unique_id()),
                                               "metal": Platform(_metal, _metal_device, lambda i: None, _metal_available)}, Platform)
-MODES = Table("goethe_engine.modes", {"rl": _rl})   # Engine(mode=) -> () -> its engine.Mode hooks (rl.py)
+MODES = Table("goethe_engine.modes", {"rl": _rl})   # name -> () -> its engine.Mode hooks (open_mode, rl.py)
+
+
+def open_mode(name):
+    """The Mode hooks of mode name (MODES), built for one engine (Engine(mode=)); an unknown name refused typed."""
+    from .core.engine import Mode
+    if name not in MODES:
+        raise InvalidParameter(f"mode {name!r}: one of {', '.join(MODES)}", "mode")
+    hooks = MODES[name]()
+    if not isinstance(hooks, Mode):
+        raise TypeError(f"mode {name!r}: plugins.MODES builds an engine.Mode, not {type(hooks).__name__}")
+    hooks.name = name
+    return hooks
+
+
 MODEL_TYPES = Table("goethe_engine.model_types", {"decoder": _decoder, "encoder-decoder": _seq2seq, "embedding": _embedding,
                                                   "media": _media})   # model.type -> runner factory
 DRAFTERS = Table("goethe_engine.drafters", {"ngram": _ngram, "tree": _tree})   # name -> host drafter factory (spec.Drafter)

@@ -19,6 +19,9 @@ import numpy as np
 from .backend import AsyncStep, Caps, Snapshots, Verify
 from .sampling import draw, host, mix, uniform
 
+POLICIES = {"ar": ("K",), "walk": ("gate", "succ", "pred", "feats"),   # device round kinds a pack's spec policy names, and their fields
+            "mtp": ("K", "feats", "tap", "own", "w_in", "w_own")}
+
 SALT_ACC, SALT_RES = 1 << 40, 1 << 41  # uniform streams: acceptance coins, residual
 
 
@@ -165,9 +168,8 @@ def check(caps, needs, spec_k=0):
 
 
 def compatible(caps):
-    """{round kind: None if this backend runs it, else the reason} for every device round a pack's spec policy names (pack.POLICIES); a
+    """{round kind: None if this backend runs it, else the reason} for every device round a pack's spec policy names (POLICIES); a
     host drafter states its own needs (check)."""
-    from ..pack.manifest import POLICIES
     out = {}
     for k in POLICIES:
         r = check(caps, dict(round=k))

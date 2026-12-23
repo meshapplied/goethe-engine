@@ -43,9 +43,11 @@ def edits(s):
 
 
 class Mode:
-    """A mode's hooks: registry.MODES[name]() builds one and Engine(mode=name) calls these, and nothing else of it; off, the engine calls
-    none. A mode composes the engine's public primitives (add_request, step, kv.flush, metrics) and changes the engine only through here."""
+    """A mode's hooks: plugins.open_mode(name) builds one from plugins.MODES and Engine(mode=hooks) calls these, and nothing else of it; off,
+    the engine calls none. A mode composes the engine's public primitives (add_request, step, kv.flush, metrics) and changes the engine only
+    through here."""
     host_params = frozenset()   # device parameters (caps.device_params) the mode takes back to the host sampler
+    name = None                 # the MODES name it was built under (plugins.open_mode), Engine.mode
 
     def open(self, engine):
         """Once, on the built idle engine: raise Refused to refuse the open; False turns its prefix cache off."""
@@ -127,17 +129,12 @@ class Engine:
         self._discard = {}           # sid -> Sequence deferred release while still in _inflight
         self._why = {}               # sid -> why its own work failed this step (_own); its "error" finish says it
         self._faults = 0             # backend calls in a row that failed naming no request (FAULT_STEPS stops the engine)
-        self.mode, self.hooks = mode, None   # the mode's name and its Mode hooks (registry.MODES); off, None
-        if mode:
-            from ..plugins import MODES
-            if mode not in MODES:
-                raise InvalidParameter(f"mode {mode!r}: one of {', '.join(MODES)}", "mode")
-            hooks = MODES[mode]()
-            if not isinstance(hooks, Mode):
-                raise TypeError(f"mode {mode!r}: registry.MODES builds an engine.Mode, not {type(hooks).__name__}")
-            self.hooks = hooks
-            self._dev_params -= hooks.host_params
-            if not hooks.open(self):
+        self.mode, self.hooks = getattr(mode, "name", None), mode   # the mode's name and its Mode hooks (plugins.open_mode); off, None
+        if mode is not None:
+            if not isinstance(mode, Mode):
+                raise TypeError(f"mode: an engine.Mode (plugins.open_mode(name) builds one), not {type(mode).__name__}")
+            self._dev_params -= mode.host_params
+            if not mode.open(self):
                 self.kv.cache = self.kv.snaps = None
                 self.cfg = replace(self.cfg, prefix_cache=False)
 
@@ -206,7 +203,7 @@ class Engine:
         """Swap the backend's weights in place between steps (rl mode): returns a job (rl.Update) that runs once the requests already
         queued have finished, while the ones queued later wait; job.result() is the new policy {version, sha256} or the refusal."""
         if self.hooks is None:
-            raise Refused("update_weights: this engine does not version a policy (Engine(mode=\"rl\"))")
+            raise Refused("update_weights: this engine does not version a policy (Engine(mode=plugins.open_mode(\"rl\")))")
         job = self.hooks.update(self, weights)
         self.inbox.append(("idle", job))
         return job
@@ -841,7 +838,7 @@ class Engine:
         return [[v[k] for k in sorted(v)] for v in out]
 
     def spec_algorithms(self):
-        """{device round kind (pack.POLICIES): None if this backend runs it, else why not} (spec.compatible)."""
+        """{device round kind (spec.POLICIES): None if this backend runs it, else why not} (spec.compatible)."""
         return compatible(self.caps)
 
     def numerics(self):

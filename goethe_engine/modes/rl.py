@@ -90,7 +90,7 @@ def check(e, only=None, requests=4, tokens=6, tol=0.0):
 
 
 class RL(Mode):
-    """The rl mode's hooks (registry.MODES["rl"])."""
+    """The rl mode's hooks (plugins.MODES["rl"])."""
     host_params = frozenset({"logprobs"})   # one host function scores both phases: a device's float32 log-softmax is not the prefill scorer's float64
 
     def __init__(self):
@@ -159,38 +159,3 @@ class Update:
             raise self.error
         return self.policy
 
-
-def parser():
-    import argparse
-    from ..core import numerics as numerics_kw
-    ap = argparse.ArgumentParser(prog="goethe-engine rl check")
-    ap.add_argument("--ref", action="store_true", help="the CPU reference model")
-    ap.add_argument("--pack", metavar="FILE")
-    ap.add_argument("--weights", nargs="+", metavar="PATH")
-    ap.add_argument("--numerics", choices=numerics_kw.CHOICES, default=numerics_kw.DEFAULT)
-    ap.add_argument("--device", type=int, default=-1)
-    ap.add_argument("--requests", type=int, default=4)
-    ap.add_argument("--tokens", type=int, default=6)
-    ap.add_argument("--tol", type=float, default=0.0, help="largest |logprob difference| that passes (default 0: bit for bit)")
-    return ap
-
-
-def main(argv):
-    """goethe-engine rl check: `check` on the engine these flags open as serve --mode rl opens it. One JSON line; exit 0 ok, 1 a logprob differs or
-    the open is refused."""
-    import json
-    import sys
-    from ..serve import cli as SC
-    from ..core.errors import EngineError
-    a = parser().parse_args(argv)
-    sa = SC.parser().parse_args([])
-    sa.mode = "rl"
-    for k in ("ref", "pack", "weights", "numerics", "device"):
-        setattr(sa, k, getattr(a, k))
-    try:
-        r = check(SC.build(sa)[0], requests=a.requests, tokens=a.tokens, tol=a.tol)
-    except (EngineError, RuntimeError, SystemExit) as x:
-        print(f"goethe-engine: rl check: {x}", file=sys.stderr)
-        return 1
-    print(json.dumps(r))
-    return 0 if r["ok"] else 1

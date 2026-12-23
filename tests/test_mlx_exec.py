@@ -10,7 +10,7 @@ from conftest import run, toks
 from goethe_engine import Config, Engine, SamplingParams as P, plugins as R
 from goethe_engine.core.backend import Work
 from goethe_engine.backends.mlx_exec import MlxBackend, attend, rms, rope
-from goethe_engine.core.drafters import NgramDrafter, TreeDrafter
+from goethe_engine.models.drafters import NgramDrafter, TreeDrafter
 from goethe_engine.backends.ref import DraftLM, RefModel, TorchBackend, rms as ref_rms
 
 # Absolute tolerances by tier. cpu: mlx's CPU stream, float32 summation order only. gpu: Metal; mlx's float32 matmul on this

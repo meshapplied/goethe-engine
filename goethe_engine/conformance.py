@@ -17,6 +17,7 @@ from .core.errors import Refused
 from .core.sampling import SamplingParams as SP
 from .core.scheduler import Config
 from .core.spec import caps_of
+from .plugins import open_mode
 
 
 class Nonconformant(AssertionError):
@@ -39,7 +40,7 @@ class _Subject:
         self.lanes, self.pair, self.vocab, self.max_cols = min(lanes, be.max_seqs), bool(c.spec_width), be.vocab_size, c.max_cols or 2048
 
     def runner(self, mode=None, **cfg):
-        return Engine(self.factory(), Config(max_model_len=self.ctx, **cfg), mode=mode)
+        return Engine(self.factory(), Config(max_model_len=self.ctx, **cfg), mode=None if mode is None else open_mode(mode))
 
     def prompt(self, i, n):
         return [1 + (i * 7 + j * 3) % (self.vocab - 3) for j in range(n)]

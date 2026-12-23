@@ -9,7 +9,6 @@ from goethe_engine.serve import cli as SC
 from goethe_engine import cli
 from goethe_engine.pack import index
 from goethe_engine.core import numerics as numerics_kw
-from goethe_engine.modes import rl
 
 README = open(os.path.join(os.path.dirname(__file__), "..", "README.md"), encoding="utf-8").read()
 FLAG = re.compile(r"(?<![\w-])(--[a-z][a-z-]*)")
@@ -27,7 +26,7 @@ IDX, PK = index.parser(), PC.parser()
 # command -> (flag group, parser): the commands of one parser share its flag set
 GROUPS = {
     "serve": ("serve", SC.parser()),
-    "rl check": ("rl", rl.parser()),
+    "rl check": ("rl", cli.rl_parser()),
     "turn": ("turn", cli.turn_parser()),
     "index verify": ("index", IDX),
     "index build": ("index", IDX),

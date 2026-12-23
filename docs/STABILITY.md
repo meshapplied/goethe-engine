@@ -20,7 +20,7 @@ The engine (`goethe_engine.core.engine`, `goethe_engine.core.scheduler`, `goethe
 
 Speculative decoding (`goethe_engine.core.spec`, `SPEC.md`): `Tree` and its invariant `Tree.ok`, the acceptance rules `manifest.ACCEPT`, the sampler's
 RNG and salts (`sampling.uniform`, `spec.SALT_ACC`, `spec.SALT_RES`), the host drafter protocol `spec.Drafter`, and the device round kinds
-`manifest.POLICIES` (what `Engine.spec_algorithms` lists).
+`spec.POLICIES` (what `Engine.spec_algorithms` lists).
 
 Numerics (`goethe_engine.core.numerics`, the rest of it internal): the tiers `numerics.ORDER` (weakest to strictest; a stricter bucket may serve a weaker request) and the keywords
 `numerics.KEYWORDS`.
@@ -30,7 +30,7 @@ Errors (`goethe_engine.core.errors`, `pack/schema/errors.json`): `EngineError`, 
 
 Plugin discovery (`goethe_engine.plugins`): the tables `plugins.PLATFORMS` (a `plugins.Platform`), `plugins.MODEL_TYPES` and
 `plugins.DRAFTERS`, filled by the core and by installed packages' entry points in the groups `goethe_engine.platforms`,
-`goethe_engine.model_types` and `goethe_engine.drafters`, each loaded when first named. The reference drafters `goethe_engine.core.drafters`.
+`goethe_engine.model_types` and `goethe_engine.drafters`, each loaded when first named. The reference drafters `goethe_engine.models.drafters`.
 
 Conformance: `goethe_engine.conformance` (`conformance.check(factory)`, `python -m goethe_engine.conformance module:factory`).
 
@@ -44,7 +44,7 @@ API `goethe_engine.serve` serves (`goethe_engine.serve.handler`, `goethe_engine.
 
 ## Experimental
 
-- Modes: `plugins.MODES`, its entry point group `goethe_engine.modes`, the hook object `Mode`, the rl mode `goethe_engine.modes.rl`
+- Modes: `plugins.MODES` and `plugins.open_mode` (a name to the hooks `Engine(mode=)` takes), its entry point group `goethe_engine.modes`, the hook object `Mode`, the rl mode `goethe_engine.modes.rl`
   (`serve --mode rl`, `rl check`, `/v1/rl/weights`), and the engine members only a mode uses: `Engine.update_weights`, `Engine.policy`.
 - Parallelism: `plugins.Mesh`, `plugins.open_replicas`, tensor and expert parallel ranks `goethe_engine.backends.mesh`, data parallel
   `goethe_engine.backends.replicas`.

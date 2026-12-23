@@ -81,7 +81,7 @@ assert R.__file__.startswith(sys.argv[1]), R.__file__   # the worktree's core, u
 assert "dummy" in R.PLATFORMS and "dummy" in sorted(R.PLATFORMS) and "echo" in sorted(R.MODES)
 be = R.open_backend("none.gcpack", None, platform="dummy", model_type="decoder")
 assert type(be).__module__ == "goethe_dummy"
-e = Engine(be, Config(max_model_len=24, spec_k=2), drafter=R.DRAFTERS["dummy-draft"](k=2), mode="echo")
+e = Engine(be, Config(max_model_len=24, spec_k=2), drafter=R.DRAFTERS["dummy-draft"](k=2), mode=R.open_mode("echo"))
 e.add_request("a", [3, 4], SamplingParams(max_tokens=5))
 out = []
 while e.has_work():
@@ -140,9 +140,9 @@ def test_no_platform_stub_and_an_unknown_name_is_refused_typed():
 
 
 def test_the_reference_drafters_are_a_core_plugin_module():
-    from goethe_engine.core.drafters import NgramDrafter, TreeDrafter
+    from goethe_engine.models.drafters import NgramDrafter, TreeDrafter
     assert isinstance(R.DRAFTERS["ngram"](), NgramDrafter) and R.DRAFTERS["tree"] is not None
-    assert TreeDrafter.__module__ == "goethe_engine.core.drafters"
+    assert TreeDrafter.__module__ == "goethe_engine.models.drafters"
     assert not os.path.exists(os.path.join(ROOT, "tests", "hostdraft.py"))
 
 

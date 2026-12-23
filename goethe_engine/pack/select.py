@@ -2,6 +2,7 @@
 import os, re, stat, subprocess
 
 from ..core import numerics as NK
+from ..core.spec import POLICIES
 from . import structure
 from . import fit as PF
 from . import manifest as PM
@@ -237,7 +238,7 @@ def spec_pairs(m, *, sku=None, dev=None, contract=None, ctx=None, want=None):
         sku = select(m, dev=dev, contract=contract, verify=True, want=ok)["sku"]
     by = {b["id"]: b for b in m["buckets"]}
     pairs = [(by[s["target"]], by[s["drafter"]], s["policy"], s.get("name") or s["policy"].get("kind")) for s in m.get("spec", [])
-             if s["policy"].get("kind") in PM.POLICIES and not usable(m, by[s["target"]]) and not usable(m, by[s["drafter"]])
+             if s["policy"].get("kind") in POLICIES and not usable(m, by[s["target"]]) and not usable(m, by[s["drafter"]])
              and "encode" not in (PM.axes(by[s["target"]])[1], PM.axes(by[s["drafter"]])[1])
              and (rev(by[s["target"]]) == rev(by[s["drafter"]]) or by[s["target"]]["contract"] != by[s["drafter"]]["contract"])
              and (sku is None or by[s["target"]]["sku"] == sku) and (contract is None or by[s["target"]]["contract"] == contract)

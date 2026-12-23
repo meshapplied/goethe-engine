@@ -3,6 +3,7 @@ import hashlib, json, re
 
 from .. import __version__
 from ..core.errors import Refused
+from ..core.spec import POLICIES
 from . import select as PS
 
 
@@ -25,8 +26,6 @@ XZ_MEM = 64 << 20                   # bytes: xz decoder memory limit
 MAX_JSON = 16 << 20                 # bytes: larger manifests are refused before parsing
 ROLES = ("target", "drafter")
 ACCEPT = ("exact", "rejection")      # buckets[].spec_caps.accept[] / default_accept: exact (seed match) or rejection (tolerance only)
-POLICIES = {"ar": ("K",), "walk": ("gate", "succ", "pred", "feats"),   # speculative round kinds and their fields
-            "mtp": ("K", "feats", "tap", "own", "w_in", "w_own")}
 HEX = re.compile(r"^[0-9a-f]{64}$")
 OVERLAY_SCHEMA = "gc-pack-overlay"
 OVERLAY_DOMAIN = b"gc-overlay-3\n"     # signed digest of an overlay = sha256(OVERLAY_DOMAIN + overlay manifest bytes)

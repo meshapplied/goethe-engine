@@ -3,7 +3,7 @@ import torch
 
 from goethe_engine import Config, Engine, SamplingParams as P
 from goethe_engine.backends.ref import DraftLM, RefModel, TorchBackend
-from goethe_engine.core.drafters import NgramDrafter, TreeDrafter
+from goethe_engine.models.drafters import NgramDrafter, TreeDrafter
 from conftest import run, toks
 
 DEV = [pytest.param("cpu"), pytest.param("cuda", marks=[pytest.mark.gpu, pytest.mark.skipif(

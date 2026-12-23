@@ -284,7 +284,7 @@ a check fails.
     goethe-engine pack check model.gcpack --weights ./model ./model/mtp.safetensors --cells
 ### rl mode
 
-`serve --mode rl` (`Engine(backend, cfg, mode="rl")`, `api.open(..., mode="rl")`) runs the engine as an RL rollout server: the log-probability a rollout reports for a token is the one a trainer
+`serve --mode rl` (`Engine(backend, cfg, mode=plugins.open_mode("rl"))`, `api.open(..., mode="rl")`) runs the engine as an RL rollout server: the log-probability a rollout reports for a token is the one a trainer
 computes for it. It is the engine's own primitives, switched on together; off, the engine reads none of it.
 
 - Refused at open, typed (`refused`), unless the bucket's tier is `invariant` or `reference` (`--numerics invariant`), and with a prefix cache unless the consistency check below passes on it

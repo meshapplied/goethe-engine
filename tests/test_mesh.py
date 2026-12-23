@@ -320,7 +320,7 @@ def test_a_weight_update_reaches_every_rank():
     from goethe_engine.backends.ref import RefModel, TorchBackend
     new = {k: t.clone() for k, t in RefModel(seed=1).state().items()}
     mb = MeshBackend([TorchBackend(RefModel(seed=0), 64, 4) for _ in range(2)], consensus=True)
-    e = Engine(mb, Config(max_model_len=64), mode="rl")
+    e = Engine(mb, Config(max_model_len=64), mode=R.open_mode("rl"))
     bad = e.update_weights({"emb": new["emb"]})   # refused by every rank before any copied: the group lives on
     e.step()
     from goethe_engine.core.errors import Refused

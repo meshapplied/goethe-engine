@@ -3,7 +3,6 @@ algorithms are the pack's round kinds, and no test-only drafter is left in the p
 import os
 import re
 
-from goethe_engine.pack import manifest as PM
 from goethe_engine import Engine, plugins as registry
 from goethe_engine.core import errors, spec
 from goethe_engine.backends import ref
@@ -16,7 +15,7 @@ def test_spec_algorithms_are_the_pack_s_round_kinds():
     assert not hasattr(spec, "ALGOS")
     e = Engine(TorchBackend(RefModel(), 16, 4))
     algos = e.spec_algorithms()
-    assert set(algos) == set(PM.POLICIES) and "mtp" in algos and all("device round" in r for r in algos.values())
+    assert set(algos) == set(spec.POLICIES) and "mtp" in algos and all("device round" in r for r in algos.values())
 
 
 def test_no_test_only_drafter_in_the_package():

@@ -13,12 +13,12 @@ def test_a_backend_tier_is_its_bucket_s_contract_and_a_packless_one_is_reference
 
 import pytest
 
-from goethe_engine import Config, Engine, SamplingParams as SP
+from goethe_engine import Config, Engine, SamplingParams as SP, plugins as registry
 from goethe_engine.backends.ref import RefModel, TorchBackend
 
 
 def ref_engine(be=TorchBackend, seed=0, mode=None, **kw):
-    return Engine(be(RefModel(seed=seed), 64, 4), Config(max_model_len=64, **kw), mode=mode)
+    return Engine(be(RefModel(seed=seed), 64, 4), Config(max_model_len=64, **kw), mode=None if mode is None else registry.open_mode(mode))
 
 
 def run(e, rid, prompt, **sp):
@@ -67,7 +67,7 @@ class Tier(TorchBackend):
 
 
 def tier_engine(det):
-    return Engine(Tier(RefModel(), 64, 4, det=det), Config(max_model_len=64), mode="rl")
+    return Engine(Tier(RefModel(), 64, 4, det=det), Config(max_model_len=64), mode=registry.open_mode("rl"))
 
 
 def test_rl_mode_returns_every_sampled_token_s_logprob_and_names_the_policy_on_the_answer():
@@ -88,6 +88,8 @@ def test_rl_mode_accepts_drafts_exactly_and_refuses_what_it_cannot_reproduce():
     assert e.live["x"][0].params.accept == "exact"
     with pytest.raises(InvalidParameter):
         ref_engine(mode="nope")
+    with pytest.raises(TypeError, match="open_mode"):   # the core takes the hooks; plugins resolve a name
+        Engine(TorchBackend(RefModel(), 64, 4), Config(max_model_len=64), mode="rl")
 
 
 @pytest.mark.parametrize("det,ok", [("tolerance", False), ("batch_invariant", True), ("exact", True)])
@@ -168,7 +170,7 @@ def test_non_finite_weights_are_no_policy_refused_typed_at_update_and_at_open():
     m.layers[1]["dn"][3, 5] = float("nan")
     for cache in (True, False):   # the open's own weights, whatever the prefix cache asks the open to check
         with pytest.raises(Refused, match="not finite"):
-            Engine(TorchBackend(m, 64, 4), Config(max_model_len=64, prefix_cache=cache), mode="rl")
+            Engine(TorchBackend(m, 64, 4), Config(max_model_len=64, prefix_cache=cache), mode=registry.open_mode("rl"))
 
 
 def test_a_weight_update_needs_the_mode_and_a_backend_that_has_one():
@@ -320,9 +322,9 @@ def test_http_without_the_mode_has_no_weight_route_and_no_unasked_logprobs():
 def test_rl_mode_with_a_host_drafter_keeps_every_logprob_and_exact_acceptance():
     """Speculation in rl mode: drafts verified by tree rows, accepted exactly; the check passes bit for bit and the drafter did work."""
     from goethe_engine.backends.ref import DraftLM
-    from goethe_engine.core.drafters import TreeDrafter
+    from goethe_engine.models.drafters import TreeDrafter
     m = RefModel()
-    e = Engine(TorchBackend(m, 64, 4), Config(max_model_len=64, spec_k=4, prefix_cache=False), drafter=TreeDrafter(DraftLM(m), "chain"), mode="rl")
+    e = Engine(TorchBackend(m, 64, 4), Config(max_model_len=64, spec_k=4, prefix_cache=False), drafter=TreeDrafter(DraftLM(m), "chain"), mode=registry.open_mode("rl"))
     r = rl.check(e, tokens=8)
     assert r["ok"] and not any(r["max_abs"].values()), r
     e.add_request("x", [1, 2, 3, 4], SP(max_tokens=8, temperature=1.0, seed=5))
@@ -384,7 +386,7 @@ def test_http_a_score_with_n_two_answers_400_at_once(rl_srv):
 def test_rl_mode_open_turns_off_a_prefix_cache_its_check_never_hit():
     """critic 1.3: block_size 64 = max_model_len, so no prompt of the check shares a block; the check passed with cached_tokens 0 and the
     cache stayed on, unproved."""
-    e = Engine(TorchBackend(RefModel(seed=0), 16, 64), Config(max_model_len=64), mode="rl")
+    e = Engine(TorchBackend(RefModel(seed=0), 16, 64), Config(max_model_len=64), mode=registry.open_mode("rl"))
     assert e.kv.cache is None and e.kv.snaps is None and e.cfg.prefix_cache is False
     assert ref_engine(mode="rl").kv.cache is not None   # where the check hit, the cache stays
 

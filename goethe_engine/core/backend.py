@@ -47,7 +47,7 @@ class Caps:
     taps: dict = field(default_factory=dict)  # target features exported per row {name: width}
     recurrent: str | None = None  # None | "chain" (rolls back along a chain) | "tree" (state per node) | "step" (advances every step, no rollback)
     logits: bool = True  # host logits for sampled rows
-    round: str | None = None  # device policy of a backend that drafts and verifies on its own (pack.POLICIES kind)
+    round: str | None = None  # device policy of a backend that drafts and verifies on its own (spec.POLICIES kind)
     drafters: tuple | None = None  # drafter kinds a pack carries (None: drafters are host objects)
     state_restore: bool = False  # a pair handle restores its snapshot pages (spec_caps.state_restore), so its prefix cache is on
     round_step: bool = False  # a chained round samples at step_idx + (device position - pos) + row (spec_caps.round_step)
