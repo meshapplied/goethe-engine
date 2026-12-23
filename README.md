@@ -319,7 +319,7 @@ computes for it. It is the engine's own primitives, switched on together; off, t
 
 ## Docs
 
-- `goethe_engine/pack/schema/`: the pack manifest schema, request parameters and error codes
+- `goethe_engine/pack/schema/`: the pack manifest schema; `goethe_engine/core/schema/`: the request parameters and error codes
 - `abi/gc.h`: the C interface a pack's runtime implements
 - `goethe_engine.pack.verify.write`: the one way to make a pack: it validates the manifest, takes exactly the blobs its buckets name, pins their sizes and frames pack 3 or 4 (sign with `verify.sign_pack`)
 - `SPEC.md`: how speculative decoding works

@@ -13,7 +13,7 @@ import sys
 
 from goethe_engine.backends.gc import abi as GA
 from goethe_engine.pack import manifest as PM
-from goethe_engine.core import backend, engine, errors, numerics as numerics_kw, params, sampling, scheduler, spec
+from goethe_engine.core import backend, engine, errors, numerics as numerics_kw, sampling, scheduler, spec
 from goethe_engine.models import embed, media
 from goethe_engine import plugins
 from goethe_engine.modes import rl
@@ -107,7 +107,7 @@ def python_surface():
 
 def current(tmp):
     abi, consts = c_layout(tmp)
-    with open(os.path.join(params.SPEC, "manifest.schema.json")) as f:
+    with open(os.path.join(os.path.dirname(PM.__file__), "schema", "manifest.schema.json")) as f:
         return {"abi": abi, "constants": consts, "manifest": schema_types(json.load(f)), "python": python_surface()}
 
 

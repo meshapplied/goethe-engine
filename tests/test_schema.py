@@ -12,18 +12,18 @@ from test_pack import minor_fields
 from test_pack4 import v4
 from toypack import toy_pack
 
-SPEC = params.SPEC
-SCHEMAS = sorted(glob.glob(os.path.join(SPEC, "**", "*.schema.json"), recursive=True))
-MANIFEST = json.load(open(os.path.join(SPEC, "manifest.schema.json")))
+SPECS = (params.SPEC, os.path.join(os.path.dirname(PV.__file__), "schema"))   # core's (parameters, errors) and the pack's (manifest)
+SCHEMAS = sorted(f for d in SPECS for f in glob.glob(os.path.join(d, "**", "*.schema.json"), recursive=True))
+MANIFEST = json.load(open(os.path.join(SPECS[1], "manifest.schema.json")))
 
 
-@pytest.mark.parametrize("f", SCHEMAS, ids=lambda f: os.path.relpath(f, SPEC))
+@pytest.mark.parametrize("f", SCHEMAS, ids=lambda f: os.path.relpath(f, os.path.dirname(PV.__file__)))
 def test_schema_file_is_a_valid_json_schema(f):
     jsonschema.Draft202012Validator.check_schema(json.load(open(f)))
 
 
 def test_spec_json_files_parse():
-    for f in glob.glob(os.path.join(SPEC, "**", "*.json"), recursive=True):
+    for f in (f for d in SPECS for f in glob.glob(os.path.join(d, "**", "*.json"), recursive=True)):
         json.load(open(f))
 
 

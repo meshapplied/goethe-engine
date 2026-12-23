@@ -256,7 +256,7 @@ def test_parameter_refusals_have_one_shape(srv):
     """Every parameter refusal: HTTP 400 {"error": {type invalid_request_error, code (spec/errors.json), param, message}}."""
     import json as J
     import os as O
-    codes = J.load(open(O.path.join(O.path.dirname(__file__), "..", "goethe_engine", "pack", "schema", "errors.json")))["codes"]
+    codes = J.load(open(O.path.join(O.path.dirname(__file__), "..", "goethe_engine", "core", "schema", "errors.json")))["codes"]
     for body, code, param in ((dict(top_p=2.0), "invalid_parameter", "top_p"), (dict(logprobs=True), "invalid_parameter", "logprobs"),
                               (dict(echo=True), "unsupported_parameter", "echo"), (dict(top_logprobs=2), "unsupported_parameter", "top_logprobs"), (dict(stop=[""]), "invalid_parameter", "stop"),
                               (dict(foo_bar=1), "unsupported_parameter", "foo_bar")):

@@ -26,7 +26,7 @@ RNG and salts (`sampling.uniform`, `spec.SALT_ACC`, `spec.SALT_RES`), the host d
 Numerics (`goethe_engine.core.numerics`, the rest of it internal): the tiers `numerics.ORDER` (weakest to strictest; a stricter bucket may serve a weaker request) and the keywords
 `numerics.KEYWORDS`.
 
-Errors (`goethe_engine.core.errors`, `pack/schema/errors.json`): `EngineError`, `Refused`, `OutOfMemory`, `DeviceFault`, `RequestFault`,
+Errors (`goethe_engine.core.errors`, `core/schema/errors.json`): `EngineError`, `Refused`, `OutOfMemory`, `DeviceFault`, `RequestFault`,
 `UnsupportedParameter`, `InvalidParameter`, each with its code.
 
 Plugin discovery (`goethe_engine.plugins`): the tables (a `Table`) `plugins.PLATFORMS` (a `Platform`), `plugins.MODEL_TYPES` and
@@ -37,7 +37,7 @@ Conformance: `goethe_engine.conformance` (`conformance.check(factory)`, `python 
 
 Data a pack carries: `abi/gc.h` and `abi/gcm.h` 1.x (append-only, size-prefixed structs), the manifest schema
 (`goethe_engine/pack/schema/manifest.schema.json`, checked by `goethe_engine.pack.manifest`, read and written by `goethe_engine.pack.verify`), the
-request parameter schemas (`goethe_engine.core.params`), the pack signature (`goethe_engine.pack.sign`) and the signed index
+request parameter schemas (`goethe_engine.core.params`, `goethe_engine/core/schema/params/`), the pack signature (`goethe_engine.pack.sign`) and the signed index
 (`goethe_engine.pack.index`). The command line
 (`goethe_engine.cli`, `goethe_engine.pack.cli`, `goethe_engine.serve.cli`, the README's CLI reference: commands, flags, exit codes) and the HTTP
 API `goethe_engine.serve` serves (`goethe_engine.serve.handler`, `goethe_engine.serve.openai`, `goethe_engine.serve.anthropic`,

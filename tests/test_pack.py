@@ -835,7 +835,7 @@ def test_manifest_schema_describes_the_packs_the_loader_reads(tmp_path, key, moc
     import json as J
     import os as O
     from goethe_engine.core import params
-    sch = J.load(open(O.path.join(params.SPEC, "manifest.schema.json")))
+    sch = J.load(open(O.path.join(O.path.dirname(PM.__file__), "schema", "manifest.schema.json")))
     for spec in (False, True):
         pack, _, _ = toy_pack(str(tmp_path / str(spec)), key, mocklib, spec=spec)
         m = PV.verify(pack, trusted=(key.kid,))

@@ -7,7 +7,6 @@ import re
 import pytest
 
 from goethe_engine import cli
-from goethe_engine.core import params
 from goethe_engine.backends.gc.backend import GcBackend
 from toypack import toy_pack
 
@@ -24,7 +23,7 @@ def strings():
         for n in ast.walk(ast.parse(open(f, encoding="utf-8").read())):
             if isinstance(n, ast.Constant) and isinstance(n.value, str):
                 yield os.path.relpath(f, PKG), n.value
-    for f in sorted(glob.glob(os.path.join(params.SPEC, "**", "*.json"), recursive=True)):
+    for f in sorted(glob.glob(os.path.join(PKG, "**", "*.json"), recursive=True)):
         yield os.path.relpath(f, PKG), open(f, encoding="utf-8").read()
 
 

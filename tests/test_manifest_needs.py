@@ -7,7 +7,7 @@ from goethe_engine.pack import manifest as PM, verify as PV
 from goethe_engine.core import params
 from toypack import toy_pack
 
-SCHEMA = json.load(open(os.path.join(params.SPEC, "manifest.schema.json")))
+SCHEMA = json.load(open(os.path.join(os.path.dirname(PM.__file__), "schema", "manifest.schema.json")))
 
 
 def manifest(tmp_path, key, mocklib, needs):

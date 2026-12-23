@@ -1,4 +1,4 @@
-"""The engine's error taxonomy (spec/errors.json): every refusal a caller sees carries one code. Stdlib only."""
+"""The engine's error taxonomy (core/schema/errors.json): every refusal a caller sees carries one code. Stdlib only."""
 
 
 class EngineError(Exception):
