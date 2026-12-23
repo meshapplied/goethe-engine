@@ -494,3 +494,31 @@ def test_http_weights_come_only_from_the_configured_directory(rl_srv, wdir, tmp_
     finally:
         httpd.shutdown()
         s2.stop = True
+
+
+def test_an_abort_removes_its_own_add_queued_behind_a_weight_update():
+    """critic-3 1.1 (repro e1): a request added and aborted behind the barrier never runs: it emits nothing, holds no block, and the update
+    and the next request after it complete."""
+    e = ref_engine(mode="rl")
+    e.add_request("a", [1, 2, 3], SP(max_tokens=6, temperature=1.0, seed=1))
+    e.step()
+    job = e.update_weights(weights(0))
+    e.add_request("b", [4, 5, 6], SP(max_tokens=30, temperature=1.0, seed=2, ignore_eos=True))
+    e.abort("b")   # the client went away while the update waits
+    outs = []
+    for _ in range(500):
+        if not e.has_work():
+            break
+        outs += e.step()
+    b = [o for o in outs if o.rid == "b"]
+    assert sum(len(o.token_ids) for o in b) == 0 and [o.finish_reason for o in b if o.finished] == ["abort"]
+    assert job.result(0)["version"] == 1 and not e.has_work() and len(e.kv.pool.free) == e.backend.geometry.num_blocks
+    e.check()
+    job2 = e.update_weights(weights(0))
+    e.add_request("c", [7, 8, 9], SP(max_tokens=2, temperature=1.0, seed=3))
+    got = []
+    for _ in range(500):
+        if not e.has_work():
+            break
+        got += e.step()
+    assert job2.result(0)["version"] == 2 and [o.finish_reason for o in got if o.rid == "c" and o.finished] == ["length"]

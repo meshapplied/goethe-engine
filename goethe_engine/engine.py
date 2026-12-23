@@ -213,7 +213,8 @@ class Engine:
         while self.inbox:
             op, x = self.inbox.popleft()
             if op == "add":
-                self.sched.add(x)
+                if not x.finished:   # aborted while queued (behind an update's barrier): its add is void
+                    self.sched.add(x)
             elif op == "idle":   # a barrier: x(engine) runs once nothing is in flight or waiting; what was queued after it waits for it
                 if self._inflight or self.sched.running or self.sched.waiting:
                     for o, rid in list(self.inbox):   # an abort is not work: it stops what is live now, not after the barrier
