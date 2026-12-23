@@ -108,25 +108,9 @@ class MeshBackend:
                 raise self.dead
         return outs[0]
 
-    # every mutator fans out to all ranks (the engine calls the optional ones only where caps, rank 0's, say the ranks have them)
-    def copy_blocks(self, pairs):
-        self._all("copy_blocks", pairs)
-
     def release(self, sid):
         if self.dead is None:   # a dead mesh holds nothing the engine can still free
             self._all("release", sid)
-
-    def commit(self, sid, base, path):
-        self._all("commit", sid, base, path)
-
-    def save_state(self, sid, snap):
-        self._all("save_state", sid, snap)
-
-    def restore_state(self, snap, sid):
-        self._all("restore_state", snap, sid)
-
-    def warm_buckets(self, max_cols=None, dummy_block=0):
-        self._all("warm_buckets", max_cols, dummy_block=dummy_block)
 
     def update_weights(self, weights):
         """Every rank swaps (each verifies before it copies); rank 0's sha256. Refused by every rank: nothing changed; by some: the ranks
@@ -143,5 +127,8 @@ class MeshBackend:
                 p.shutdown()
 
 
+# every mutator fans out to all ranks (the engine calls the optional ones only where caps, rank 0's, checked at open, say the ranks have them)
+for _n in ("copy_blocks", "commit", "save_state", "restore_state", "warm_buckets"):
+    setattr(MeshBackend, _n, lambda self, *a, _n=_n, **k: self._all(_n, *a, **k))
 for _n in MeshBackend.READ:
     setattr(MeshBackend, _n, property(lambda self, _n=_n: getattr(self.ranks[0], _n)))

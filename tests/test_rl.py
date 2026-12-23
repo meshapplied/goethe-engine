@@ -73,6 +73,7 @@ class Tier(TorchBackend):
     def __init__(self, *a, det="batch_invariant", **k):
         super().__init__(*a, **k)
         self.caps = replace(self.caps, device_params=frozenset(("logprobs", "min_p")), numerics=dict(determinism=det))
+        self.logprobs_out = {}
 
 
 def tier_engine(det):

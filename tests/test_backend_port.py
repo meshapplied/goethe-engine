@@ -33,6 +33,19 @@ def test_caps_that_promise_a_method_group_the_backend_lacks_fail_at_open():
         Engine(NoCommit(), Config())
 
 
+@pytest.mark.parametrize("caps,proto", [(Caps(graph_buckets=(1, 2)), "WarmBuckets"), (Caps(update_weights=True), "UpdateWeights"),
+                                        (Caps(device_params=frozenset({"logprobs"})), "LogprobsOut")])
+def test_every_method_backed_cap_fails_at_open_where_the_backend_lacks_it(caps, proto):
+    """critic-4 e4 a: these opened fine and failed in service (warm, a weight update, a logprobs row)."""
+    be = FakeBackend()
+    be.caps = caps
+    with pytest.raises(TypeError, match=proto):
+        Engine(be, Config(max_num_seqs=2))
+    from goethe_engine.models.seq2seq import _Encoded
+    with pytest.raises(TypeError, match=proto):   # a wrapper that names every optional method checks the backend it wraps
+        _Encoded(be, None)
+
+
 def test_work_binds_every_field_past_want_by_name():
     assert Work(1, [2], 0, [0], 1, greedy=True).greedy
     with pytest.raises(TypeError):

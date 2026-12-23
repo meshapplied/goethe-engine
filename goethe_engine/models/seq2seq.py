@@ -18,6 +18,7 @@ from .embed import Layout12
 from ..backends.gc.backend import GcBackend
 from ..backends.gc.abi import Layout
 from ..core.scheduler import Config
+from ..core.spec import caps_of
 
 L_SEQ2SEQ = 1 << 5
 
@@ -51,6 +52,7 @@ class _Encoded:
     """The backend as the Engine sees it: a sequence reaching its first step (or its first after a preemption) is encoded first."""
 
     def __init__(self, be, frames_of):
+        caps_of(be)   # the class names every optional method: the inner backend must have those its caps promise
         self._be, self._frames_of, self._done = be, frames_of, set()
 
     def __getattr__(self, k):
@@ -80,21 +82,10 @@ class _Encoded:
         self._done.discard(sid)
         self._be.release(sid)
 
-    # the rest of the Backend port, named (its optional Protocols are checked on the class, never through __getattr__)
-    def step_wait(self, handle):
-        return self._be.step_wait(handle)
 
-    def copy_blocks(self, pairs):
-        self._be.copy_blocks(pairs)
-
-    def commit(self, sid, base, path):
-        self._be.commit(sid, base, path)
-
-    def save_state(self, sid, snap):
-        self._be.save_state(sid, snap)
-
-    def restore_state(self, snap, sid):
-        self._be.restore_state(snap, sid)
+for _n in ("step_wait", "copy_blocks", "commit", "save_state", "restore_state", "warm_buckets", "update_weights"):
+    setattr(_Encoded, _n, lambda self, *a, _n=_n, **k: getattr(self._be, _n)(*a, **k))   # named on the class: Protocols are checked there
+_Encoded.logprobs_out = property(lambda self: self._be.logprobs_out)
 
 
 class Seq2SeqRunner(Engine):

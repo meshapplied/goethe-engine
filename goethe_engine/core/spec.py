@@ -16,7 +16,7 @@ from typing import Protocol
 
 import numpy as np
 
-from .backend import AsyncStep, Caps, Snapshots, Verify
+from .backend import AsyncStep, Caps, LogprobsOut, Snapshots, UpdateWeights, Verify, WarmBuckets
 from .sampling import draw, host, mix, uniform
 
 POLICIES = {"ar": ("K",), "walk": ("gate", "succ", "pred", "feats"),   # device round kinds a pack's spec policy names, and their fields
@@ -127,7 +127,8 @@ def mss(p, kids, seed, i):
 
 def caps_of(backend):
     """The backend's Caps (backend.Caps; none set: the defaults), a device round's verify width filled in. The one place the engine reads
-    an optional backend name; TypeError when the caps are no Caps or promise a Protocol (AsyncStep, Snapshots, Verify) it lacks."""
+    an optional backend name; TypeError when the caps are no Caps or promise a Protocol (AsyncStep, Snapshots, Verify, WarmBuckets,
+    UpdateWeights, LogprobsOut) it lacks."""
     c = getattr(backend, "caps", None)
     c = Caps() if c is None else c
     if not isinstance(c, Caps):
@@ -135,7 +136,8 @@ def caps_of(backend):
     if c.spec_width:
         c = replace(c, round=c.round or "walk", verify=c.spec_width, logits=False)
     for on, proto, name in ((c.async_step, AsyncStep, "async_step"), (c.bounded and c.state_pages, Snapshots, "bounded with state_pages"),
-                            (c.commit, Verify, "commit")):
+                            (c.commit, Verify, "commit"), (c.graph_buckets, WarmBuckets, "graph_buckets"),
+                            (c.update_weights, UpdateWeights, "update_weights"), ("logprobs" in c.device_params, LogprobsOut, "device_params logprobs")):
         if on and not isinstance(backend, proto):
             raise TypeError(f"backend caps {name}: the backend does not implement {proto.__name__}")
     return c

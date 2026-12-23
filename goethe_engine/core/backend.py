@@ -71,10 +71,10 @@ class Caps:
     # device sampling and steps
     device_sample: bool = False  # Work.sample: the device samples or masks
     device_bitmask: bool = False  # Work.bitmask on one wanted row
-    device_params: frozenset = frozenset()  # host parameters a token row applies on the device (gc.h 1.5 Work.edits); "logprobs": logprobs_out
+    device_params: frozenset = frozenset()  # host parameters a token row applies on the device (gc.h 1.5 Work.edits); "logprobs": LogprobsOut
     async_step: bool = False  # implements AsyncStep
-    graph_buckets: tuple = ()  # step widths the device captures graphs for: the backend has warm_buckets(max_cols, dummy_block=)
-    update_weights: bool = False  # update_weights(weights) -> sha256 hex (rl mode, rl.py)
+    graph_buckets: tuple = ()  # step widths the device captures graphs for: WarmBuckets
+    update_weights: bool = False  # UpdateWeights (rl mode)
     numerics: dict | None = None  # {contract, bodies, desc, determinism} of the bucket that runs (manifest.numerics_of); none: tier tolerance
 
 
@@ -90,9 +90,7 @@ class Backend(Protocol):
         each wanted row), or for a spec item 1 .. spec_width tokens (a round: the engine takes them as accepted drafts).
         If any item has feats: returns (rows, feats), feats [sum(len(tokens) of feats items), sum(tap widths)].
         A failure: errors.RequestFault(sids) when it is those sequences' own and nothing ran (they fail, the rest run again), DeviceFault
-        when the handle is not trusted again (the engine stops), anything else fails the step's sequences. A token -1: that item has none.
-        With caps.device_params holding "logprobs", logprobs_out[sid] is (log-probability, top [(token, log-probability)]) of each
-        Work.edits row of the last step."""
+        when the handle is not trusted again (the engine stops), anything else fails the step's sequences. A token -1: that item has none."""
 
     def copy_blocks(self, pairs: list) -> None:
         """KV rows of block src into block dst, for each (src, dst)."""
@@ -124,3 +122,19 @@ class Verify(Protocol):   # caps.commit
     def commit(self, sid: int, base: int, path: list) -> None:
         """After a verify, rows base + path[j] become rows base + j and the recurrent state is the one after token path[-1] (path[0] = 0;
         called for every item that carried drafts)."""
+
+
+
+@runtime_checkable
+class WarmBuckets(Protocol):   # caps.graph_buckets: capture the step graphs of those widths up to max_cols, writing only KV block dummy_block
+    def warm_buckets(self, max_cols=None, dummy_block=0) -> None: ...
+
+
+@runtime_checkable
+class UpdateWeights(Protocol):   # caps.update_weights: verify, then swap in place (rl.py); the new sha256 hex; a refusal keeps the old weights
+    def update_weights(self, weights) -> str: ...
+
+
+@runtime_checkable
+class LogprobsOut(Protocol):   # "logprobs" in caps.device_params
+    logprobs_out: dict   # sid -> (log-probability, top [(token, log-probability)]) of each Work.edits row of the last step
