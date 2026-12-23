@@ -9,6 +9,7 @@ import threading
 from dataclasses import replace
 
 from . import numerics_kw as NK
+from .engine import Mode
 from .sampling import SamplingParams
 from .errors import DeviceFault, EngineError, InvalidParameter, Refused, UnsupportedParameter
 
@@ -88,43 +89,58 @@ def check(e, only=None, requests=4, tokens=6, tol=0.0):
     return dict(ok=all(g <= tol for g in gaps.values()), tol=tol, max_abs=gaps, cached_tokens=sum(a[3] for a in alone.values()))
 
 
-def enter(e):
-    """Put engine e (idle, built) in rl mode: refuse a backend below the invariant tier, pin what else breaks a row's independence, and keep
-    a prefix cache only where the check hit it and changed nothing (a check that hit nothing proved nothing: the cache goes off)."""
-    t = NK.tier(e.backend)
-    if NK.ORDER.index(t) < NK.ORDER.index("invariant"):
-        raise Refused(f"rl mode needs numerics tier invariant or reference: this backend's is {t} (serve --numerics invariant)")
-    e._dev_params -= {"logprobs"}   # one host function scores both phases: a device's float32 log-softmax is not the prefill scorer's float64
-    m, step_s = dict(e.m), e.step_s
-    lp = drive(e, [("rl", [1, 2, 3], SamplingParams(max_tokens=0, prompt_logprobs=0))])["rl"][2][1:]
-    e.m.update(m)
-    e.step_s = step_s
-    e.kv.flush()
-    if not all(map(math.isfinite, lp)):   # a NaN or inf weight reaches every row it touches: no policy, whatever backend holds it
-        raise Refused(f"rl mode: this model's log-probabilities are not finite ({lp}): its weights are no policy")
-    e.admit = admit
-    e.policy = dict(version=0, sha256=None)   # sha256 None until a weight update: the open's own weights are the pack's
-    if e.cfg.prefix_cache:   # allowed only where a cache hit is proved to change nothing
+class RL(Mode):
+    """The rl mode's hooks (registry.MODES["rl"])."""
+    host_params = frozenset({"logprobs"})   # one host function scores both phases: a device's float32 log-softmax is not the prefill scorer's float64
+
+    def __init__(self):
+        self.policy = None
+
+    def open(self, e):
+        """Refuse a backend below the invariant tier and a model whose logprobs are not finite; keep the prefix cache only where the check hit
+        it and changed nothing (a check that hit nothing proved nothing: the cache goes off)."""
+        t = NK.tier(e.backend)
+        if NK.ORDER.index(t) < NK.ORDER.index("invariant"):
+            raise Refused(f"rl mode needs numerics tier invariant or reference: this backend's is {t} (serve --numerics invariant)")
+        m, step_s = dict(e.m), e.step_s
+        lp = drive(e, [("rl", [1, 2, 3], SamplingParams(max_tokens=0, prompt_logprobs=0))])["rl"][2][1:]
+        e.m.update(m)
+        e.step_s = step_s
+        e.kv.flush()
+        if not all(map(math.isfinite, lp)):   # a NaN or inf weight reaches every row it touches: no policy, whatever backend holds it
+            raise Refused(f"rl mode: this model's log-probabilities are not finite ({lp}): its weights are no policy")
+        self.policy = dict(version=0, sha256=None)   # sha256 None until a weight update: the open's own weights are the pack's
+        if not e.cfg.prefix_cache:   # allowed only where a cache hit is proved to change nothing
+            return True
         r = check(e, only=("phase",))
         e.kv.flush()
         if not r["ok"]:
             raise Refused(f"rl mode: this backend's prefix cache changes logprobs (max {r['max_abs']['phase']:g}): open with prefix_cache=False")
-        if not r["cached_tokens"]:
-            e.kv.cache = e.kv.snaps = None
-            e.cfg = replace(e.cfg, prefix_cache=False)
+        return bool(r["cached_tokens"])
+
+    def admit(self, p):
+        return admit(p)
+
+    def stats(self):
+        return {"policy": self.policy} if self.policy else {}
+
+    def update(self, e, weights):
+        if not e.caps.update_weights:
+            raise Refused("this backend cannot update its weights in place")
+        return Update(weights, self)
 
 
 class Update:
     """A weight update queued on an engine (Engine.update_weights); the engine calls it once idle, on its own thread."""
 
-    def __init__(self, weights):
-        self.weights, self.done, self.policy, self.error = weights, threading.Event(), None, None
+    def __init__(self, weights, mode):
+        self.weights, self.mode, self.done, self.policy, self.error = weights, mode, threading.Event(), None, None
 
     def __call__(self, e):
         try:
             sha = e.backend.update_weights(self.weights)   # verifies before it copies: a refusal leaves the old weights
             e.kv.flush()
-            e.policy = self.policy = dict(version=e.policy["version"] + 1, sha256=sha)
+            self.mode.policy = self.policy = dict(version=self.mode.policy["version"] + 1, sha256=sha)
         except DeviceFault as x:
             self.error = x
             raise   # the handle is poisoned: the engine stops, and the waiter sees the fault

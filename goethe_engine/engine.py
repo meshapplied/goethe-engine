@@ -42,6 +42,28 @@ def edits(s):
     return p.min_p, p.repetition_penalty, p.presence_penalty, p.frequency_penalty, ct, p.logit_bias, p.logprobs
 
 
+class Mode:
+    """A mode's hooks: registry.MODES[name]() builds one and Engine(mode=name) calls these, and nothing else of it; off, the engine calls
+    none. A mode composes the engine's public primitives (add_request, step, kv.flush, metrics) and changes the engine only through here."""
+    host_params = frozenset()   # device parameters (caps.device_params) the mode takes back to the host sampler
+
+    def open(self, engine):
+        """Once, on the built idle engine: raise Refused to refuse the open; False turns its prefix cache off."""
+        return True
+
+    def admit(self, params):
+        """The request's SamplingParams as the mode runs it (validated; raise to refuse)."""
+        return params
+
+    def stats(self):
+        """Fields every finished request's stats carry."""
+        return {}
+
+    def update(self, engine, weights):
+        """The job Engine.update_weights queues behind its barrier (a callable run once nothing is in flight; job.result())."""
+        raise Refused("update_weights: this engine's mode does not update weights")
+
+
 class Engine:
     def __init__(self, backend, cfg=None, drafter=None, grammar=None, eos_ids=(), mode=None):
         cfg = cfg or Config()
@@ -105,19 +127,31 @@ class Engine:
         self._discard = {}           # sid -> Sequence deferred release while still in _inflight
         self._why = {}               # sid -> why its own work failed this step (_own); its "error" finish says it
         self._faults = 0             # backend calls in a row that failed naming no request (FAULT_STEPS stops the engine)
-        self.mode, self.policy, self.admit = mode, None, None   # a mode (registry.MODES) sets what it needs; off, they stay None
+        self.mode, self.hooks = mode, None   # the mode's name and its Mode hooks (registry.MODES); off, None
         if mode:
             from .registry import MODES
             if mode not in MODES:
                 raise InvalidParameter(f"mode {mode!r}: one of {', '.join(MODES)}", "mode")
-            MODES[mode](self)
+            hooks = MODES[mode]()
+            if not isinstance(hooks, Mode):
+                raise TypeError(f"mode {mode!r}: registry.MODES builds an engine.Mode, not {type(hooks).__name__}")
+            self.hooks = hooks
+            self._dev_params -= hooks.host_params
+            if not hooks.open(self):
+                self.kv.cache = self.kv.snaps = None
+                self.cfg = replace(self.cfg, prefix_cache=False)
+
+    @property
+    def policy(self):
+        """The weights' version {version, sha256} a mode that versions a policy (rl) reports; None otherwise."""
+        return self.hooks.stats().get("policy") if self.hooks else None
 
     def add_request(self, rid, prompt, params=None):
         """Validate now (ValueError), enqueue for the next step. Safe to call from another thread."""
         params = params or SamplingParams()
         params.validate()
-        if self.admit:
-            params = self.admit(params)
+        if self.hooks:
+            params = self.hooks.admit(params)
         if rid in self.live:
             raise ValueError(f"duplicate request id {rid}")
         if not prompt or not all(0 <= t < self.backend.vocab_size for t in prompt):
@@ -171,12 +205,9 @@ class Engine:
     def update_weights(self, weights):
         """Swap the backend's weights in place between steps (rl mode): returns a job (rl.Update) that runs once the requests already
         queued have finished, while the ones queued later wait; job.result() is the new policy {version, sha256} or the refusal."""
-        if self.policy is None:
+        if self.hooks is None:
             raise Refused("update_weights: this engine does not version a policy (Engine(mode=\"rl\"))")
-        if not self.caps.update_weights:
-            raise Refused("this backend cannot update its weights in place")
-        from .rl import Update
-        job = Update(weights)
+        job = self.hooks.update(self, weights)
         self.inbox.append(("idle", job))
         return job
 
@@ -241,8 +272,8 @@ class Engine:
             o.finished, o.finish_reason, o.error = True, reason, error
             o.stats = dict(prompt_tokens=s.nprompt, completion_tokens=s.nout, cached_tokens=s.hit or 0,
                            computed_prefill_tokens=s.prefilled, preemptions=s.preemptions, seed=s.seed)
-            if self.policy:
-                o.stats["policy"] = self.policy
+            if self.hooks:
+                o.stats.update(self.hooks.stats())
 
     def _finish(self, s, reason, error=None):
         if s.finished:

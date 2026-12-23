@@ -76,7 +76,7 @@ def test_rl_mode_returns_every_sampled_token_s_logprob_and_names_the_policy_on_t
     assert len(g.logprobs) == 4 and all(x < 0 for x, _ in g.logprobs) and g.stats["policy"] == dict(version=0, sha256=None)
     assert run(e, "h", prompt, max_tokens=4, temperature=1.0, seed=1, logprobs=2).logprobs[0][1] != []   # a request's own top n stays
     off = run(ref_engine(), "g", prompt, max_tokens=4)
-    assert off.logprobs is None and "policy" not in off.stats and ref_engine().policy is None and ref_engine().admit is None
+    assert off.logprobs is None and "policy" not in off.stats and ref_engine().policy is None and ref_engine().hooks is None
 
 
 def test_rl_mode_accepts_drafts_exactly_and_refuses_what_it_cannot_reproduce():
@@ -425,7 +425,7 @@ def test_parallel_updates_leave_the_newest_policy_s_receipt_served_and_keep_a_bo
     and every replaced receipt was kept forever."""
     from goethe_engine import serve
     def job(v):
-        j = rl.Update(None)
+        j = rl.Update(None, None)
         j.policy = dict(version=v, sha256=str(v))
         j.done.set()
         return j
@@ -516,3 +516,35 @@ def test_an_abort_removes_its_own_add_queued_behind_a_weight_update():
             break
         got += e.step()
     assert job2.result(0)["version"] == 2 and [o.finish_reason for o in got if o.rid == "c" and o.finished] == ["length"]
+
+
+def test_a_mode_is_a_declared_hook_object_and_writes_no_engine_private(monkeypatch):
+    """critic-3 R11: rl changes the engine only through the Mode hooks; a mode plugin is a Mode subclass the engine calls, nothing more."""
+    import os
+    import re
+    from goethe_engine import registry
+    from goethe_engine.engine import Mode
+    src = open(os.path.join(os.path.dirname(rl.__file__), "rl.py")).read()
+    assert not re.search(r"\be\._", src) and not re.search(r"\be\.(admit|policy|cfg|kv\.cache|kv\.snaps)\s*=", src)
+
+    class Short(Mode):
+        host_params = frozenset({"logprobs"})
+
+        def open(self, engine):
+            return False   # turns the prefix cache off
+
+        def admit(self, p):
+            return replace(p, max_tokens=2)
+
+        def stats(self):
+            return {"short": True}
+    monkeypatch.setitem(registry.MODES, "short", Short)
+    e = ref_engine(mode="short")
+    assert not e.cfg.prefix_cache and e.kv.cache is None and e.policy is None
+    g = run(e, "a", [3, 9, 27], max_tokens=9, temperature=1.0, seed=1)
+    assert len(g.token_ids) == 2 and g.stats["short"]
+    with pytest.raises(Refused):
+        e.update_weights({})
+    monkeypatch.setitem(registry.MODES, "bare", lambda: object())
+    with pytest.raises(TypeError, match="Mode"):
+        ref_engine(mode="bare")

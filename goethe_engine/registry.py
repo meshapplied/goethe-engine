@@ -97,14 +97,14 @@ def _media(backend, cfg):
     return MediaRunner(backend, cfg)
 
 
-def _rl(engine):
-    from .rl import enter
-    enter(engine)
+def _rl():
+    from .rl import RL
+    return RL()
 
 
 PLATFORMS = {"cuda": Platform(_gc_c, P.device, P.device_free, _cuda_available, axes=frozenset({"tp", "ep"}), mesh_id=lambda pack, mesh: unique_id()), "rocm": None, "vulkan": None,
              "metal": Platform(_metal, _metal_device, lambda i: None, _metal_available)}  # None: planned
-MODES = {"rl": _rl}   # Engine(mode=) -> the function that puts a built engine in that mode (rl.py)
+MODES = {"rl": _rl}   # Engine(mode=) -> () -> its engine.Mode hooks (rl.py)
 MODEL_TYPES = {"decoder": _decoder, "encoder-decoder": _seq2seq, "embedding": _embedding, "media": _media}  # model.type -> runner factory (None: planned)
 
 
