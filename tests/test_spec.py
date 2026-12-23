@@ -15,7 +15,8 @@ from goethe_engine import engine as E
 from goethe_engine.ref import DraftLM, EagleHead, MedusaHeads, RefModel, TorchBackend
 from goethe_engine.sampling import dist, sample
 from goethe_engine.drafters import NgramDrafter, TreeDrafter
-from goethe_engine.spec import ALGOS, Tree, caps_of, check, compatible, depths, mss, path
+from goethe_engine.pack import POLICIES
+from goethe_engine.spec import Tree, caps_of, check, compatible, depths, mss, path
 
 MEDUSA = [(0,), (1,), (0, 0), (0, 1), (1, 0), (0, 0, 0), (2,), (0, 0, 1)]
 
@@ -312,8 +313,8 @@ def test_rejection_seeded_outputs_reproduce_across_batches_and_budgets():
 def test_capabilities_decide_and_refuse_with_reasons():
     m = RefModel()
     full = caps_of(TorchBackend(RefModel(layers=3), 8, 2, taps=("l_out-0", "l_out-1", "l_out-2", "result_norm")))
-    ok = compatible(full, 6)
-    assert set(ALGOS) == {"dflash", "ar-device"} and "device round" in ok["dflash"] and "device round" in ok["ar-device"]
+    ok = compatible(full)
+    assert set(ok) == set(POLICIES) and all("device round" in r for r in ok.values())
     ar, tree = dict(tree=False, taps=()), dict(tree=True, taps=("result_norm",))   # a host chain drafter's needs, a host tree drafter's
     assert check(full, ar, 6) is None and check(full, tree, 6) is None
     assert "roll back" in check(replace(full, recurrent="step"), ar, 6)
@@ -323,7 +324,7 @@ def test_capabilities_decide_and_refuse_with_reasons():
     assert "verify width 4" in check(replace(full, verify=4), ar, 6)
     assert "layer taps" in check(replace(full, taps={"result_norm": 32}), dict(taps=("layers", 3)))
     walk = replace(full, round="walk")
-    assert compatible(walk)["dflash"] is None and "no walk drafter" in compatible(replace(walk, drafters=["ar"]))["dflash"]
+    assert compatible(walk)["walk"] is None and "no walk drafter" in compatible(replace(walk, drafters=["ar"]))["walk"]
     with pytest.raises(ValueError, match="tree verify"):
         be = TorchBackend(m, 8, 2)
         be.caps = replace(be.caps, tree=False)
@@ -338,7 +339,7 @@ def test_device_round_backend_refuses_host_drafters_and_rejection():
         Engine(FakeSpec(), Config(max_num_seqs=1, prefix_cache=False, max_model_len=150, spec_k=3),
                drafter=NgramDrafter())
     e = Engine(FakeSpec(), Config(max_num_seqs=1, prefix_cache=False, max_model_len=150))
-    assert e.spec_algorithms()["dflash"] is None and e.spec_algorithms()["ar-device"]
+    assert e.spec_algorithms()["walk"] is None and e.spec_algorithms()["ar"]
     with pytest.raises(ValueError, match="accept .rejection. refused: this pair.s device rounds accept exact"):
         e.add_request("a", [1, 2], P(temperature=1.0, accept="rejection"))   # its rounds accept exact only
     from goethe_engine.errors import UnsupportedParameter

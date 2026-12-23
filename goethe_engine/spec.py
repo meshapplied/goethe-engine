@@ -122,13 +122,6 @@ def mss(p, kids, seed, i):
 
 # --- capabilities ---------------------------------------------------------------------------------------------------
 
-# the device rounds a pack's spec policy runs (pack.POLICIES: ar, walk) -> what each needs; a host drafter states its own `needs`
-ALGOS = {
-    "dflash": dict(round="walk", drafter="walk"),
-    "ar-device": dict(round="ar", drafter="ar"),
-}
-
-
 def caps_of(backend):
     """The backend's Caps (backend.Caps; none set: the defaults), a device round's verify width filled in. The one place the engine reads
     an optional backend name; TypeError when the caps are no Caps or promise a Protocol (AsyncStep, Snapshots, Verify) it lacks."""
@@ -171,14 +164,16 @@ def check(caps, needs, spec_k=0):
     return _taps_ok(caps.taps, tuple(needs.get("taps", ())))
 
 
-def compatible(caps, spec_k=1):
-    """{algorithm: None if it runs, else the reason} for a backend's capabilities."""
+def compatible(caps):
+    """{round kind: None if this backend runs it, else the reason} for every device round a pack's spec policy names (pack.POLICIES); a
+    host drafter states its own needs (check)."""
+    from .pack import POLICIES
     out = {}
-    for a, nd in ALGOS.items():
-        r = check(caps, nd, spec_k if not nd.get("round") else 0)
-        if r is None and caps.drafters is not None and nd["drafter"] and nd["drafter"] not in caps.drafters:
-            r = f"pack carries no {nd['drafter']} drafter (has {sorted(caps.drafters) or 'none'})"
-        out[a] = r
+    for k in POLICIES:
+        r = check(caps, dict(round=k))
+        if r is None and caps.drafters is not None and k not in caps.drafters:
+            r = f"pack carries no {k} drafter (has {sorted(caps.drafters) or 'none'})"
+        out[k] = r
     return out
 
 

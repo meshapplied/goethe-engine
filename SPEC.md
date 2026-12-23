@@ -13,8 +13,8 @@ Policies build proposals and nothing else; no algorithm name appears in the engi
 
 | algorithm | policy | drafter (an ordinary model) |
 |---|---|---|
-| n-gram (prompt lookup) | `NgramDrafter` chain | none |
-| ar:K | `TreeDrafter(m, "chain")` | any LM (`ref.DraftLM`, `pack_backend._GcLM` on a GPU artifact) |
+| n-gram (prompt lookup) | `drafters.NgramDrafter` chain (`registry.DRAFTERS["ngram"]`) | none |
+| ar:K | `drafters.TreeDrafter(m, "chain")` (`registry.DRAFTERS["tree"]`) | any LM (`ref.DraftLM`, `pack_backend._GcLM` on a GPU artifact) |
 | SpecInfer | `TreeDrafter(m, "dynamic", temperature > 0)`: children drawn from q, q kept for rejection | any LM |
 | EAGLE-1 | `TreeDrafter(EagleHead(taps=("result_norm",)), "static", choices)` | `ref.EagleHead`: fc [rms emb; rms f], own layers, target head |
 | EAGLE-2 | `TreeDrafter(EagleHead(...), "dynamic", topk, depth)`: expand the topk best of each level by cumulative log-probability, rerank all, keep k | same |
@@ -27,7 +27,7 @@ Policies build proposals and nothing else; no algorithm name appears in the engi
 
 | what | rule |
 |---|---|
-| capabilities | the target bucket's `spec_caps` (every key written from pack ABI minor 5, `pack.day_one`) map to `spec.CAPS` (`pack_backend.caps_of_bucket`); `spec.check` refuses with the first failing requirement and `Engine.spec_algorithms()` lists every algorithm with None or its reason |
+| capabilities | the target bucket's `spec_caps` (every key written from pack ABI minor 5, `pack.day_one`) map to `backend.Caps` (`pack_backend.caps_of_bucket`); `spec.check` refuses with the first failing requirement and `Engine.spec_algorithms()` lists every device round kind of `pack.POLICIES` with None or its reason |
 | lanes | a bucket's `lanes` (required from pack ABI minor 4) is the number of sequences one step serves: a batch bucket's columns, a pair target's sequences; the engine and a runtime read it from the manifest, never from a bucket id, and `pack check` proves a pair's runtime `max_seqs` equals it and a batch bucket's is at least it |
 | plain rows on a pair | a pair's runtime serves a round only as one anchor, one wanted token, device picks, no bitmask (rt.cu refuses the rest, and the engine never sends it). A request with a grammar or a host parameter (penalties, `logit_bias`, `logprobs`, `min_p`, `min_tokens`, `allowed_token_ids`) runs as a plain row beside the rounds of other requests: a device bitmask where the runtime has one, else host logits in a second `gc_step` of the same engine step |
 | device acceptance | a speculative pair loads only if its target bucket advertises it: `io.accept`, or for gc-c buckets a non-empty `spec_caps.accept` |

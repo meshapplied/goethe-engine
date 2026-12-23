@@ -168,7 +168,7 @@ class TorchBackend:
             x.pop(sid, None)
 
 
-# --- drafters: ordinary models behind spec.TreeDrafter's dist(seq, path) -------------------------------------------
+# --- drafters: ordinary models behind drafters.TreeDrafter's dist(seq, path) -------------------------------------------
 
 class _Rows:
     """A model's rows over one sequence's inputs, dense; rows are kept for the longest common key prefix."""
@@ -278,15 +278,3 @@ class MedusaHeads:
         f = self.feat[tuple(seq.tokens[:-1])]
         W = self.W[min(len(pth), len(self.W) - 1)]
         return torch.log_softmax((self.t.head @ (f + torch.nn.functional.silu(W @ f))).double(), 0)
-
-
-class ModelDrafter:
-    """A smaller RefModel as a stateless greedy chain drafter (dense recompute, for tests)."""
-
-    needs = dict(tree=False, taps=())
-
-    def __init__(self, model, kv="f16"):
-        self.m, self.kv = model, kv
-
-    def propose(self, seqs, k):
-        return [self.m.dense(s.tokens, k, self.kv) for s in seqs]

@@ -117,6 +117,7 @@ def wheel(d):
 
 
 def test_a_plugin_installed_in_a_venv_is_found_by_name_with_no_core_edit(tmp_path):
+    pytest.importorskip("ensurepip")   # a distro python without it cannot make a venv with pip
     env = str(tmp_path / "venv")
     venv.create(env, with_pip=True)
     py = os.path.join(env, "bin", "python")

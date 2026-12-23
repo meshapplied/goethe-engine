@@ -10,8 +10,8 @@ from conftest import run, toks
 from goethe_engine import Config, Engine, SamplingParams as P, registry as R
 from goethe_engine.backend import Work
 from goethe_engine.mlx_exec import MlxBackend, attend, rms, rope
-from goethe_engine.ref import ModelDrafter, RefModel, TorchBackend, rms as ref_rms
-from goethe_engine.spec import NgramDrafter
+from goethe_engine.drafters import NgramDrafter, TreeDrafter
+from goethe_engine.ref import DraftLM, RefModel, TorchBackend, rms as ref_rms
 
 # Absolute tolerances by tier. cpu: mlx's CPU stream, float32 summation order only. gpu: Metal; mlx's float32 matmul on this
 # hardware (Apple M5, mlx 0.33) is reduced precision (~2.5e-3 relative per matmul), so the whole-model tier is far looser.
@@ -94,7 +94,7 @@ def test_whole_fixture_logits_max_abs_and_kl_over_a_dense_sequence(dev):
 def test_greedy_engine_on_mlx_equals_the_dense_reference_with_spec_and_prefix_cache():
     m = RefModel()
     ps = [[3, 9, 27, 14, 3, 9, 27, 14, 3, 9], [5, 1, 5, 1, 5, 1, 7], [30, 31, 2]]
-    for drafter in (None, NgramDrafter(), ModelDrafter(RefModel(**SMALL))):
+    for drafter in (None, NgramDrafter(), TreeDrafter(DraftLM(RefModel(**SMALL)))):
         eng = Engine(MlxBackend(m, 40, 2, device=mx.cpu), Config(max_num_seqs=3, max_num_batched_tokens=8, spec_k=3 if drafter else 0), drafter=drafter)
         for i, p in enumerate(ps):
             eng.add_request(i, p, P(max_tokens=10))

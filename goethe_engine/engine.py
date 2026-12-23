@@ -841,8 +841,8 @@ class Engine:
         return [[v[k] for k in sorted(v)] for v in out]
 
     def spec_algorithms(self):
-        """{algorithm: None if this backend runs it, else why not} (spec.ALGOS)."""
-        return compatible(self.caps, max(1, self.cfg.spec_k))
+        """{device round kind (pack.POLICIES): None if this backend runs it, else why not} (spec.compatible)."""
+        return compatible(self.caps)
 
     def numerics(self):
         """The backend's numerics: {contract, bodies, desc} (PackBackend.numerics), None if it does not say."""
