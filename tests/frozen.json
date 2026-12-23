@@ -928,167 +928,222 @@
   },
   "class Caps": {
    "accepts": {
+    "default": "('exact',)",
     "positional": false,
     "required": false
    },
    "async_step": {
+    "default": "False",
     "positional": false,
     "required": false
    },
    "bounded": {
+    "default": "False",
     "positional": false,
     "required": false
    },
    "cache_unit": {
+    "default": "(1, 1)",
     "positional": false,
     "required": false
    },
    "commit": {
+    "default": "False",
     "positional": false,
     "required": false
    },
    "device_bitmask": {
+    "default": "False",
     "positional": false,
     "required": false
    },
    "device_params": {
+    "default": "frozenset()",
     "positional": false,
     "required": false
    },
    "device_sample": {
+    "default": "False",
     "positional": false,
     "required": false
    },
    "drafters": {
+    "default": "None",
     "positional": false,
     "required": false
    },
    "graph_buckets": {
+    "default": "()",
     "positional": false,
     "required": false
    },
    "host_rows": {
+    "default": "False",
     "positional": false,
     "required": false
    },
    "logits": {
+    "default": "True",
     "positional": false,
     "required": false
    },
    "max_cols": {
+    "default": "None",
     "positional": false,
     "required": false
    },
    "max_len": {
+    "default": "None",
     "positional": false,
     "required": false
    },
    "numerics": {
+    "default": "None",
     "positional": false,
     "required": false
    },
    "paged": {
+    "default": "True",
     "positional": false,
     "required": false
    },
    "prefill_invariant": {
+    "default": "False",
     "positional": false,
     "required": false
    },
    "prefill_rows": {
+    "default": "None",
     "positional": false,
     "required": false
    },
    "prefix_cache": {
+    "default": "True",
     "positional": false,
     "required": false
    },
    "recurrent": {
+    "default": "None",
     "positional": false,
     "required": false
    },
    "round": {
+    "default": "None",
     "positional": false,
     "required": false
    },
    "round_step": {
+    "default": "False",
     "positional": false,
     "required": false
    },
    "spec_off": {
+    "default": "frozenset()",
     "positional": false,
     "required": false
    },
    "spec_prev_token": {
+    "default": "False",
     "positional": false,
     "required": false
    },
    "spec_width": {
+    "default": "0",
     "positional": false,
     "required": false
    },
    "state_pages": {
+    "default": "0",
     "positional": false,
     "required": false
    },
    "state_restore": {
+    "default": "False",
     "positional": false,
     "required": false
    },
    "taps": {
+    "default": "{}",
     "positional": false,
     "required": false
    },
    "tree": {
+    "default": "False",
     "positional": false,
     "required": false
    },
    "update_weights": {
+    "default": "False",
     "positional": false,
     "required": false
    },
    "verify": {
+    "default": "None",
     "positional": false,
     "required": false
    }
   },
   "class Config": {
    "kv_dtype": {
+    "default": "'f16'",
     "positional": true,
     "required": false
    },
    "long_prefill_token_threshold": {
+    "default": "None",
     "positional": true,
     "required": false
    },
    "max_model_len": {
+    "default": "4096",
     "positional": true,
     "required": false
    },
    "max_num_batched_tokens": {
+    "default": "2048",
     "positional": true,
     "required": false
    },
    "max_num_seqs": {
+    "default": "None",
     "positional": true,
     "required": false
    },
    "policy": {
+    "default": "'lpm'",
     "positional": true,
     "required": false
    },
    "prefix_cache": {
+    "default": "None",
     "positional": true,
     "required": false
    },
    "spec_k": {
+    "default": "0",
     "positional": true,
     "required": false
    },
    "spec_off": {
+    "default": "None",
     "positional": true,
     "required": false
    }
+  },
+  "class Drafter": {
+   "feed": [
+    ["seq", "POSITIONAL_OR_KEYWORD", true],
+    ["pos", "POSITIONAL_OR_KEYWORD", true],
+    ["rows", "POSITIONAL_OR_KEYWORD", true]
+   ],
+   "needs": "attribute",
+   "propose": [
+    ["seqs", "POSITIONAL_OR_KEYWORD", true],
+    ["k", "POSITIONAL_OR_KEYWORD", true]
+   ],
+   "release": [
+    ["sid", "POSITIONAL_OR_KEYWORD", true]
+   ]
   },
   "class Engine": {
    "__init__": [
@@ -1128,6 +1183,7 @@
     "required": true
    },
    "dtype": {
+    "default": "'f16'",
     "positional": true,
     "required": false
    },
@@ -1136,16 +1192,83 @@
     "required": true
    }
   },
+  "class LogprobsOut": {
+   "logprobs_out": "attribute"
+  },
+  "class Mesh": {
+   "axes": {
+    "default": "{}",
+    "positional": true,
+    "required": false
+   },
+   "devices": {
+    "default": "(-1,)",
+    "positional": true,
+    "required": false
+   },
+   "groups": [
+    ["rank", "POSITIONAL_OR_KEYWORD", true]
+   ],
+   "key": "property",
+   "single": [
+    ["device", "POSITIONAL_OR_KEYWORD", false]
+   ],
+   "size": "property"
+  },
+  "class Mode": {
+   "admit": [
+    ["params", "POSITIONAL_OR_KEYWORD", true]
+   ],
+   "open": [
+    ["engine", "POSITIONAL_OR_KEYWORD", true]
+   ],
+   "stats": [],
+   "update": [
+    ["engine", "POSITIONAL_OR_KEYWORD", true],
+    ["weights", "POSITIONAL_OR_KEYWORD", true]
+   ]
+  },
+  "class Platform": {
+   "available": {
+    "positional": true,
+    "required": true
+   },
+   "axes": {
+    "default": "frozenset()",
+    "positional": true,
+    "required": false
+   },
+   "backend": {
+    "positional": true,
+    "required": true
+   },
+   "device": {
+    "positional": true,
+    "required": true
+   },
+   "free": {
+    "positional": true,
+    "required": true
+   },
+   "mesh_id": {
+    "default": "None",
+    "positional": true,
+    "required": false
+   }
+  },
   "class RequestOutput": {
    "error": {
+    "default": "None",
     "positional": true,
     "required": false
    },
    "finish_reason": {
+    "default": "None",
     "positional": true,
     "required": false
    },
    "finished": {
+    "default": "False",
     "positional": true,
     "required": false
    },
@@ -1154,10 +1277,12 @@
     "required": true
    },
    "logprobs": {
+    "default": "None",
     "positional": true,
     "required": false
    },
    "prompt_logprobs": {
+    "default": "None",
     "positional": true,
     "required": false
    },
@@ -1166,6 +1291,7 @@
     "required": true
    },
    "stats": {
+    "default": "{}",
     "positional": true,
     "required": false
    },
@@ -1176,98 +1302,122 @@
   },
   "class SamplingParams": {
    "accept": {
+    "default": "None",
     "positional": true,
     "required": false
    },
    "allowed_token_ids": {
+    "default": "()",
     "positional": true,
     "required": false
    },
    "checkpoint": {
+    "default": "None",
     "positional": true,
     "required": false
    },
    "frequency_penalty": {
+    "default": "0.0",
     "positional": true,
     "required": false
    },
    "grammar": {
+    "default": "None",
     "positional": true,
     "required": false
    },
    "grammar_after": {
+    "default": "None",
     "positional": true,
     "required": false
    },
    "ignore_eos": {
+    "default": "False",
     "positional": true,
     "required": false
    },
    "logit_bias": {
+    "default": "()",
     "positional": true,
     "required": false
    },
    "logprobs": {
+    "default": "None",
     "positional": true,
     "required": false
    },
    "max_tokens": {
+    "default": "16",
     "positional": true,
     "required": false
    },
    "min_p": {
+    "default": "0.0",
     "positional": true,
     "required": false
    },
    "min_stop": {
+    "default": "()",
     "positional": true,
     "required": false
    },
    "min_tokens": {
+    "default": "0",
     "positional": true,
     "required": false
    },
    "n": {
+    "default": "1",
     "positional": true,
     "required": false
    },
    "presence_penalty": {
+    "default": "0.0",
     "positional": true,
     "required": false
    },
    "priority": {
+    "default": "0",
     "positional": true,
     "required": false
    },
    "prompt_logprobs": {
+    "default": "None",
     "positional": true,
     "required": false
    },
    "repetition_penalty": {
+    "default": "1.0",
     "positional": true,
     "required": false
    },
    "seed": {
+    "default": "None",
     "positional": true,
     "required": false
    },
    "stop_sequences": {
+    "default": "()",
     "positional": true,
     "required": false
    },
    "stop_token_ids": {
+    "default": "()",
     "positional": true,
     "required": false
    },
    "temperature": {
+    "default": "0.0",
     "positional": true,
     "required": false
    },
    "top_k": {
+    "default": "0",
     "positional": true,
     "required": false
    },
    "top_p": {
+    "default": "1.0",
     "positional": true,
     "required": false
    },
@@ -1282,6 +1432,20 @@
     ["sid", "POSITIONAL_OR_KEYWORD", true],
     ["snap", "POSITIONAL_OR_KEYWORD", true]
    ]
+  },
+  "class Table": {
+   "__init__": [
+    ["group", "POSITIONAL_OR_KEYWORD", true],
+    ["core", "POSITIONAL_OR_KEYWORD", true],
+    ["kind", "POSITIONAL_OR_KEYWORD", false]
+   ],
+   "get": [
+    ["name", "POSITIONAL_OR_KEYWORD", true],
+    ["default", "POSITIONAL_OR_KEYWORD", false]
+   ],
+   "items": [],
+   "keys": [],
+   "values": []
   },
   "class Tree": {
    "chain": [
@@ -1305,6 +1469,7 @@
     "required": true
    },
    "q": {
+    "default": "None",
     "positional": true,
     "required": false
    },
@@ -1313,6 +1478,20 @@
     "required": true
    }
   },
+  "class Update": {
+   "__init__": [
+    ["weights", "POSITIONAL_OR_KEYWORD", true],
+    ["mode", "POSITIONAL_OR_KEYWORD", true]
+   ],
+   "result": [
+    ["timeout", "POSITIONAL_OR_KEYWORD", false]
+   ]
+  },
+  "class UpdateWeights": {
+   "update_weights": [
+    ["weights", "POSITIONAL_OR_KEYWORD", true]
+   ]
+  },
   "class Verify": {
    "commit": [
     ["sid", "POSITIONAL_OR_KEYWORD", true],
@@ -1320,8 +1499,15 @@
     ["path", "POSITIONAL_OR_KEYWORD", true]
    ]
   },
+  "class WarmBuckets": {
+   "warm_buckets": [
+    ["max_cols", "POSITIONAL_OR_KEYWORD", false],
+    ["dummy_block", "POSITIONAL_OR_KEYWORD", false]
+   ]
+  },
   "class Work": {
    "bitmask": {
+    "default": "None",
     "positional": false,
     "required": false
    },
@@ -1330,26 +1516,32 @@
     "required": true
    },
    "blocks_ver": {
+    "default": "-1",
     "positional": false,
     "required": false
    },
    "edits": {
+    "default": "None",
     "positional": false,
     "required": false
    },
    "feats": {
+    "default": "False",
     "positional": false,
     "required": false
    },
    "greedy": {
+    "default": "False",
     "positional": false,
     "required": false
    },
    "media": {
+    "default": "None",
     "positional": false,
     "required": false
    },
    "parents": {
+    "default": "None",
     "positional": false,
     "required": false
    },
@@ -1358,18 +1550,22 @@
     "required": true
    },
    "prev_token": {
+    "default": "False",
     "positional": false,
     "required": false
    },
    "reject": {
+    "default": "False",
     "positional": false,
     "required": false
    },
    "sample": {
+    "default": "False",
     "positional": false,
     "required": false
    },
    "seed": {
+    "default": "0",
     "positional": false,
     "required": false
    },
@@ -1378,14 +1574,17 @@
     "required": true
    },
    "spec": {
+    "default": "False",
     "positional": false,
     "required": false
    },
    "step_idx": {
+    "default": "0",
     "positional": false,
     "required": false
    },
    "temperature": {
+    "default": "0.0",
     "positional": false,
     "required": false
    },
@@ -1394,10 +1593,12 @@
     "required": true
    },
    "top_k": {
+    "default": "0",
     "positional": false,
     "required": false
    },
    "top_p": {
+    "default": "1.0",
     "positional": false,
     "required": false
    },
@@ -1415,6 +1616,12 @@
    "invariant",
    "reference"
   ],
+  "values entry_points": {
+   "DRAFTERS": "goethe_engine.drafters",
+   "MODEL_TYPES": "goethe_engine.model_types",
+   "MODES": "goethe_engine.modes",
+   "PLATFORMS": "goethe_engine.platforms"
+  },
   "values errors": {
    "DeviceFault": "device_fault",
    "EngineError": "error",
