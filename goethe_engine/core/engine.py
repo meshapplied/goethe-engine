@@ -240,9 +240,9 @@ class Engine:
                     self.sched.add(x)
             elif op == "idle":   # a barrier: x(engine) runs once nothing is in flight or waiting; what was queued after it waits for it
                 if self._inflight or self.sched.running or self.sched.waiting:
-                    for o, rid in list(self.inbox):   # an abort is not work: it stops what is live now, not after the barrier
-                        if o == "abort":
-                            self._abort(rid)
+                    for it in [it for it in list(self.inbox) if it[0] == "abort"]:   # an abort is not work: it stops what is live now
+                        self.inbox.remove(it)   # applied once: a request re-added under its id later is not aborted again
+                        self._abort(it[1])
                     self.inbox.appendleft((op, x))
                     break
                 x(self)

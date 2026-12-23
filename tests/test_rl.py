@@ -531,6 +531,29 @@ def test_an_abort_removes_its_own_add_queued_behind_a_weight_update():
     assert job2.result(0)["version"] == 2 and [o.finish_reason for o in got if o.rid == "c" and o.finished] == ["length"]
 
 
+def test_an_abort_applied_behind_the_barrier_leaves_the_inbox_so_a_retry_under_its_id_runs():
+    """critic-4 e1: the barrier's abort scan applied a queued abort on every step and left it queued, so a request re-added under the
+    aborted id died too."""
+    e = ref_engine(mode="rl")
+    e.add_request("a", [1, 2, 3], SP(max_tokens=40, temperature=1.0, seed=1, ignore_eos=True))
+    e.step()
+    job = e.update_weights(weights(0))
+    e.add_request("b", [4, 5, 6], SP(max_tokens=3, temperature=1.0, seed=2))
+    e.abort("b")
+    assert [(o.rid, o.finish_reason) for o in e.step() if o.rid == "b"] == [("b", "abort")] and "abort" not in [op for op, _ in e.inbox]
+    e.add_request("b", [4, 5, 6], SP(max_tokens=3, temperature=1.0, seed=2, ignore_eos=True))   # the client retries under the same id: b is not live
+    outs = []
+    for _ in range(500):
+        if not e.has_work():
+            break
+        outs += e.step()
+    assert job.result(0)["version"] == 1 and [o.finish_reason for o in outs if o.rid == "b" and o.finished] == ["length"]
+    assert sum(len(o.token_ids) for o in outs if o.rid == "b") == 3
+    e.check()
+    e.kv.flush()
+    assert len(e.kv.pool.free) == e.backend.geometry.num_blocks   # what the retry cached is the prefix cache's, nothing leaked
+
+
 def test_a_mode_is_a_declared_hook_object_and_writes_no_engine_private(monkeypatch):
     """critic-3 R11: rl changes the engine only through the Mode hooks; a mode plugin is a Mode subclass the engine calls, nothing more."""
     import os
