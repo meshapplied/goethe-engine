@@ -296,7 +296,7 @@ computes for it. It is the engine's own primitives, switched on together; off, t
 - Scoring: `max_tokens: 0` with `prompt_logprobs: N` (any mode) runs the prefill rows of the given tokens through the same step path and samples nothing; it needs two tokens.
 - `Engine.update_weights(weights)` swaps the loaded weights in place between steps and returns a job whose `result()` is the new policy `{version, sha256}`: it runs once the requests queued before it have
   finished, requests queued after it wait, the prefix cache is dropped, and `version` goes up by one. The backend checks every tensor's name, shape and dtype against the loaded model first and refuses
-  (`refused`) with the old weights untouched. The reference model takes a name -> tensor mapping or one `torch.save` file; a gc-c pack refuses until its runtime ships `gc_update_weights` (proposed in `abi/gc.h`).
+  (`refused`) with the old weights untouched. The reference model takes a name -> tensor mapping or one `torch.save` file; a gc-c pack refuses (`abi/gc.h` has no weight update).
   Every request's final `stats` carries `policy`.
 - Cost: nothing when off (the checks are `None` tests per request, none per token). On, one O(vocabulary) float64 log-softmax per sampled token on the host (`bench/timeline.py --ref|--nop --mode rl`):
   about 0.4 ms a token at a 152k vocabulary on one core, and the row has to come back to the host, so a device that samples without logits loses that path.

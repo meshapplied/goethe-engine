@@ -194,10 +194,14 @@ def test_a_weight_update_needs_the_mode_and_a_backend_that_has_one():
         ref_engine(NoUpdate, mode="rl").update_weights(weights(1))
 
 
-def test_gc_c_refuses_a_weight_update_typed_until_the_runtime_ships_gc_update_weights():
-    """No runtime exports gc.h's proposed gc_update_weights yet: a gc-c handle's caps never claim an update, so the engine refuses it typed."""
+def test_gc_c_refuses_a_weight_update_typed_and_gc_h_holds_no_proposal():
+    """gc.h has no weight update (critic-4 R14: an unshipped proposal is not ABI): a gc-c handle's caps never claim one, so the engine
+    refuses it typed."""
+    import os
     from goethe_engine.backends.gc.backend import GcBackend
     assert not hasattr(GcBackend, "update_weights")
+    h = open(os.path.join(os.path.dirname(__file__), "..", "abi", "gc.h")).read()
+    assert "PROPOSED" not in h and "gc_update_weights" not in h and "GC_ABI_MINOR 9" in h
 
 
 from goethe_engine import cli
