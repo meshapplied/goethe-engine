@@ -21,7 +21,7 @@ def test_device_argmax_tokens_equal_logits_path_and_sampled_rows_still_use_logit
 
 
 def test_verify_rows_in_token_mode_accept_like_logits_mode():
-    from hostdraft import NgramDrafter
+    from goethe_engine.drafters import NgramDrafter
     p = [1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2]
     a = Engine(FakeTokens(40, 2), Config(spec_k=3), drafter=NgramDrafter())
     a.add_request("a", p, P(max_tokens=10))
@@ -53,7 +53,7 @@ def test_spec_round_backend_tokens_equal_greedy_and_truncate_at_stops(width):
 class SnapSpec(FakeSpec):
     """A pair whose stream state is lost on release and comes back from a snapshot page (a pack declaring state_restore)."""
 
-    bounded, state_pages, caps = True, 2, {"state_restore": True}
+    extra = dict(bounded=True, state_pages=2, state_restore=True)
 
     def __init__(self):
         super().__init__(4)

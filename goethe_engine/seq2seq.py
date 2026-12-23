@@ -43,8 +43,7 @@ class GcSeq2Seq(GcBackend):
         self._ck(self.L.gc_layout_get(self.h, C.cast(C.pointer(lo2), C.POINTER(Layout))))
         self.enc_frames, self.enc_feat = lo2.enc_frames, lo2.enc_feat
         io = (self.bucket.get("io") or {}).get("cross") or {}
-        self.cross_geometry = KVGeometry(io.get("max_frames", self.enc_frames), self.max_seqs, io.get("layers", 0), io.get("heads", 0),
-                                         io.get("head_dim", 0))
+        self.cross_geometry = KVGeometry(io.get("max_frames", self.enc_frames), self.max_seqs)
         self.prefix_cache = False
         s = self.record(pack).get("sampled")   # pack check proved its device-sampled transcription equal to the host sampler's
         self.sampled = isinstance(s, list) and self.bucket["id"] in s
@@ -86,6 +85,22 @@ class _Encoded:
     def release(self, sid):
         self._done.discard(sid)
         self._be.release(sid)
+
+    # the rest of the Backend port, named (its optional Protocols are checked on the class, never through __getattr__)
+    def step_wait(self, handle):
+        return self._be.step_wait(handle)
+
+    def copy_blocks(self, pairs):
+        self._be.copy_blocks(pairs)
+
+    def commit(self, sid, base, path):
+        self._be.commit(sid, base, path)
+
+    def save_state(self, sid, snap):
+        self._be.save_state(sid, snap)
+
+    def restore_state(self, snap, sid):
+        self._be.restore_state(snap, sid)
 
 
 class Seq2SeqRunner(Engine):

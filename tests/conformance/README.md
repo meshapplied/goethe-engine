@@ -1,9 +1,11 @@
 # Conformance
 
-`test_conformance.py` checks a pack against the C ABIs (open, step determinism, refusals). `test_engine_conformance.py` checks what the
-engine guarantees through an opened pack, per pack: the same request gives the same tokens alone and across the lanes, with speculation on
-and off, prefilled whole and in chunks, from the cache and cold (and `unique = 1` over 50 trials among random neighbours, budgets and
-arrival times); an abort gives its blocks back; every refusal is a coded 400; a device fault is a 503 with `/health` red.
+`test_conformance.py` checks a pack against the C ABIs (open, step determinism, refusals). `test_engine_conformance.py` runs
+`goethe_engine.conformance` (shipped in the wheel: any backend factory, `python -m goethe_engine.conformance pkg.module:factory`) on each
+opened pack's backend and on the CPU reference backend: the same request gives the same tokens alone and across the lanes, with speculation
+on and off, prefilled whole and in chunks, from the cache and cold (and `unique = 1` over 50 trials among random neighbours, budgets and
+arrival times); an abort gives its blocks back; rollout logprobs are scoring's. Over HTTP every refusal is a coded 400 and a device fault a
+503 with `/health` red.
 
     python -m pytest tests/conformance -q        # CPU: the C mock's toy packs, a plain one and a three-lane pair, about 30 s
 

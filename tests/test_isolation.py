@@ -1,5 +1,6 @@
 """Per-request isolation: a request whose own work fails (its grammar, its logits rows, the backend's reply for it, a step fault the
 backend attributes to it) finishes with "error" alone; the requests beside it in the step run on and produce what they produce alone."""
+from dataclasses import replace
 import numpy as np
 import pytest
 
@@ -68,7 +69,7 @@ def test_a_request_whose_grammar_raises_fails_alone(where):
 
 def test_a_request_whose_device_bitmask_raises_fails_alone():
     be = FakeBackend(64, 4)
-    be.device_bitmask = True   # the bitmask is built for the device when the work is: before the step runs
+    be.caps = replace(be.caps, device_bitmask=True)   # the bitmask is built for the device when the work is: before the step runs
     e = Engine(be, Config(max_num_seqs=4), grammar=grammar("bitmask"))
     e.add_request("b", prompt(6, 2), P(max_tokens=6, grammar=("x", "")))
     for rid, p, sp in GOOD:

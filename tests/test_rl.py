@@ -1,4 +1,5 @@
 """RL rollout mode: one mode over the engine's own primitives (tier gate, logprobs, scoring, weight update, consistency check)."""
+from dataclasses import replace
 from types import SimpleNamespace as N
 
 from goethe_engine import numerics_kw as NK
@@ -55,10 +56,9 @@ from goethe_engine.errors import InvalidParameter, Refused, UnsupportedParameter
 
 class Tier(TorchBackend):
     """The reference backend as a pack of the given determinism, with a device that would log-softmax in float32."""
-    device_params = ("logprobs", "min_p")
-
     def __init__(self, *a, det="batch_invariant", **k):
         super().__init__(*a, **k)
+        self.caps = replace(self.caps, device_params=frozenset(("logprobs", "min_p")))
         self.stage, self.bucket_ = N(), dict(determinism=det)
 
     @property
@@ -76,7 +76,7 @@ def test_rl_mode_returns_every_sampled_token_s_logprob_and_names_the_policy_on_t
     assert len(g.logprobs) == 4 and all(x < 0 for x, _ in g.logprobs) and g.stats["policy"] == dict(version=0, sha256=None)
     assert run(e, "h", prompt, max_tokens=4, temperature=1.0, seed=1, logprobs=2).logprobs[0][1] != []   # a request's own top n stays
     off = run(ref_engine(), "g", prompt, max_tokens=4)
-    assert off.logprobs is None and "policy" not in off.stats and ref_engine().policy is None and ref_engine().admit is None
+    assert off.logprobs is None and "policy" not in off.stats and ref_engine().policy is None and ref_engine().hooks is None
 
 
 def test_rl_mode_accepts_drafts_exactly_and_refuses_what_it_cannot_reproduce():
@@ -175,23 +175,17 @@ def test_a_weight_update_needs_the_mode_and_a_backend_that_has_one():
     with pytest.raises(Refused, match="policy"):
         ref_engine().update_weights(weights(1))
     class NoUpdate(TorchBackend):
-        update_weights = None
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.caps = replace(self.caps, update_weights=False)
     with pytest.raises(Refused, match="in place"):
         ref_engine(NoUpdate, mode="rl").update_weights(weights(1))
 
 
 def test_gc_c_refuses_a_weight_update_typed_until_the_runtime_ships_gc_update_weights():
+    """No runtime exports gc.h's proposed gc_update_weights yet: a gc-c handle's caps never claim an update, so the engine refuses it typed."""
     from goethe_engine.gc_c import GcBackend
-    class NoOpen(GcBackend):
-        __del__ = lambda self: None   # no handle was opened
-
-    be = NoOpen.__new__(NoOpen)
-    with pytest.raises(Refused, match="gc_update_weights"):
-        be.update_weights
-    e = ref_engine(mode="rl")
-    e.backend = be
-    with pytest.raises(Refused, match="gc_update_weights"):
-        e.update_weights({})
+    assert not hasattr(GcBackend, "update_weights")
 
 
 from goethe_engine import cli, rl
@@ -325,7 +319,7 @@ def test_http_without_the_mode_has_no_weight_route_and_no_unasked_logprobs():
 def test_rl_mode_with_a_host_drafter_keeps_every_logprob_and_exact_acceptance():
     """Speculation in rl mode: drafts verified by tree rows, accepted exactly; the check passes bit for bit and the drafter did work."""
     from goethe_engine.ref import DraftLM
-    from hostdraft import TreeDrafter
+    from goethe_engine.drafters import TreeDrafter
     m = RefModel()
     e = Engine(TorchBackend(m, 64, 4), Config(max_model_len=64, spec_k=4, prefix_cache=False), drafter=TreeDrafter(DraftLM(m), "chain"), mode="rl")
     r = rl.check(e, tokens=8)
@@ -431,7 +425,7 @@ def test_parallel_updates_leave_the_newest_policy_s_receipt_served_and_keep_a_bo
     and every replaced receipt was kept forever."""
     from goethe_engine import serve
     def job(v):
-        j = rl.Update(None)
+        j = rl.Update(None, None)
         j.policy = dict(version=v, sha256=str(v))
         j.done.set()
         return j
@@ -494,3 +488,63 @@ def test_http_weights_come_only_from_the_configured_directory(rl_srv, wdir, tmp_
     finally:
         httpd.shutdown()
         s2.stop = True
+
+
+def test_an_abort_removes_its_own_add_queued_behind_a_weight_update():
+    """critic-3 1.1 (repro e1): a request added and aborted behind the barrier never runs: it emits nothing, holds no block, and the update
+    and the next request after it complete."""
+    e = ref_engine(mode="rl")
+    e.add_request("a", [1, 2, 3], SP(max_tokens=6, temperature=1.0, seed=1))
+    e.step()
+    job = e.update_weights(weights(0))
+    e.add_request("b", [4, 5, 6], SP(max_tokens=30, temperature=1.0, seed=2, ignore_eos=True))
+    e.abort("b")   # the client went away while the update waits
+    outs = []
+    for _ in range(500):
+        if not e.has_work():
+            break
+        outs += e.step()
+    b = [o for o in outs if o.rid == "b"]
+    assert sum(len(o.token_ids) for o in b) == 0 and [o.finish_reason for o in b if o.finished] == ["abort"]
+    assert job.result(0)["version"] == 1 and not e.has_work() and len(e.kv.pool.free) == e.backend.geometry.num_blocks
+    e.check()
+    job2 = e.update_weights(weights(0))
+    e.add_request("c", [7, 8, 9], SP(max_tokens=2, temperature=1.0, seed=3))
+    got = []
+    for _ in range(500):
+        if not e.has_work():
+            break
+        got += e.step()
+    assert job2.result(0)["version"] == 2 and [o.finish_reason for o in got if o.rid == "c" and o.finished] == ["length"]
+
+
+def test_a_mode_is_a_declared_hook_object_and_writes_no_engine_private(monkeypatch):
+    """critic-3 R11: rl changes the engine only through the Mode hooks; a mode plugin is a Mode subclass the engine calls, nothing more."""
+    import os
+    import re
+    from goethe_engine import registry
+    from goethe_engine.engine import Mode
+    src = open(os.path.join(os.path.dirname(rl.__file__), "rl.py")).read()
+    assert not re.search(r"\be\._", src) and not re.search(r"\be\.(admit|policy|cfg|kv\.cache|kv\.snaps)\s*=", src)
+
+    class Short(Mode):
+        host_params = frozenset({"logprobs"})
+
+        def open(self, engine):
+            return False   # turns the prefix cache off
+
+        def admit(self, p):
+            return replace(p, max_tokens=2)
+
+        def stats(self):
+            return {"short": True}
+    monkeypatch.setitem(registry.MODES, "short", Short)
+    e = ref_engine(mode="short")
+    assert not e.cfg.prefix_cache and e.kv.cache is None and e.policy is None
+    g = run(e, "a", [3, 9, 27], max_tokens=9, temperature=1.0, seed=1)
+    assert len(g.token_ids) == 2 and g.stats["short"]
+    with pytest.raises(Refused):
+        e.update_weights({})
+    monkeypatch.setitem(registry.MODES, "bare", lambda: object())
+    with pytest.raises(TypeError, match="Mode"):
+        ref_engine(mode="bare")

@@ -8,7 +8,7 @@ import math
 import mlx.core as mx
 import numpy as np
 
-from .backend import KVGeometry
+from .backend import Caps, KVGeometry
 from .spec import depths, path
 
 
@@ -39,13 +39,13 @@ class MlxBackend:
         if model.rec:
             raise NotImplementedError("metal: recurrent layers are not implemented in the mlx executor")
         self.m, self.vocab_size, self.max_seqs, self.taps = model, model.V, max_seqs, ()
-        self.geometry = KVGeometry(block_size, num_blocks, model.L, model.KVH, model.dh, "f16")
+        self.geometry = KVGeometry(block_size, num_blocks, "f16")
         t = lambda x: mx.array(x.detach().cpu().numpy())
         self.emb, self.head, self.inv = t(model.emb), t(model.head), t(model.inv)
         self.w = [{k: t(v) for k, v in l.items()} for l in model.layers]
         self.kc = mx.zeros((model.L, num_blocks * block_size, model.KVH, model.dh), mx.float16)
         self.vc = mx.zeros_like(self.kc)
-        self.caps = dict(tree=True, taps={}, recurrent=None)
+        self.caps = Caps(tree=True, commit=True)
         self.blk = {}
 
     def _slots(self, blocks):

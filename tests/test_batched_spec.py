@@ -2,12 +2,13 @@
 import json
 import os
 import shutil
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 
 from goethe_engine import Config, Engine, KVGeometry, SamplingParams, build as B, pack as P
-from goethe_engine.backend import Work
+from goethe_engine.backend import Caps, Work
 from goethe_engine.gc_c import GcBackend, W_SPEC
 from rtrules import refuse
 from toypack import DRAFT, TARGET, gguf
@@ -17,14 +18,10 @@ class FakeBatchedSpecBackend:
     """Deterministic toy batched-spec backend emitting 1..spec_width tokens per stream from (sid, pos, seed)."""
 
     def __init__(self, *, max_seqs=4, spec_width=4, num_blocks=64, block_size=4, vocab=64, corrupt_batch=False, corrupt_greedy=0):
-        self.vocab_size, self.max_seqs, self.max_len = vocab, max_seqs, 256
+        self.vocab_size, self.max_seqs = vocab, max_seqs
         self.spec_width = spec_width
-        self.paged, self.bounded, self.state_pages = True, False, 0
-        self.device_argmax = self.device_sample = True
-        self.device_bitmask = self.async_step = False
-        self.geometry = KVGeometry(block_size, num_blocks, 1, 1, 4, "f16")
-        self.caps = dict(verify=spec_width, tree=False, taps={}, recurrent=None, logits=False,
-                         round="walk", drafters=None, state_restore=False, round_step=False)
+        self.geometry = KVGeometry(block_size, num_blocks, "f16")
+        self.caps = Caps(spec_width=spec_width, max_len=256, device_sample=True, round="walk")
         self.corrupt_batch, self.corrupt_greedy = corrupt_batch, corrupt_greedy   # corrupt_greedy: greedy rounds of a step of at least this many
         self.step_sizes = []
         self.seen_block_caps = []
@@ -104,7 +101,7 @@ def test_a_gated_grammar_next_to_a_plain_request_on_a_device_spec_pair():
 
     def run(reqs, grammar=None):
         be = FakeBatchedSpecBackend(max_seqs=2, spec_width=4)
-        be.device_bitmask = True
+        be.caps = replace(be.caps, device_bitmask=True)
         eng = Engine(be, cfg=Config(max_model_len=256), eos_ids=set(), grammar=grammar)
         for rid, (p, sp) in enumerate(reqs):
             eng.add_request(rid, p, sp)
@@ -187,7 +184,7 @@ def test_pair_selection_fit_and_flat_pack_for_batched_spec(tmp_path, key, mockli
     be4.flat_batch = True
     be4.layout.spec_width = 4
     slot = be4._slots[0]
-    works = [Work(i + 1, [5 + i], 4, [i], 1, True, True) for i in range(3)]
+    works = [Work(i + 1, [5 + i], 4, [i], 1, greedy=True, spec=True) for i in range(3)]
     rows, nf = be4._pack_flat(slot, works, dev_tok=True, pad_cols=0)
     assert rows == 12 and nf == 0 and all((slot.f_flags[i] & W_SPEC) != 0 for i in range(3))
     be4.close()
@@ -378,9 +375,8 @@ def test_pack_check_tolerance_rejection_verifies_greedy_and_sampling(monkeypatch
                 self.bucket = t_rej
                 self.m = dict(runtime=dict(kind="gc-c", version="1.3"), buckets=[t_rej, d_rej],
                               spec=[dict(target=t_rej["id"], drafter=d_rej["id"], policy=dict(kind="mtp", K="3"))])
-                self.caps = dict(state_restore=False, accept="rejection")
+                self.caps = Caps(state_restore=False, max_len=256)
                 self.vocab_size = 64
-                self.max_len = 256
                 self.max_seqs = 1
 
         class FakeModel:

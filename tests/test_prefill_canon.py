@@ -1,5 +1,7 @@
 """Reproducible prefill: a pack without batch-invariant prefill runs a sequence's prompt in chunks that end at multiples of the prefill
 bucket's rows from the grid start, each alone in its step, and whole decode and prefill steps alternate."""
+from dataclasses import replace
+
 from conftest import FakeBackend, fake_greedy, toks
 from goethe_engine import Config, Engine, SamplingParams as P
 
@@ -7,11 +9,11 @@ W = 4
 
 
 class Canon(FakeBackend):
-    prefill_invariant, prefill_rows = False, W
+    caps = replace(FakeBackend.caps, prefill_invariant=False, prefill_rows=W)
 
 
 class Mixed(FakeBackend):
-    prefill_invariant, prefill_rows = True, W
+    caps = replace(FakeBackend.caps, prefill_invariant=True, prefill_rows=W)
 
 
 def prompt(n, b):
@@ -40,7 +42,7 @@ def drive(be, reqs, late=(), watch=None, **cfg):
         for w in be.steps[n0:]:
             kinds.append("p" if any(len(x.tokens) > 1 for x in w) else "d")
             if any(len(x.tokens) > 1 for x in w):
-                assert len(w) == 1 or be.prefill_invariant, "a prefill chunk shares its step"
+                assert len(w) == 1 or be.caps.prefill_invariant, "a prefill chunk shares its step"
             mine += [(x.pos, len(x.tokens)) for x in w if x.sid == sid and len(x.tokens) > 1]
     return toks(out), mine, "".join(kinds)
 

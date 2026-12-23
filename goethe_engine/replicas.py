@@ -6,6 +6,8 @@ running+waiting; abort goes to the replica that holds the request. step() hands 
 import queue
 import threading
 
+from .errors import Refused
+
 
 MEANS = ("spec_acceptance", "step_seconds")   # Engine.metrics keys that are levels of one replica, not counts
 
@@ -125,7 +127,9 @@ class ReplicaSet:
         for e in self.engines:
             e.eos = set(s)
 
-    def __getattr__(self, name):   # backend, cfg, caps, numerics(), ...: the replicas are copies of one pack
-        if name in ("engines", "err"):
-            raise AttributeError(name)
-        return getattr(self.engines[0], name)
+    def update_weights(self, weights):
+        raise Refused("data parallel: a weight update runs on one engine (a mode is not served over replicas)")
+
+
+for _n in ("backend", "cfg", "caps", "mode", "policy", "numerics", "spec_algorithms"):   # read from replica 0 (copies of one pack); nothing else
+    setattr(ReplicaSet, _n, property(lambda self, _n=_n: getattr(self.engines[0], _n)))

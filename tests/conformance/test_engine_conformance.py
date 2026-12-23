@@ -1,5 +1,6 @@
-"""What an opened pack guarantees through the engine, per pack: the same request gives the same tokens however it is batched, drafted, chunked
-or cached; an abort gives its blocks back; a refusal is a coded 400; a device fault is a 503.
+"""What an opened pack guarantees through the engine, per pack: goethe_engine.conformance's properties on its backend (the same request gives
+the same tokens however it is batched, drafted, chunked or cached; an abort gives its blocks back; rollout logprobs are scoring's); and over
+HTTP a refusal is a coded 400 and a device fault a 503.
 
   CPU, the C mock's toy packs (a plain pack and a three-lane speculative pair):   python -m pytest tests/conformance -q
   GPU, a real pack (a pair when a drafter file follows the target):
@@ -8,10 +9,8 @@ or cached; an abort gives its blocks back; a refusal is a coded 400; a device fa
 CONF_PACK is the one switch: set, the toy packs are skipped and the same properties run on that pack (CONF_TOKENIZER, a Hugging Face directory,
 adds the HTTP ones: refusals and the fault; the fault needs the mock's injection, so on a device kill -9 the server under load instead). Each
 test states its property; one the pack cannot show (no prefix cache, no pair) is skipped with the reason."""
-import copy
 import json
 import os
-import random
 import threading
 import urllib.error
 import urllib.request
@@ -19,8 +18,7 @@ from http.server import ThreadingHTTPServer
 
 import pytest
 
-from goethe_engine import api, serve
-from goethe_engine.sampling import SamplingParams as SP
+from goethe_engine import api, conformance as C, serve
 from goethe_engine.tokenizer import ByteTokenizer
 
 REAL = os.environ.get("CONF_PACK")
@@ -46,31 +44,10 @@ class Subject:
 
     def __init__(self, name, model, tok, ctx):
         self.name, self.m, self.tok, self.ctx = name, model, tok, ctx
-        be = model.backend
-        self.lanes, self.pair, self.vocab = be.max_seqs, bool(getattr(be, "spec_width", 0)), be.vocab_size
+        self.lanes = model.backend.max_seqs
 
     def runner(self, **cfg):
         return self.m.with_config(dict(max_model_len=self.ctx, **cfg)).runner
-
-    def prompt(self, i, n):
-        return [1 + (i * 7 + j * 3) % (self.vocab - 3) for j in range(n)]
-
-
-def drive(e, reqs, stagger=None):
-    """Add reqs [(rid, prompt, params)] (those named in stagger, after that many steps) and step to the end: {rid: tokens}."""
-    got, later, steps = {}, dict(stagger or {}), 0
-    for r in reqs:
-        if r[0] not in later:
-            e.add_request(*r)
-    while e.has_work() or later:
-        for r in [r for r in reqs if later.get(r[0], -1) <= steps and r[0] in later]:
-            e.add_request(*r)
-            del later[r[0]]
-        for o in e.step():
-            assert o.finish_reason != "error", o.error
-            got.setdefault(o.rid, []).extend(o.token_ids)
-        steps += 1
-    return got
 
 
 @pytest.fixture(scope="module", params=["plain", "pair"] if not REAL else ["pack"])
@@ -99,111 +76,37 @@ def subject(request, tmp_path_factory, key, mocklib):
     patch.undo()
 
 
-def mix(s, n=None, new=12):
-    """Requests of different lengths, half greedy and half seeded: [(rid, prompt, SamplingParams)]."""
-    n = n or s.lanes
-    return [(i, s.prompt(i, 5 + (i * 17) % (s.ctx // 3)),
-             SP(max_tokens=new, temperature=0.0 if i % 2 == 0 else 0.8, seed=100 + i)) for i in range(n)]
+@pytest.mark.parametrize("prop", [p.__name__ for p in C.PROPERTIES])
+def test_the_pack_s_backend_conforms(subject, prop):
+    """goethe_engine.conformance on the opened pack's backend (every engine the check builds shares it, as api.Model.with_config does)."""
+    r = C.check(lambda: subject.m.backend, ctx=subject.ctx, lanes=subject.lanes, trials=TRIALS, only=(prop,))[prop]
+    if r.startswith("skip"):
+        pytest.skip(r)
 
 
-def test_tokens_are_the_same_alone_and_across_every_lane(subject):
-    """B=1 vs lanes: each request alone, and all of them together, give the same tokens."""
-    reqs = mix(subject)
-    alone = {r[0]: drive(subject.runner(max_num_seqs=1), [r])[r[0]] for r in reqs}
-    assert drive(subject.runner(), reqs) == alone
+def test_the_reference_backend_conforms():
+    """The same check on the CPU reference model: a second backend through the one suite."""
+    from goethe_engine.ref import RefModel, TorchBackend
+    m = RefModel(seed=0)
+    r = C.check(lambda: TorchBackend(m, 192, 4, max_seqs=8), ctx=96, lanes=4, trials=6)
+    assert r == dict(batch="pass", speculation="skip: no speculative pair", chunks="pass", cache="pass", unique="pass", abort="pass",
+                     logprobs="pass"), r
 
 
-def test_speculation_on_and_off_give_the_same_tokens(subject):
-    """Exact acceptance: a pair's output with rounds equals its output with rounds off at every batch size."""
-    if not subject.pair:
-        pytest.skip("no speculative pair: the pack opened without a drafter")
-    reqs = mix(subject)
-    off = frozenset(range(1, subject.lanes + 1))
-    assert drive(subject.runner(spec_off=frozenset()), reqs) == drive(subject.runner(spec_off=off), reqs)
-    e = subject.runner(spec_off=frozenset())
-    drive(e, reqs)
-    assert e.metrics()["spec_rounds"] > 0, "the rounds ran"
+def test_a_nonconforming_backend_is_named():
+    """A backend whose rows depend on the batch beside them fails the batch property, typed."""
+    from goethe_engine.ref import RefModel, TorchBackend
 
-
-@pytest.mark.parametrize("budget", [16, 7])
-def test_a_prompt_in_chunks_gives_the_tokens_of_the_whole_prompt(subject, budget):
-    """Chunked vs whole prefill: a long prompt run in steps of `budget` tokens continues as the same prompt run in one step."""
-    reqs = [(i, subject.prompt(i, subject.ctx // 2 + i), SP(max_tokens=10, temperature=0.0 if i % 2 == 0 else 0.8, seed=7 + i)) for i in range(2)]
-    whole = drive(subject.runner(max_num_batched_tokens=subject.m.backend.max_cols or 2048), reqs)
-    assert drive(subject.runner(max_num_batched_tokens=budget), reqs) == whole
-
-
-def test_a_turn_served_from_the_cache_gives_the_tokens_of_a_cold_run(subject):
-    """Cache hit vs cold: turn 2 (turn 1's prompt and reply and a new message) reads turn 1's cached prefix, with another conversation
-    between, and continues as a run with no cache does; it did hit."""
-    e = subject.runner()
-    if not e.cfg.prefix_cache:
-        pytest.skip("this handle keeps no prefix cache (a pair without state_restore, or no paged KV)")
-    cold = subject.runner(prefix_cache=False)
-    t1 = subject.prompt(1, subject.ctx // 3)
-    reply = drive(e, [("t1", t1, SP(max_tokens=8))])["t1"]
-    drive(e, [("other", subject.prompt(2, subject.ctx // 4), SP(max_tokens=8))])
-    t2 = t1 + reply + subject.prompt(3, 5)
-    for i, sp in enumerate((SP(max_tokens=8), SP(max_tokens=8, temperature=0.7, seed=3))):
-        hit = e.metrics()["prefix_hit_tokens"]
-        got = drive(e, [(f"t2{i}", t2, sp)])[f"t2{i}"]
-        assert e.metrics()["prefix_hit_tokens"] - hit >= len(t1) // 2, "turn 2 hit the cache"
-        assert got == drive(cold, [("c", t2, sp)])["c"]
-    e.check()
-
-
-def test_a_rollout_logprob_is_the_logprob_prefill_scores(subject):
-    """What an RL trainer needs: the log-probability of each sampled token is the same alone and batched, and equals the one scoring the
-    sequence (prefill rows, no cache) gives it (goethe_engine.rl.check; `goethe-engine rl check` on a pack)."""
-    from goethe_engine import numerics_kw as NK, rl
-    if NK.ORDER.index(NK.tier(subject.m.backend)) < NK.ORDER.index("invariant"):
-        pytest.skip("a tolerance bucket owes no bitwise logprobs")
-    if not subject.runner().caps["logits"]:
-        pytest.skip("this handle returns device tokens only: no host logits to score")
-    m = copy.copy(subject.m)   # the handle's backend, a runner in rl mode (its logprobs are the host's, never a device's)
-    m._mode = "rl"
-    m._configure(dict(max_model_len=subject.ctx))
-    r = rl.check(m.runner, requests=min(4, subject.lanes), tokens=6)
-    assert r["ok"], r
-
-
-def test_one_request_gives_one_output_over_many_trials(subject):
-    """unique=1: a greedy and a seeded request, each run TRIALS times among random neighbours, step budgets and arrival times (and a warm
-    cache), give one set of tokens."""
-    rng, outs = random.Random(0), {"greedy": set(), "seeded": set()}
-    probes = {"greedy": SP(max_tokens=14), "seeded": SP(max_tokens=14, temperature=0.9, top_p=0.95, seed=42)}
-    prompt = subject.prompt(9, subject.ctx // 4)
-    budgets = [16, 24, 64, subject.m.backend.max_cols or 2048]
-    for t in range(TRIALS):
-        kind = "greedy" if t % 2 == 0 else "seeded"
-        others = [(f"n{j}", subject.prompt(j + 20 * t, rng.randint(2, subject.ctx // 2)),
-                   SP(max_tokens=rng.randint(1, 12), temperature=rng.choice([0.0, 0.7]), seed=rng.randrange(1 << 30)))
-                  for j in range(rng.randint(0, subject.lanes - 1))]
-        e = subject.runner(max_num_batched_tokens=rng.choice(budgets))
-        got = drive(e, others + [("p", prompt, probes[kind])], stagger={"p": rng.randint(0, 3)} if others else None)
-        outs[kind].add(tuple(got["p"]))
-        e.check()
-    assert {k: len(v) for k, v in outs.items()} == {"greedy": 1, "seeded": 1}, outs
-
-
-def test_an_abort_gives_its_blocks_back(subject):
-    """Requests aborted while waiting, mid-prefill and mid-decode leave every block free (or cached): free + cached = the pool, as before."""
-    for cache in (False, True):
-        e = subject.runner(prefix_cache=cache and subject.runner().cfg.prefix_cache, max_num_batched_tokens=16)
-        total = e.metrics()["kv_blocks_total"]
-        drive(e, [("w", subject.prompt(0, 20), SP(max_tokens=4))])
-        reqs = mix(subject, subject.lanes + 2, new=40)
-        for r in reqs:
-            e.add_request(*r)
-        for n, r in enumerate(reqs):   # abort one more request after each of the first steps, the rest after
-            e.step()
-            e.abort(r[0])
-        while e.has_work():
-            e.step()
-        m = e.metrics()
-        assert m["kv_blocks_free"] + m["kv_tree_blocks"] == total and m["running"] == m["waiting"] == 0, m
-        e.check()
-        assert not e.live
+    class Leaky(TorchBackend):
+        def step(self, work):
+            out = super().step(work).clone()
+            if len(work) > 1:
+                out[:, 0] += 3.0   # a neighbour moves token 0's logit: a seeded draw changes
+            return out
+    m = RefModel(seed=0)
+    with pytest.raises(C.Nonconformant) as x:
+        C.check(lambda: Leaky(m, 192, 4, max_seqs=8), ctx=96, lanes=4, trials=2, only=("batch",))
+    assert x.value.prop == "batch"
 
 
 # --- HTTP: refusals are coded 400s, a fault is a 503 -------------------------------------------------------------------

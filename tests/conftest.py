@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from goethe_engine import Config, Engine, KVGeometry
+from goethe_engine.backend import Caps
 from goethe_engine.spec import depths, path
 from rtrules import refuse
 
@@ -36,11 +37,11 @@ class FakeBackend:
     wrong ancestor or an uncommitted path changes tokens."""
 
     max_seqs = 1 << 20
-    prefill_invariant = True   # mixed steps: the scheduler tests read them; the canonical schedule has its own tests
-    caps = dict(tree=True, taps={"result_norm": 4})
+    # prefill_invariant: mixed steps: the scheduler tests read them; the canonical schedule has its own tests
+    caps = Caps(tree=True, taps={"result_norm": 4}, commit=True, prefill_invariant=True)
 
     def __init__(self, num_blocks=64, bs=4, vocab=V):
-        self.geometry = KVGeometry(bs, num_blocks, 1, 1, 1)
+        self.geometry = KVGeometry(bs, num_blocks)
         self.vocab_size, self.kv, self.steps, self.released, self.blk = vocab, {}, [], [], {}
         self.fail = False
 
@@ -146,11 +147,12 @@ class FakeTokens(FakeBackend):
 class FakeSpec(FakeBackend):
     """One linear stream that decodes by rounds of 1 .. width tokens, like a pack's target and drafter buckets."""
 
-    paged, spec_width, max_len, max_seqs, caps = False, 4, 200, 1, {}
+    max_seqs, extra = 1, {}   # extra: a subclass's further caps
 
     def __init__(self, width=4):
         super().__init__(200, 1)
         self.spec_width, self.buf, self.n = width, [], 0
+        self.caps = Caps(paged=False, spec_width=width, max_len=200, prefill_invariant=True, **self.extra)
 
     def step(self, work):
         refuse(work)
@@ -172,11 +174,10 @@ class FakePages:
     window ring), valid at one position only. A step on a page whose state is not at w.pos fails, so a stale, shared or
     wrongly restored page changes the run."""
 
-    paged, caps = False, {}
-
     def __init__(self, seqs=4, spare=2, max_len=64, vocab=V, pages=None):
-        self.geometry = KVGeometry(max_len, pages or seqs, 1, 1, 1)
-        self.max_seqs, self.max_len, self.state_pages, self.vocab_size = seqs, max_len, spare, vocab
+        self.geometry = KVGeometry(max_len, pages or seqs)
+        self.max_seqs, self.vocab_size = seqs, vocab
+        self.caps = Caps(paged=False, max_len=max_len, state_pages=spare)
         self.page, self.steps, self.copies = {}, 0, []
 
     def step(self, work):
@@ -211,12 +212,11 @@ class FakeBounded:
     pack keeps as ring and recurrent state), valid at one position. Logits depend on both, so a stale, shared or wrongly
     restored state, or a wrong block table, changes the run."""
 
-    paged, bounded, prefix_cache, caps = True, True, True, {}
-    prefill_invariant = True   # the snapshot tests batch prompts per step
-
     def __init__(self, num_blocks=64, bs=4, seqs=4, spare=2, vocab=V):
-        self.geometry = KVGeometry(bs, num_blocks, 1, 1, 1)
-        self.vocab_size, self.max_seqs, self.max_len, self.state_pages = vocab, seqs, bs * num_blocks, spare
+        self.geometry = KVGeometry(bs, num_blocks)
+        self.vocab_size, self.max_seqs = vocab, seqs
+        # prefill_invariant: the snapshot tests batch prompts per step
+        self.caps = Caps(bounded=True, max_len=bs * num_blocks, state_pages=spare, prefill_invariant=True)
         self.kv, self.state, self.snap, self.steps, self.log = {}, {}, {}, 0, []
 
     def step(self, work):

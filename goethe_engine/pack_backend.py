@@ -1,10 +1,10 @@
-"""Engine-side view of a pack bucket: capabilities (spec.CAPS) and numerics, from the manifest."""
+"""Engine-side view of a pack bucket: capabilities (backend.Caps fields) and numerics, from the manifest."""
 
 RECURRENT = {"fold": "chain", "tree": "tree", "step": "step", "sequence": "step"}  # pack recurrent_commit -> caps
 
 
 def caps_of_bucket(b, spec=None):
-    """Engine capabilities (spec.CAPS) of a target bucket's spec_caps; spec: the pair's policy (device rounds)."""
+    """Engine capabilities (backend.Caps fields) of a target bucket's spec_caps; spec: the pair's policy (device rounds)."""
     sc = b.get("spec_caps") or {}
     rc = [RECURRENT.get(x, x) for x in sc.get("recurrent_commit", [])]
     c = dict(tree="tree" in sc.get("verify", []) and bool(sc.get("tree_mask")), taps={t["node"]: t["n"] for t in sc.get("taps", [])},

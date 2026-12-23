@@ -1,6 +1,7 @@
 """CPU reference encoder-decoder model (torch, the optional extra): RefModel's decoder with cross attention, an encoder over projected
 frames, and its paged backend."""
 import math
+from dataclasses import replace
 
 import torch
 
@@ -73,9 +74,9 @@ class RefSeq2SeqBackend(TorchBackend):
 
     def __init__(self, model, **kw):
         super().__init__(model, **kw)
-        self.cross_geometry = KVGeometry(model.max_frames, self.max_seqs, model.L, model.KVH, model.dh)
+        self.cross_geometry = KVGeometry(model.max_frames, self.max_seqs)
         self.cross, self.enc_frames, self.enc_feat = {}, model.max_frames, model.F
-        self.caps = dict(self.caps, tree=False, taps={})
+        self.caps = replace(self.caps, tree=False, taps={})
         self.stats = dict(encodes=0)
 
     def encode(self, sid, frames):

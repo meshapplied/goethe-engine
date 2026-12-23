@@ -1,8 +1,10 @@
-"""Plugins: the platform backends a pack runs on, the model types the engine serves, and the device mesh a backend opens on.
+"""Plugins: the platform backends a pack runs on, the model types the engine serves, the modes and host drafters of the decoder engine,
+and the device mesh a backend opens on.
 
 platform  a device family and its runtime (Platform: backend factory, device query with its arch rule, free memory, availability,
-          the parallel axes it runs as rank handles in lockstep): cuda (gc-c, abi/gc.h) now; metal is a spike (mlx executor, reference models only); rocm, vulkan are registered stubs that refuse
-mode      a way to run the decoder engine, a composition of its own primitives (rl: rollouts a trainer's logprobs match)
+          the parallel axes it runs as rank handles in lockstep): cuda (gc-c, abi/gc.h) now; metal is a spike (mlx executor, reference models only)
+mode      a way to run the decoder engine, a composition of its own primitives (an engine.Mode: rl, rollouts a trainer's logprobs match)
+drafter   a host drafter factory (spec.Drafter): ngram, tree (drafters.py)
 model type  how a model is served: decoder (Engine: prefill, decode, speculative rounds), embedding (EmbedRunner: one pooled encoder
           pass per sequence, no decode loop), encoder-decoder (Seq2SeqRunner: the encoder once per sequence into a cross KV pool, then
           the Engine loop; whisper-style ASR, nemotron speech), media (MediaRunner: prompt chunks, media items encoded into rows by the
@@ -11,9 +13,12 @@ mesh      devices and parallel axes (dp tp pp ep sp); the API takes a mesh every
           any sizes, are prod(sizes) rank handles behind one MeshBackend (mesh.py) where the platform runs every one of them and the pack
           declares that mesh; Mesh.groups is the one collective plan (each rank's group and rank along each axis); the rest refuse typed
 
-A new platform, model type or parallel axis is one entry here plus its module; nothing else names them."""
+Each table is the core's entries plus the entry points installed packages declare in its group (goethe_engine.platforms, .modes,
+.model_types, .drafters; importlib.metadata), each loaded when first named: a plugin needs no edit here. A parallel axis is an entry
+of pack.MESH_AXES."""
 import ctypes
 from concurrent.futures import ThreadPoolExecutor
+from importlib.metadata import entry_points
 import json
 import math
 import os
@@ -97,15 +102,71 @@ def _media(backend, cfg):
     return MediaRunner(backend, cfg)
 
 
-def _rl(engine):
-    from .rl import enter
-    enter(engine)
+def _rl():
+    from .rl import RL
+    return RL()
 
 
-PLATFORMS = {"cuda": Platform(_gc_c, P.device, P.device_free, _cuda_available, axes=frozenset({"tp", "ep"}), mesh_id=lambda pack, mesh: unique_id()), "rocm": None, "vulkan": None,
-             "metal": Platform(_metal, _metal_device, lambda i: None, _metal_available)}  # None: planned
-MODES = {"rl": _rl}   # Engine(mode=) -> the function that puts a built engine in that mode (rl.py)
-MODEL_TYPES = {"decoder": _decoder, "encoder-decoder": _seq2seq, "embedding": _embedding, "media": _media}  # model.type -> runner factory (None: planned)
+def _ngram(**kw):
+    from .drafters import NgramDrafter
+    return NgramDrafter(**kw)
+
+
+def _tree(m, **kw):
+    from .drafters import TreeDrafter
+    return TreeDrafter(m, **kw)
+
+
+class Table(dict):
+    """A registry: the core's entries, then the entry points of group that installed packages declare, each loaded the first time its
+    name is used and checked to be a kind (else a callable); a core entry wins over a plugin's of the same name. One metadata scan per
+    table, on the first name the core lacks."""
+
+    def __init__(self, group, core, kind=None):
+        super().__init__(core)
+        self.group, self.kind, self._eps = group, kind, None
+
+    def _plugins(self):
+        if self._eps is None:
+            self._eps = {ep.name: ep for ep in entry_points(group=self.group)}
+        return self._eps
+
+    def __missing__(self, name):
+        ep = self._plugins().get(name)
+        if ep is None:
+            raise KeyError(name)
+        v = ep.load()
+        if not (isinstance(v, self.kind) if self.kind else callable(v)):
+            raise TypeError(f"{self.group} plugin {name!r}: {type(v).__name__}, not a {self.kind.__name__ if self.kind else 'callable'}")
+        self[name] = v
+        return v
+
+    def __contains__(self, name):
+        return dict.__contains__(self, name) or name in self._plugins()
+
+    def __iter__(self):
+        return iter(list(dict.keys(self)) + sorted(n for n in self._plugins() if not dict.__contains__(self, n)))
+
+    def get(self, name, default=None):
+        return self[name] if name in self else default
+
+    def keys(self):
+        return list(self)
+
+    def items(self):
+        return [(k, self[k]) for k in self]
+
+    def values(self):
+        return [self[k] for k in self]
+
+
+PLATFORMS = Table("goethe_engine.platforms", {"cuda": Platform(_gc_c, P.device, P.device_free, _cuda_available, axes=frozenset({"tp", "ep"}),
+                                                               mesh_id=lambda pack, mesh: unique_id()),
+                                              "metal": Platform(_metal, _metal_device, lambda i: None, _metal_available)}, Platform)
+MODES = Table("goethe_engine.modes", {"rl": _rl})   # Engine(mode=) -> () -> its engine.Mode hooks (rl.py)
+MODEL_TYPES = Table("goethe_engine.model_types", {"decoder": _decoder, "encoder-decoder": _seq2seq, "embedding": _embedding,
+                                                  "media": _media})   # model.type -> runner factory
+DRAFTERS = Table("goethe_engine.drafters", {"ngram": _ngram, "tree": _tree})   # name -> host drafter factory (spec.Drafter)
 
 
 @dataclass(frozen=True)
@@ -148,11 +209,6 @@ class Mesh:
         return out
 
 
-def _planned(kind, name, have):
-    return NotImplementedError(f"{kind} {name}: not implemented yet (goethe-engine serves {kind} {', '.join(have)}); "
-                               f"registered so a plugin can be added in goethe_engine/registry.py")
-
-
 def pack_type(pack):
     """model.type of a pack file's manifest (unverified: it only picks the backend class, which verifies the pack and refuses
     what is not one; an unreadable file reads as the default type so that refusal is the backend's)."""
@@ -174,10 +230,10 @@ def platform_of(pack):
     several visible (or an unreadable pack with several visible platforms) fail closed: pass platform= explicitly."""
     m = _manifest(pack)
     named = sorted({P.axes(b)[0] for b in m["buckets"]}) if m and isinstance(m.get("buckets"), list) else []
-    have = [p for p in named if PLATFORMS.get(p)]
+    have = [p for p in named if p in PLATFORMS]
     if len(have) == 1:
         return have[0]
-    seen = [p for p in (have or [k for k, v in PLATFORMS.items() if v and k != "metal"]) if PLATFORMS[p].available()]  # metal serves no pack: never a fallback guess
+    seen = [p for p in (have or [k for k in PLATFORMS if k != "metal"]) if PLATFORMS[p].available()]  # metal serves no pack: never a fallback guess
     if len(seen) == 1:
         return seen[0]
     raise P.PackError(f"platform: the pack names {named or 'none readable'}, visible plugins {seen or 'none'}; pass platform= explicitly")
@@ -189,9 +245,7 @@ def open_backend(pack, weights, *, mesh=None, platform=None, model_type=None, **
     mesh = mesh or Mesh.single()
     platform = platform or platform_of(pack)
     if platform not in PLATFORMS:
-        raise ValueError(f"platform {platform!r}: one of {sorted(PLATFORMS)}")
-    if PLATFORMS[platform] is None:
-        raise _planned("platform", platform, [k for k, v in PLATFORMS.items() if v])
+        raise ValueError(f"platform {platform!r}: one of {sorted(PLATFORMS)} (a plugin registers more: entry point group {PLATFORMS.group})")
     plat, ranked = PLATFORMS[platform], set(mesh.key) - {"dp"}
     if ranked - plat.axes:
         raise NotImplementedError(f"mesh {mesh.axes}: platform {platform} runs {' '.join(sorted(plat.axes)) or 'no'} parallel axes in lockstep, "
@@ -201,8 +255,8 @@ def open_backend(pack, weights, *, mesh=None, platform=None, model_type=None, **
     if ranked:
         return _open_mesh(pack, weights, mesh, plat, platform, model_type, **kw)
     t = model_type or pack_type(pack)
-    if MODEL_TYPES.get(t) is None:
-        raise _planned("model type", t, [k for k, v in MODEL_TYPES.items() if v])
+    if t not in MODEL_TYPES:
+        raise ValueError(f"model type {t!r}: one of {sorted(MODEL_TYPES)} (a plugin registers more: entry point group {MODEL_TYPES.group})")
     return PLATFORMS[platform].backend(pack, weights, mesh=mesh, model_type=t, **kw)
 
 
@@ -265,6 +319,4 @@ def runner(backend, cfg, **kw):
     t = "embedding" if hasattr(backend, "embed") else "media" if hasattr(backend, "encode_audio") else \
         "encoder-decoder" if hasattr(backend, "encode") else \
         model_type(m if isinstance(m, dict) else None)
-    if MODEL_TYPES[t] is None:
-        raise _planned("model type", t, [k for k, v in MODEL_TYPES.items() if v])
     return MODEL_TYPES[t](backend, cfg, **kw)

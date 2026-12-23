@@ -127,3 +127,18 @@ def test_registry_dp_only():
         R.open_backend("x.gcpack", [], mesh=R.Mesh((0, 1), {"dp": 2}), platform="cuda")
     with pytest.raises(NotImplementedError, match="platform cuda runs ep tp parallel axes in lockstep, not pp"):
         R.open_replicas("x.gcpack", [], R.Mesh((0, 1), {"pp": 2}), platform="cuda")
+
+
+def test_a_replica_set_forwards_only_reads_and_refuses_a_weight_update_typed():
+    from goethe_engine.errors import Refused
+    r = rs(2)
+    try:
+        assert r.backend is r.engines[0].backend and r.cfg is r.engines[0].cfg and r.mode is None
+        with pytest.raises(Refused, match="replica"):
+            r.update_weights({})
+        r.engines[0].poke = lambda: None
+        with pytest.raises(AttributeError):
+            r.poke
+        assert not hasattr(ReplicaSet, "__getattr__")
+    finally:
+        r.close()

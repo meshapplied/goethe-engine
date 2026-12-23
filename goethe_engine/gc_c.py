@@ -14,8 +14,8 @@ import threading
 import numpy as np
 
 from . import index as I, numerics_kw as NK, pack as P, sign
-from .backend import KVGeometry, Work as W
-from .errors import DeviceFault, Refused
+from .backend import Caps, KVGeometry, Work as W
+from .errors import DeviceFault
 from .pack_backend import caps_of_bucket, numerics_of
 from .spec import cell_rate, rounds_off
 
@@ -474,7 +474,7 @@ class GcBackend:
         restore = (b.get("spec_caps") or {}).get("state_restore") is True   # a pair whose pack declares snapshot restore keeps a prefix cache
         self.prefix_cache = (not self.spec or restore) and ((self.paged and not self.bounded) or self.state_pages > 0)
         self.vocab_size, self.max_seqs, self.max_len, self.feat_width = lo.vocab, lo.max_seqs, lo.max_ctx, lo.feat_width
-        self.geometry = KVGeometry(lo.block_size, lo.num_blocks, lo.layers, lo.kv_heads, lo.head_dim,   # past gc.h's enum: the attn row's format
+        self.geometry = KVGeometry(lo.block_size, lo.num_blocks,   # past gc.h's enum: the attn row's format
                                    KV_DTYPE.get(lo.kv_dtype) or next((g["format"] for b in self.loaded if b["role"] == "target"
                                                                       for g in P.state_groups(b) if g.get("attn")), "f16"))
         self.max_cols = lo.max_cols
@@ -488,13 +488,14 @@ class GcBackend:
         self.spec_prev_token = bool(self.async_step and self.spec and (b.get("spec_caps") or {}).get("prev_token"))
         self.flat_batch = bool(lo.flags & L_FLAT)
         self.graph_buckets = tuple(int(lo.graph_buckets[i]) for i in range(min(int(lo.n_graph_buckets), 16)) if lo.graph_buckets[i])
+        self.spec_width, self.host_rows = 0, False
         if lo.flags & L_SPEC:
             self.spec_width = lo.spec_width
             self.host_rows = True   # gc.h: GC_S_HOST_LOGITS serves any plain item; rt.cu refuses only a round in such a step
             self.max_len = lo.max_ctx - 2 * lo.spec_width - 2
         if lim:
             self.max_len, self.limit = min(self.max_len, lim[0]), lim   # the engine refuses longer sequences (max_model_len)
-        self.caps = caps_of_bucket(b, dict(kind=pol["kind"]) if self.spec else None)
+        self.spec_caps = caps_of_bucket(b, dict(kind=pol["kind"]) if self.spec else None)
         # a pair's acceptance rules a request may pick, its default first: every declared one where the runtime reads GC_W_REJECT per item
         # (1.4), else the one its open policy fixes
         sc, per_item = b.get("spec_caps") or {}, (self.L.gc_abi_version() & 0xFFFF) >= 4
@@ -509,6 +510,16 @@ class GcBackend:
         if self.spec_off:
             self._say(f"speculative rounds off at {sorted(self.spec_off)} active sequences: faster without them, as pack check measured")
         self._init_bufs()
+
+    @property
+    def caps(self):
+        """The Backend port's Caps, from this handle's layout and bucket (read live: pack check turns device sampling off on an open handle)."""
+        return Caps(**self.spec_caps, commit=True, paged=self.paged, bounded=self.bounded, state_pages=self.state_pages, cache_unit=self.cache_unit or (1, 1),
+                    prefix_cache=self.prefix_cache, max_len=self.max_len, max_cols=self.max_cols, prefill_rows=self.prefill_rows,
+                    prefill_invariant=self.prefill_invariant, spec_width=self.spec_width, spec_prev_token=self.spec_prev_token,
+                    host_rows=self.host_rows, accepts=self.accepts or ("exact",), spec_off=self.spec_off, device_sample=self.device_sample,
+                    device_bitmask=self.device_bitmask, device_params=self.device_params, async_step=self.async_step,
+                    graph_buckets=self.graph_buckets, numerics=self.numerics)
 
     def encode_media(self, grid, patches):
         """gc.h 1.6: float16 rows [sum of t * h * w / merge^2, rows_dim * (1 + deepstack)] of items with grid [n, 3] (t, h, w) and
@@ -580,11 +591,11 @@ class GcBackend:
         nb, bs = self.geometry.num_blocks, self.geometry.block_size
         full = list(range(min(nb, -(-self.layout.max_ctx // bs))))   # one context's block table, shared: the rows are scratch
         for k in sorted({1, min(self.max_seqs, nb)}):
-            ws = [W(i + 1, [0, 0], 0, full if self.paged else [i], 1, True) for i in range(k)]
+            ws = [W(i + 1, [0, 0], 0, full if self.paged else [i], 1, greedy=True) for i in range(k)]
             try:
                 out = self.step(ws)
                 for samp in (False, True)[:1 + self.device_sample]:
-                    ws = [W(w.sid, [t[-1]], w.pos + len(w.tokens) - 1 + len(t), w.blocks, 1, not samp, True, sample=samp, temperature=float(samp))
+                    ws = [W(w.sid, [t[-1]], w.pos + len(w.tokens) - 1 + len(t), w.blocks, 1, greedy=not samp, spec=True, sample=samp, temperature=float(samp))
                           for w, t in zip(ws, out)]
                     out = self.step(ws)
             finally:
@@ -1007,17 +1018,16 @@ class GcBackend:
 
     def warm_buckets(self, max_cols=None, dummy_block=0):
         """Warm each advertised graph_bucket rung once so graphs are captured before live traffic."""
-        buckets = getattr(self, "graph_buckets", ())
+        buckets = self.graph_buckets
         if not buckets:
             return
-        from .backend import Work as _Work
         lim = min(max_cols, self.layout.max_cols) if max_cols else self.layout.max_cols
         sid = (1 << 63) - 1
         blks = [dummy_block] if self.paged else []
         try:
             for rung in buckets:
                 if rung <= lim:
-                    self.step([_Work(sid, [0], 0, blks, 1, greedy=True)], pad_cols=rung)
+                    self.step([W(sid, [0], 0, blks, 1, greedy=True)], pad_cols=rung)
         finally:
             self.release(sid)
 
@@ -1037,11 +1047,6 @@ class GcBackend:
         self._own()
         self._ck(self.L.gc_copy_blocks(self.h, arr(C.c_uint32, [s for s, _ in pairs]),
                                        arr(C.c_uint32, [d for _, d in pairs]), len(pairs)))
-
-    @property
-    def update_weights(self):
-        """The optional in-place weight update (Backend port): refused, typed, until a runtime ships gc.h's proposed gc_update_weights."""
-        raise Refused("gc-c: no in-place weight update: no runtime exports gc.h's proposed gc_update_weights yet; reopen the pack")
 
     def release(self, sid):
         if hasattr(self, "_blk_cache"):

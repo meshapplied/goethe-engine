@@ -2,8 +2,8 @@ import pytest
 import torch
 
 from goethe_engine import Config, Engine, SamplingParams as P
-from goethe_engine.ref import ModelDrafter, RefModel, TorchBackend
-from hostdraft import NgramDrafter
+from goethe_engine.ref import DraftLM, RefModel, TorchBackend
+from goethe_engine.drafters import NgramDrafter, TreeDrafter
 from conftest import run, toks
 
 DEV = [pytest.param("cpu"), pytest.param("cuda", marks=[pytest.mark.gpu, pytest.mark.skipif(
@@ -33,7 +33,7 @@ def test_greedy_engine_equals_dense_reference(dev, kv):
 def test_spec_decode_with_model_and_ngram_drafters_is_token_exact(dev):
     m, small = RefModel(device=dev), RefModel(d=16, layers=1, heads=2, kv_heads=1, ffn=16, seed=0, device=dev)
     ps = [[3, 9, 27, 14, 3, 9, 27, 14, 3, 9], [5, 1, 5, 1, 5, 1], [30, 31, 2]]
-    for drafter in (ModelDrafter(m), ModelDrafter(small), NgramDrafter()):
+    for drafter in (TreeDrafter(DraftLM(m)), TreeDrafter(DraftLM(small)), NgramDrafter()):
         eng = Engine(TorchBackend(m, 30, 2), Config(max_num_seqs=4, max_num_batched_tokens=12, spec_k=4), drafter=drafter)
         for i, p in enumerate(ps):
             eng.add_request(i, p, P(max_tokens=12))
@@ -42,7 +42,7 @@ def test_spec_decode_with_model_and_ngram_drafters_is_token_exact(dev):
             assert got[(i, 0)] == m.dense(p, 12), (type(drafter).__name__, i)
         assert eng.metrics()["spec_drafted"] > 0
     assert eng.metrics()["spec_accepted"] >= 0
-    exact = Engine(TorchBackend(m, 30, 2), Config(max_num_seqs=4, spec_k=4), drafter=ModelDrafter(m))
+    exact = Engine(TorchBackend(m, 30, 2), Config(max_num_seqs=4, spec_k=4), drafter=TreeDrafter(DraftLM(m)))
     exact.add_request(0, ps[0], P(max_tokens=12))
     run(exact)
     mm = exact.metrics()

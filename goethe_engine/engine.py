@@ -42,41 +42,60 @@ def edits(s):
     return p.min_p, p.repetition_penalty, p.presence_penalty, p.frequency_penalty, ct, p.logit_bias, p.logprobs
 
 
+class Mode:
+    """A mode's hooks: registry.MODES[name]() builds one and Engine(mode=name) calls these, and nothing else of it; off, the engine calls
+    none. A mode composes the engine's public primitives (add_request, step, kv.flush, metrics) and changes the engine only through here."""
+    host_params = frozenset()   # device parameters (caps.device_params) the mode takes back to the host sampler
+
+    def open(self, engine):
+        """Once, on the built idle engine: raise Refused to refuse the open; False turns its prefix cache off."""
+        return True
+
+    def admit(self, params):
+        """The request's SamplingParams as the mode runs it (validated; raise to refuse)."""
+        return params
+
+    def stats(self):
+        """Fields every finished request's stats carry."""
+        return {}
+
+    def update(self, engine, weights):
+        """The job Engine.update_weights queues behind its barrier (a callable run once nothing is in flight; job.result())."""
+        raise Refused("update_weights: this engine's mode does not update weights")
+
+
 class Engine:
     def __init__(self, backend, cfg=None, drafter=None, grammar=None, eos_ids=(), mode=None):
         cfg = cfg or Config()
-        g = backend.geometry
-        spec = bool(getattr(backend, "spec_width", 0))
+        g, c = backend.geometry, caps_of(backend)
+        spec = bool(c.spec_width)
         linear = spec and backend.max_seqs == 1   # single-stream spec pair; batched spec and page packs run many
-        bounded = bool(getattr(backend, "bounded", False))
-        shut = spec and not caps_of(backend)["state_restore"]   # a pair keeps snapshot pages only when its pack restores them
-        snaps = 0 if shut or (getattr(backend, "paged", True) and not bounded) else getattr(backend, "state_pages", 0)
+        shut = spec and not c.state_restore   # a pair keeps snapshot pages only when its pack restores them
+        pages = 0 if shut or (c.paged and not c.bounded) else c.state_pages
         if cfg.max_num_seqs is None or cfg.prefix_cache is None:   # unset knobs follow what the backend can do; explicit ones are checked below
             cfg = replace(cfg, max_num_seqs=(1 if linear else backend.max_seqs) if cfg.max_num_seqs is None else cfg.max_num_seqs,
-                          prefix_cache=(snaps > 0 if bounded or not getattr(backend, "paged", True) else not shut and not caps_of(backend)["recurrent"] and getattr(backend, "prefix_cache", True)) if cfg.prefix_cache is None else cfg.prefix_cache)
+                          prefix_cache=(pages > 0 if c.bounded or not c.paged else not shut and not c.recurrent and c.prefix_cache) if cfg.prefix_cache is None else cfg.prefix_cache)
         if cfg.spec_off is None:   # pack check's measured choice (gc_c reads its spec cell); none: rounds at every batch size
-            cfg = replace(cfg, spec_off=getattr(backend, "spec_off", frozenset()))
+            cfg = replace(cfg, spec_off=c.spec_off)
         if g.dtype != cfg.kv_dtype:
             raise ValueError(f"backend KV dtype {g.dtype} != config {cfg.kv_dtype} (fp8 is an explicit opt-in)")
         if cfg.max_num_seqs > backend.max_seqs:
             raise ValueError("max_num_seqs exceeds the backend's")
-        mc = getattr(backend, "max_cols", None)
-        if mc and cfg.max_num_batched_tokens > mc:   # the runtime refuses a step of more tokens than its max_cols
-            cfg = replace(cfg, max_num_batched_tokens=mc, long_prefill_token_threshold=cfg.long_prefill_token_threshold and min(cfg.long_prefill_token_threshold, mc))
+        if c.max_cols and cfg.max_num_batched_tokens > c.max_cols:   # the runtime refuses a step of more tokens than its max_cols
+            cfg = replace(cfg, max_num_batched_tokens=c.max_cols, long_prefill_token_threshold=cfg.long_prefill_token_threshold and min(cfg.long_prefill_token_threshold, c.max_cols))
         if cfg.max_num_batched_tokens < 1 + cfg.spec_k:
             raise ValueError("token budget below one verify step")
         cfg.__post_init__()
         self.backend, self.cfg, self.grammar, self.eos = backend, cfg, grammar, set(eos_ids)
-        self.width = getattr(backend, "spec_width", 0)
-        self.host_rows = bool(self.width and getattr(backend, "host_rows", False))   # a pair also steps plain rows to host logits, apart from its rounds
-        pages = 0 if shut or (getattr(backend, "paged", True) and not bounded) else getattr(backend, "state_pages", 0)
-        if cfg.prefix_cache and not pages and (shut or bounded or not getattr(backend, "paged", True)):
+        self.width = c.spec_width
+        self.host_rows = bool(self.width and c.host_rows)   # a pair also steps plain rows to host logits, apart from its rounds
+        if cfg.prefix_cache and not pages and (shut or c.bounded or not c.paged):
             raise ValueError("backend has no prefix cache: no paged KV and no snapshot pages")
-        if cfg.max_model_len > getattr(backend, "max_len", cfg.max_model_len):
-            raise ValueError(f"max_model_len exceeds the backend's {backend.max_len}")
-        self.caps = caps_of(backend)
-        self.accepts = tuple(getattr(backend, "accepts", None) or ("exact",))
-        if self.caps["recurrent"] and cfg.prefix_cache and not pages:
+        if c.max_len is not None and cfg.max_model_len > c.max_len:
+            raise ValueError(f"max_model_len exceeds the backend's {c.max_len}")
+        self.caps = c
+        self.accepts = c.accepts or ("exact",)
+        if c.recurrent and cfg.prefix_cache and not pages:
             raise ValueError("backend has recurrent state: a prefix-cache hit would skip the rows that build it")
         if drafter is not None:
             r = check(self.caps, getattr(drafter, "needs", {}), cfg.spec_k)
@@ -86,42 +105,53 @@ class Engine:
         self.drafter, self.feats, self.cols = drafter, bool(need), None
         if need and need[:1] != ("layers",):
             off, at = 0, {}
-            for k, n in self.caps["taps"].items():
+            for k, n in c.taps.items():
                 at[k], off = range(off, off + n), off + n
             self.cols = np.array([c for k in need for c in at[k]])
-        self.kv = KVManager(g.num_blocks, g.block_size, cfg.prefix_cache, pages, bounded, *(getattr(backend, "cache_unit", None) or (1, 1)))
-        self.sched = Scheduler(cfg, self.kv, drafter, bool(self.width), backend.vocab_size, max(1, self.width),
-                           getattr(backend, "prefill_rows", None), bool(getattr(backend, "prefill_invariant", False)))
+        self.kv = KVManager(g.num_blocks, g.block_size, cfg.prefix_cache, pages, c.bounded, *c.cache_unit)
+        self.sched = Scheduler(cfg, self.kv, drafter, bool(self.width), backend.vocab_size, max(1, self.width), c.prefill_rows, c.prefill_invariant)
         self.inbox, self.live, self.ids = deque(), {}, itertools.count(1)   # next() is atomic: handler threads add, the loop thread forks
         self.m = dict(steps=0, prompt_tokens=0, generation_tokens=0, prefix_hit_tokens=0, aborted=0, errors=0,
                       spec_drafted=0, spec_accepted=0, spec_invalid=0, spec_rounds=0)
         self._out = {}
         self.stepped, self.step_s = time.monotonic(), None   # when the last step finished (serve's watchdog); the smoothed device step time
         self._sp, self.spec_window = {}, deque(maxlen=64)    # per live sequence [rounds, accepted, drafted]; the last 64 finished requests
-        self._async = bool(getattr(backend, "async_step", False))
-        self._spec_chain = bool(getattr(backend, "spec_prev_token", False))   # a spec round with GC_W_PREV_TOKEN takes its token and position from the device
-        self._dev_sample = bool(getattr(backend, "device_sample", False))
-        self._dev_bitmask = bool(getattr(backend, "device_bitmask", False))
+        self._async = c.async_step
+        self._spec_chain = c.spec_prev_token   # a spec round with GC_W_PREV_TOKEN takes its token and position from the device
+        self._dev_sample = c.device_sample
+        self._dev_bitmask = c.device_bitmask
         # host parameters a token row applies on the device (gc.h 1.5; allowed_token_ids as its bitmask)
-        self._dev_params = frozenset(getattr(backend, "device_params", ())) | ({"allowed_token_ids"} if self._dev_bitmask else set())
+        self._dev_params = frozenset(c.device_params) | ({"allowed_token_ids"} if self._dev_bitmask else set())
         self._inflight = None        # (items, work, handle) currently executing on device
         self._inflight_sids = set()
         self._discard = {}           # sid -> Sequence deferred release while still in _inflight
         self._why = {}               # sid -> why its own work failed this step (_own); its "error" finish says it
         self._faults = 0             # backend calls in a row that failed naming no request (FAULT_STEPS stops the engine)
-        self.mode, self.policy, self.admit = mode, None, None   # a mode (registry.MODES) sets what it needs; off, they stay None
+        self.mode, self.hooks = mode, None   # the mode's name and its Mode hooks (registry.MODES); off, None
         if mode:
             from .registry import MODES
             if mode not in MODES:
                 raise InvalidParameter(f"mode {mode!r}: one of {', '.join(MODES)}", "mode")
-            MODES[mode](self)
+            hooks = MODES[mode]()
+            if not isinstance(hooks, Mode):
+                raise TypeError(f"mode {mode!r}: registry.MODES builds an engine.Mode, not {type(hooks).__name__}")
+            self.hooks = hooks
+            self._dev_params -= hooks.host_params
+            if not hooks.open(self):
+                self.kv.cache = self.kv.snaps = None
+                self.cfg = replace(self.cfg, prefix_cache=False)
+
+    @property
+    def policy(self):
+        """The weights' version {version, sha256} a mode that versions a policy (rl) reports; None otherwise."""
+        return self.hooks.stats().get("policy") if self.hooks else None
 
     def add_request(self, rid, prompt, params=None):
         """Validate now (ValueError), enqueue for the next step. Safe to call from another thread."""
         params = params or SamplingParams()
         params.validate()
-        if self.admit:
-            params = self.admit(params)
+        if self.hooks:
+            params = self.hooks.admit(params)
         if rid in self.live:
             raise ValueError(f"duplicate request id {rid}")
         if not prompt or not all(0 <= t < self.backend.vocab_size for t in prompt):
@@ -133,7 +163,7 @@ class Engine:
         if not params.max_tokens and params.n > 1:
             raise InvalidParameter("max_tokens 0 scores the prompt: it has one answer, n must be 1", "n")
         acc = params.accept or self.accepts[0]   # a device pair's rounds accept per request what its runtime serves (accepts)
-        if params.temperature > 0 and (acc not in self.accepts if self.width else acc == "rejection" and not self.caps["logits"]):
+        if params.temperature > 0 and (acc not in self.accepts if self.width else acc == "rejection" and not self.caps.logits):
             raise UnsupportedParameter(f"accept {acc!r} refused: " + (f"this pair's device rounds accept {', '.join(self.accepts)}" if self.width else
                                        "rejection needs target logits, backend returns device tokens only"), "accept")
         if params.accept is None:
@@ -143,7 +173,7 @@ class Engine:
         # The host sampler applies these to the request's logits, so a speculative walk samples each node from the processed target row
         # with that node's history (exact and rejection acceptance stay exact); a backend without logits (device rounds) refuses them.
         h = params.host_only
-        if h and not (self.caps["logits"] or self.host_rows):
+        if h and not (self.caps.logits or self.host_rows):
             raise UnsupportedParameter(f"{h}: the engine applies it to the request's logits, and this backend returns device tokens only", h)
         if any(t >= self.backend.vocab_size for t, _ in params.logit_bias):
             raise InvalidParameter("logit_bias names a token outside the vocabulary", "logit_bias")
@@ -175,12 +205,9 @@ class Engine:
     def update_weights(self, weights):
         """Swap the backend's weights in place between steps (rl mode): returns a job (rl.Update) that runs once the requests already
         queued have finished, while the ones queued later wait; job.result() is the new policy {version, sha256} or the refusal."""
-        if self.policy is None:
+        if self.hooks is None:
             raise Refused("update_weights: this engine does not version a policy (Engine(mode=\"rl\"))")
-        if getattr(self.backend, "update_weights", None) is None:   # a backend with a refusal of its own (gc-c) raises it on access
-            raise Refused("this backend cannot update its weights in place")
-        from .rl import Update
-        job = Update(weights)
+        job = self.hooks.update(self, weights)
         self.inbox.append(("idle", job))
         return job
 
@@ -193,18 +220,17 @@ class Engine:
 
     def warm(self):
         """Warm each advertised graph_bucket rung once (safe when idle; borrows one pool block if paged)."""
-        fn = getattr(self.backend, "warm_buckets", None)
-        if not fn or not getattr(self.backend, "graph_buckets", ()):
+        if not self.caps.graph_buckets:
             return
         if self._inflight:
             self._drain_inflight()
         blk = 0
         took = False
-        if getattr(self.backend, "paged", True) and self.kv.pool.free:
+        if self.caps.paged and self.kv.pool.free:
             blk, = self.kv.pool.take(1)
             took = True
         try:
-            fn(self.cfg.max_num_batched_tokens, dummy_block=blk)
+            self.backend.warm_buckets(self.cfg.max_num_batched_tokens, dummy_block=blk)
         finally:
             if took:
                 self.kv.pool.decref(blk)
@@ -213,7 +239,8 @@ class Engine:
         while self.inbox:
             op, x = self.inbox.popleft()
             if op == "add":
-                self.sched.add(x)
+                if not x.finished:   # aborted while queued (behind an update's barrier): its add is void
+                    self.sched.add(x)
             elif op == "idle":   # a barrier: x(engine) runs once nothing is in flight or waiting; what was queued after it waits for it
                 if self._inflight or self.sched.running or self.sched.waiting:
                     for o, rid in list(self.inbox):   # an abort is not work: it stops what is live now, not after the barrier
@@ -245,8 +272,8 @@ class Engine:
             o.finished, o.finish_reason, o.error = True, reason, error
             o.stats = dict(prompt_tokens=s.nprompt, completion_tokens=s.nout, cached_tokens=s.hit or 0,
                            computed_prefill_tokens=s.prefilled, preemptions=s.preemptions, seed=s.seed)
-            if self.policy:
-                o.stats["policy"] = self.policy
+            if self.hooks:
+                o.stats.update(self.hooks.stats())
 
     def _finish(self, s, reason, error=None):
         if s.finished:
@@ -332,9 +359,10 @@ class Engine:
                     use_samp = True
             total_want += want
             kept.append(it)
-            work.append(Work(s.sid, tokens, pos, s.blocks, want, greedy, spec, parents, feats_on,
-                             use_samp, temperature, p.top_p, p.top_k, s.seed, s.nout, bm, False, s.blocks_ver,
-                             spec and use_samp and temperature > 0 and p.accept == "rejection", edits(s) if use_samp and dev else None))
+            work.append(Work(s.sid, tokens, pos, s.blocks, want, greedy=greedy, spec=spec, parents=parents, feats=feats_on,
+                             sample=use_samp, temperature=temperature, top_p=p.top_p, top_k=p.top_k, seed=s.seed, step_idx=s.nout,
+                             bitmask=bm, blocks_ver=s.blocks_ver, reject=spec and use_samp and temperature > 0 and p.accept == "rejection",
+                             edits=edits(s) if use_samp and dev else None))
         return work, total_want, kept
 
     def _validate(self, work, total_want, logits):
@@ -373,7 +401,7 @@ class Engine:
                 return False                                    # ids could chain by copying their fields)
             if not (w.greedy or w.sample) or s.nout + 1 >= s.limit:
                 return False
-            if self.width and (not (w.greedy or (w.sample and self.caps["round_step"])) or s.params.stop_sequences):
+            if self.width and (not (w.greedy or (w.sample and self.caps.round_step)) or s.params.stop_sequences):
                 return False
             pos, rows = self._chain_rows(s, w)
             if rows > self.cfg.max_model_len:
@@ -403,10 +431,10 @@ class Engine:
             pairs = self.kv.reserve(s, rows)
             assert pairs == [], "chained reserve must not copy or fail"
             next_items.append(Item(s, 1, _EMPTY_TREE, it.spec))
-            next_work.append(Work(s.sid, [0], pos, s.blocks, 1, w.greedy, it.spec, None, False,
-                                  w.sample, w.temperature, w.top_p, w.top_k, w.seed,
-                                  pos - s.nprompt + 1 if self.width else w.step_idx + 1,   # a pair's step follows its placeholder position
-                                  None, True, s.blocks_ver, w.reject))
+            next_work.append(Work(s.sid, [0], pos, s.blocks, 1, greedy=w.greedy, spec=it.spec, sample=w.sample, temperature=w.temperature,
+                                  top_p=w.top_p, top_k=w.top_k, seed=w.seed,
+                                  step_idx=pos - s.nprompt + 1 if self.width else w.step_idx + 1,   # a pair's step follows its placeholder position
+                                  prev_token=True, blocks_ver=s.blocks_ver, reject=w.reject))
         return next_items, next_work
 
     def _complete(self, items, work, total_want, handle, skip_rids=None, skip_sids=None):
@@ -498,7 +526,7 @@ class Engine:
                     if it.seq.restore is not None:
                         self.backend.restore_state(it.seq.restore, it.seq.sid)
                         it.seq.restore = None
-            if self._async and "step" not in self.backend.__dict__ and len(self._groups(items, work)) == 1:   # host-logit rows step apart (sync)
+            if self._async and len(self._groups(items, work)) == 1:   # host-logit rows step apart (sync)
                 handle = self.backend.step_begin(work)
                 if self._can_chain(items, work, handle[1]):
                     self._chain(items, work)
@@ -786,7 +814,7 @@ class Engine:
                     pth.append(hit)
                     nxt.append(e)
             active = nxt
-        commit = getattr(self.backend, "commit", None)
+        commit = self.caps.commit and self.backend.commit
         for it, _, _, _, pth, _, base, rows in samp:
             s = it.seq
             self.m["spec_accepted"] += len(pth) - 1
@@ -813,12 +841,12 @@ class Engine:
         return [[v[k] for k in sorted(v)] for v in out]
 
     def spec_algorithms(self):
-        """{algorithm: None if this backend runs it, else why not} (spec.ALGOS)."""
-        return compatible(self.caps, max(1, self.cfg.spec_k))
+        """{device round kind (pack.POLICIES): None if this backend runs it, else why not} (spec.compatible)."""
+        return compatible(self.caps)
 
     def numerics(self):
         """The backend's numerics: {contract, bodies, desc} (PackBackend.numerics), None if it does not say."""
-        return getattr(self.backend, "numerics", None)
+        return self.caps.numerics
 
     def metrics(self):
         g, p = self.backend.geometry, self.kv.pool

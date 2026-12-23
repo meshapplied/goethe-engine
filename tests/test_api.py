@@ -104,6 +104,8 @@ def test_a_failed_request_raises(tmp_path, key, mocklib):
     with api.open(pack, w, B=2, sku="mock", trusted=(key.kid,)) as m:
         def boom(work):
             raise RuntimeError("launch: out of memory")
+        m.backend.async_step = False   # the synchronous step: the patched step is the one a runner made now calls
+        m = m.with_config({})
         m.backend.step = boom
         with pytest.raises(RuntimeError, match="out of memory"):
             m.generate([[1, 2, 3]], 4)
@@ -115,6 +117,8 @@ def test_a_request_that_fails_beside_others_leaves_no_work_behind(tmp_path, key,
     ids are 0 .. n - 1 again), never with the last call's tokens mixed in."""
     pack, w, _ = toy_pack(str(tmp_path), key, mocklib)
     with api.open(pack, w, B=2, sku="mock", trusted=(key.kid,)) as m:
+        m.backend.async_step = False   # the synchronous step: the patched step is the one a runner made now calls
+        m = m.with_config({})
         step = m.backend.step
         m.backend.step = lambda work: [[-1] * len(t) if wk.sid == 1 else t for wk, t in zip(work, step(work))]   # sequence 1 has no token
         with pytest.raises(RuntimeError, match="request 0: no valid token"):
