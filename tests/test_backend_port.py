@@ -8,7 +8,7 @@ import pytest
 
 from conftest import FakeBackend
 from goethe_engine import Config, Engine
-from goethe_engine.backend import Caps, KVGeometry, Work
+from goethe_engine.core.backend import Caps, KVGeometry, Work
 
 
 def test_a_renamed_or_untyped_cap_fails_at_open():
@@ -44,7 +44,7 @@ def test_kv_geometry_holds_what_the_engine_uses():
 
 
 def test_the_engine_reads_no_backend_name_outside_caps_of():
-    root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "goethe_engine")
+    root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "goethe_engine", "core")
     probe = re.compile(r"(getattr|hasattr)\((self\.)?backend\b|backend\.__dict__")
     for f in ("engine.py", "scheduler.py", "kv.py", "sampling.py"):
         src = open(os.path.join(root, f)).read()

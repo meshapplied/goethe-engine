@@ -5,8 +5,8 @@ import os
 
 import pytest
 
-from goethe_engine import pack as P
-from goethe_engine.gc_c import GcBackend
+from goethe_engine.pack import manifest as PM, select as PS, verify as PV
+from goethe_engine.backends.gc.backend import GcBackend
 from toypack import parts, toy_pack
 
 
@@ -20,13 +20,13 @@ def toy_parts(d, key, lib):
 def test_written_packs_stage_and_open(tmp_path, key, mocklib):
     m, blobs, w = toy_parts(str(tmp_path / "src"), key, mocklib)
     p3 = str(tmp_path / "w3.gcpack")
-    P.write(p3, m, blobs)
+    PV.write(p3, m, blobs)
     key.sign_pack(p3)
     be = GcBackend(p3, w, sku="mock", trusted=(key.kid,), B=8)
     assert be.bucket["ncol"] == 8
     be.close()
     p4, store = str(tmp_path / "w4.gcpack"), str(tmp_path / "store")
-    raw = P.write(p4, dict(m, abi="4.0.0"), blobs, store=store)
+    raw = PV.write(p4, dict(m, abi="4.0.0"), blobs, store=store)
     key.sign_pack(p4)
     pins = json.loads(raw)["blob_raw"]
     assert sorted(pins.values()) == sorted(len(b) for b in blobs)          # raw sizes pinned from the data, never typed in
@@ -49,8 +49,8 @@ def test_write_refuses_and_leaves_nothing(tmp_path, key, mocklib, bad, why):
     m, blobs = toy_parts(str(tmp_path / "src"), key, mocklib)[:2]
     out = tmp_path / "out"
     out.mkdir()
-    with pytest.raises(P.PackError, match=why):
-        P.write(str(out / "x.gcpack"), *bad(m, blobs))
+    with pytest.raises(PM.PackError, match=why):
+        PV.write(str(out / "x.gcpack"), *bad(m, blobs))
     assert os.listdir(out) == []
 
 
@@ -73,7 +73,7 @@ def test_pick_sku_prefers_the_native_arch_over_older_family_code():
     m = dict(cuda="12.8", buckets=[dict(sku=s, requires=dict(arch=a, cc=cc, sms=1, name=s, smem_block=0))
                                    for s, (a, cc) in ARCHES.items()])
     for name, cc, sms, want in DEVICES:
-        dev = dict(name=name, cc=cc, sms=sms, smem_block=101376, cuda="13.0", arch_ok=P.cuda_arch_ok)
-        assert P.pick_sku(m, dev) == want, name
+        dev = dict(name=name, cc=cc, sms=sms, smem_block=101376, cuda="13.0", arch_ok=PS.cuda_arch_ok)
+        assert PS.pick_sku(m, dev) == want, name
     ptx = dict(m, buckets=m["buckets"] + [dict(sku="ptx", requires=dict(arch="compute_80", cc="8.0", sms=1, name="ptx"))])
-    assert P.pick_sku(ptx, dict(name="A100", cc="8.0", sms=108, cuda="13.0", arch_ok=P.cuda_arch_ok)) == "sm80"   # SASS before JIT
+    assert PS.pick_sku(ptx, dict(name="A100", cc="8.0", sms=108, cuda="13.0", arch_ok=PS.cuda_arch_ok)) == "sm80"   # SASS before JIT

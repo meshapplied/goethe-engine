@@ -21,11 +21,11 @@ test = ["pytest", "pytest-timeout", "pytest-xdist", "jsonschema", "torch"]
 [project.scripts]
 goethe-engine = "goethe_engine.cli:main"
 
-[tool.setuptools]
-packages = ["goethe_engine"]
+[tool.setuptools.packages.find]
+include = ["goethe_engine*"]
 
 [tool.setuptools.package-data]
-goethe_engine = ["spec/*.json", "spec/params/*.json", "spec/proto/*"]
+"goethe_engine.pack" = ["schema/*.json", "schema/params/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

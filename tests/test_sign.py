@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from goethe_engine import sign
+from goethe_engine.pack import sign
 from toypack import Key
 
 

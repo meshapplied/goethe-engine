@@ -6,7 +6,11 @@ import shutil
 
 import pytest
 
-from goethe_engine import __version__, api, build as B, index as I, pack as P, sign
+from goethe_engine.pack import build as B
+from goethe_engine import check as CK
+from goethe_engine.pack import cli as PC, manifest as PM, verify as PV
+from goethe_engine import __version__, api
+from goethe_engine.pack import index as I, sign
 from toypack import DRAFT, KV1, TARGET, gguf
 
 CAPS = dict(verify=["linear"], tree_mask=False, verify_widths=[4], max_nodes=4, max_beam=1, recurrent_commit=[],
@@ -96,19 +100,19 @@ def test_unchanged_buckets_carry_proof_and_skip_rerunning(tmp_path, key, mocklib
     pack, w, dw = build_toy(tmp_path / "p1", key, mocklib, spec_pairs=spec_pairs)
     w_args = [w, dw] if spec_pairs else [w]
     with pytest.raises(SystemExit) as first:
-        P.main(["check", pack, "--weights", *w_args, "--sku", "mock"])
+        PC.main(["check", pack, "--weights", *w_args, "--sku", "mock"])
     assert first.value.code == 0
     r1 = json.load(open(pack + ".check.json"))["arches"]["sm_120a"]
     want_buckets = sorted(set(r1["targets"]) | set(r1["pairs"]))
     assert r1["carried_buckets"] == []
     assert set(r1["bucket_proof_keys"]) == set(want_buckets)
-    assert all(P.HEX.match(v) for v in r1["bucket_proof_keys"].values())
+    assert all(PM.HEX.match(v) for v in r1["bucket_proof_keys"].values())
 
     # Re-running pack check beside the existing PACK.check.json carries every bucket and opens 0 handles.
     opened = spy_opens(monkeypatch)
     capsys.readouterr()
     with pytest.raises(SystemExit) as second:
-        P.main(["check", pack, "--weights", *w_args, "--sku", "mock"])
+        PC.main(["check", pack, "--weights", *w_args, "--sku", "mock"])
     err = capsys.readouterr().err
     r2 = json.load(open(pack + ".check.json"))["arches"]["sm_120a"]
     assert second.value.code == 0 and opened == [] and "opened the pack 0 times" in err
@@ -122,21 +126,21 @@ def test_tolerance_bucket_requires_a_carried_kl_result(monkeypatch):
     bucket = dict(id=bid, role="target", requires={"arch": "sm_120a"}, batch=True, lanes=8, determinism="tolerance", act="a8", kv="f16",
                   invariant_over=[], spec_caps={})
     m = {"buckets": [bucket], "spec": []}
-    monkeypatch.setattr(B, "bucket_proof_key", lambda *args, **kwargs: "f" * 64)
+    monkeypatch.setattr(CK, "bucket_proof_key", lambda *args, **kwargs: "f" * 64)
     prior = dict(targets=[bid], pairs=[], bucket_proof_keys={bid: "f" * 64}, proved={})
 
-    assert B._carryable(prior, m, "sm_120a") == {}
-    prior["tol"] = {bid: B.TOL_KL + 0.01}
-    assert B._carryable(prior, m, "sm_120a") == {}
+    assert CK._carryable(prior, m, "sm_120a") == {}
+    prior["tol"] = {bid: CK.TOL_KL + 0.01}
+    assert CK._carryable(prior, m, "sm_120a") == {}
     prior["tol"] = {bid: 0.0}
-    assert B._carryable(prior, m, "sm_120a") == {bid: "f" * 64}
+    assert CK._carryable(prior, m, "sm_120a") == {bid: "f" * 64}
 
     # Paired tolerance buckets and batch_invariant buckets do not record tol and must still carry without it.
     prior_no_tol = dict(targets=[bid], pairs=[], bucket_proof_keys={bid: "f" * 64}, proved={})
-    assert B._carryable(prior_no_tol, {"buckets": [bucket], "spec": [{"target": bid}]}, "sm_120a") == {bid: "f" * 64}
+    assert CK._carryable(prior_no_tol, {"buckets": [bucket], "spec": [{"target": bid}]}, "sm_120a") == {bid: "f" * 64}
     inv_bucket = dict(bucket, prefill_invariant=True, determinism="batch_invariant", invariant_over=["batch"])
     prior_inv = dict(targets=[bid], pairs=[], bucket_proof_keys={bid: "f" * 64}, proved={bid: ["batch"]})
-    assert B._carryable(prior_inv, {"buckets": [inv_bucket], "spec": []}, "sm_120a") == {bid: "f" * 64}
+    assert CK._carryable(prior_inv, {"buckets": [inv_bucket], "spec": []}, "sm_120a") == {bid: "f" * 64}
 
 
 def test_one_byte_change_invalidates_only_changed_bucket_and_carries_untouched(tmp_path, key, mocklib, monkeypatch):
@@ -146,7 +150,7 @@ def test_one_byte_change_invalidates_only_changed_bucket_and_carries_untouched(t
     # 1. Target-only pack: flip 1 byte in K1.8.256's plan -> K1.2.256 carries, K1.8.256 re-runs.
     p1, w1, _ = build_toy(tmp_path / "t1", key, mocklib)
     with pytest.raises(SystemExit) as e1:
-        P.main(["check", p1, "--weights", w1, "--sku", "mock"])
+        PC.main(["check", p1, "--weights", w1, "--sku", "mock"])
     assert e1.value.code == 0
     prior = p1 + ".check.json"
     k1 = json.load(open(prior))["arches"]["sm_120a"]["bucket_proof_keys"]
@@ -154,7 +158,7 @@ def test_one_byte_change_invalidates_only_changed_bucket_and_carries_untouched(t
     p2, w2, _ = build_toy(tmp_path / "t2", key, mocklib, plans=dict(p8='{"b":9}'))
     opened = spy_opens(monkeypatch)
     with pytest.raises(SystemExit) as e2:
-        P.main(["check", p2, "--weights", w2, "--sku", "mock", "--prior", prior])
+        PC.main(["check", p2, "--weights", w2, "--sku", "mock", "--prior", prior])
     assert e2.value.code == 0
     r2 = json.load(open(p2 + ".check.json"))["arches"]["sm_120a"]
     assert r2["carried_buckets"] == ["target.mock.K1.2.256"]
@@ -164,18 +168,18 @@ def test_one_byte_change_invalidates_only_changed_bucket_and_carries_untouched(t
 
     # Prove K1.8.256 genuinely re-runs device checks (catches a batch skew).
     monkeypatch.setenv("GCK_MOCK_BATCH_SKEW", "1")
-    r_skew = B.check(p2, w2, trusted=(key.kid,), sku="mock", prior=prior)
+    r_skew = CK.check(p2, w2, trusted=(key.kid,), sku="mock", prior=prior)
     assert any("not batch invariant" in f and "K1.8.256" in f for f in r_skew["failures"]), r_skew
     monkeypatch.delenv("GCK_MOCK_BATCH_SKEW")
 
     # 2. Paired pack: flip 1 byte in pair K1.4w.256's plan -> K1.4v.256, K1.2.256, K1.8.256 all carry; only K1.4w.256 re-runs.
     sp1, sw1, sdw1 = build_toy(tmp_path / "s1", key, mocklib, spec_pairs=True)
-    r_sp1 = B.check(sp1, sw1, sdw1, trusted=(key.kid,), sku="mock")
+    r_sp1 = CK.check(sp1, sw1, sdw1, trusted=(key.kid,), sku="mock")
     assert not r_sp1["failures"]
 
     sp2, sw2, sdw2 = build_toy(tmp_path / "s2", key, mocklib, spec_pairs=True, plans=dict(pw='{"b":"W"}'))
     opened = spy_opens(monkeypatch)
-    r_sp2 = B.check(sp2, sw2, sdw2, trusted=(key.kid,), sku="mock", prior=r_sp1)
+    r_sp2 = CK.check(sp2, sw2, sdw2, trusted=(key.kid,), sku="mock", prior=r_sp1)
     assert not r_sp2["failures"]
     assert r_sp2["carried_buckets"] == ["target.mock.K1.2.256", "target.mock.K1.4v.256", "target.mock.K1.8.256"]
     pair_opens = [bkt for is_pair, _, _, bkt, _ in opened if is_pair]
@@ -185,7 +189,7 @@ def test_one_byte_change_invalidates_only_changed_bucket_and_carries_untouched(t
     # 3. Pair spec policy change (same files): invalidates only that pair bucket.
     sp3, sw3, sdw3 = build_toy(tmp_path / "s3", key, mocklib, spec_pairs=True, policy_k2="2")
     opened = spy_opens(monkeypatch)
-    r_sp3 = B.check(sp3, sw3, sdw3, trusted=(key.kid,), sku="mock", prior=r_sp1)
+    r_sp3 = CK.check(sp3, sw3, sdw3, trusted=(key.kid,), sku="mock", prior=r_sp1)
     assert not r_sp3["failures"]
     assert r_sp3["carried_buckets"] == ["target.mock.K1.2.256", "target.mock.K1.4v.256", "target.mock.K1.8.256"]
     assert [bkt for is_pair, _, _, bkt, _ in opened if is_pair] == ["target.mock.K1.4w.256"]
@@ -193,7 +197,7 @@ def test_one_byte_change_invalidates_only_changed_bucket_and_carries_untouched(t
     # 4. Changing base ladder bucket K1.2.256 invalidates both K1.2.256 and K1.8.256 (which loads K1.2.256 in its ladder),
     # while untouched speculative pairs still carry.
     sp4, sw4, sdw4 = build_toy(tmp_path / "s4", key, mocklib, spec_pairs=True, plans=dict(p2='{"b":22}'))
-    r_sp4 = B.check(sp4, sw4, sdw4, trusted=(key.kid,), sku="mock", prior=r_sp1)
+    r_sp4 = CK.check(sp4, sw4, sdw4, trusted=(key.kid,), sku="mock", prior=r_sp1)
     assert not r_sp4["failures"]
     assert r_sp4["carried_buckets"] == ["target.mock.K1.4v.256", "target.mock.K1.4w.256"]
 
@@ -213,7 +217,7 @@ def test_mismatch_or_malformed_prior_fails_closed(tmp_path, key, mocklib, monkey
     monkeypatch.setattr(sign, "TRUSTED_KEY_IDS", (key.kid,))
     pack, w, _ = build_toy(tmp_path / "p", key, mocklib)
     with pytest.raises(SystemExit) as e:
-        P.main(["check", pack, "--weights", w, "--sku", "mock"])
+        PC.main(["check", pack, "--weights", w, "--sku", "mock"])
     assert e.value.code == 0
     prior_path = str(tmp_path / "prior.check.json")
     doc = json.load(open(pack + ".check.json"))
@@ -241,7 +245,7 @@ def test_mismatch_or_malformed_prior_fails_closed(tmp_path, key, mocklib, monkey
             open(prior_path + ".sig", "wb").write(key.sign(raw + b"tamper"))
 
     opened = spy_opens(monkeypatch)
-    r = B.check(pack, w, trusted=(key.kid,), sku="mock", prior=prior_path)
+    r = CK.check(pack, w, trusted=(key.kid,), sku="mock", prior=prior_path)
     assert not r["failures"]
     assert r["carried_buckets"] == want_carried
     assert len(opened) > 0, f"{case}: fail-closed check must run uncarried buckets on the device"
@@ -249,7 +253,7 @@ def test_mismatch_or_malformed_prior_fails_closed(tmp_path, key, mocklib, monkey
 
 def test_tampered_pack_blob_or_missing_signature_is_refused_before_carry(tmp_path, key, mocklib):
     pack, w, _ = build_toy(tmp_path / "p", key, mocklib)
-    r1 = B.check(pack, w, trusted=(key.kid,), sku="mock")
+    r1 = CK.check(pack, w, trusted=(key.kid,), sku="mock")
     assert not r1["failures"]
     # Flip 1 byte in the trailing blob bytes of the container without touching the manifest.
     raw = bytearray(open(pack, "rb").read())
@@ -257,11 +261,11 @@ def test_tampered_pack_blob_or_missing_signature_is_refused_before_carry(tmp_pat
     bad_pack = str(tmp_path / "bad.gcpack")
     open(bad_pack, "wb").write(raw)
     shutil.copy(pack + ".sig", bad_pack + ".sig")
-    with pytest.raises(P.PackError):
-        B.check(bad_pack, w, trusted=(key.kid,), sku="mock", prior=r1)
+    with pytest.raises(PM.PackError):
+        CK.check(bad_pack, w, trusted=(key.kid,), sku="mock", prior=r1)
     os.remove(bad_pack + ".sig")
-    with pytest.raises(P.PackError, match="no signature"):
-        B.check(bad_pack, w, trusted=(key.kid,), sku="mock", prior=r1)
+    with pytest.raises(PM.PackError, match="no signature"):
+        CK.check(bad_pack, w, trusted=(key.kid,), sku="mock", prior=r1)
 
 
 def test_backward_compatible_with_index_model_verify_and_cells(tmp_path, key, mocklib, monkeypatch):
@@ -269,23 +273,23 @@ def test_backward_compatible_with_index_model_verify_and_cells(tmp_path, key, mo
     monkeypatch.setattr(sign, "TRUSTED_KEY_IDS", (key.kid,))
     pack, w, dw = build_toy(tmp_path / "p", key, mocklib, spec_pairs=True)
     with pytest.raises(SystemExit) as e1:
-        P.main(["check", pack, "--weights", w, dw, "--sku", "mock"])
+        PC.main(["check", pack, "--weights", w, dw, "--sku", "mock"])
     assert e1.value.code == 0
     # Second run carries all buckets from existing PACK.check.json.
     with pytest.raises(SystemExit) as e2:
-        P.main(["check", pack, "--weights", w, dw, "--sku", "mock"])
+        PC.main(["check", pack, "--weights", w, dw, "--sku", "mock"])
     assert e2.value.code == 0
     rec = json.load(open(pack + ".check.json"))["arches"]["sm_120a"]
     assert rec["engine"] == __version__ and len(rec["carried_buckets"]) == 4
 
     # pack verify, index build, api.Model and --cells all work cleanly on the carried record.
-    assert P.verify(pack, trusted=(key.kid,))["arch"] == "sm_120a"
+    assert PV.verify(pack, trusted=(key.kid,))["arch"] == "sm_120a"
     ix = I.build([pack], 1, "2099-01-01T00:00:00Z", key.priv, str(tmp_path / "site"), trusted=(key.kid,))
     assert len(ix["entries"]) == 1 and ix["entries"][0]["arch"] == "sm_120a"
     with api.Model(pack, w, drafter=dw, sku="mock", trusted=(key.kid,)) as mo:
         assert mo.backend.record(pack)["carried_buckets"] == rec["carried_buckets"]
     with pytest.raises(SystemExit) as e3:
-        P.main(["check", pack, "--weights", w, dw, "--sku", "mock", "--cells"])
+        PC.main(["check", pack, "--weights", w, dw, "--sku", "mock", "--cells"])
     assert e3.value.code == 0
     rec_cells = json.load(open(pack + ".check.json"))["arches"]["sm_120a"]
     assert rec_cells["cells"] is True and "spec" in rec_cells and "ttft" in rec_cells

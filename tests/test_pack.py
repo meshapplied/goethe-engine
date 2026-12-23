@@ -4,30 +4,29 @@ import os
 
 import pytest
 
-from goethe_engine import pack as P
-from goethe_engine import sign
-from goethe_engine.pack_backend import caps_of_bucket, numerics_of
+from goethe_engine.pack import branch as PB, cli as PC, fit as PF, manifest as PM, select as PS, verify as PV
+from goethe_engine.pack import sign
 from toypack import day1, toy_pack
 
 
 def test_loader_is_the_pinned_abi():
-    assert P.ABI == "3.0.0" and P.MAGIC == b"GCPACK3\n" and P.SCHEMA == "gc-pack" and list(P.RUNTIMES) == ["gc-c"]
+    assert PM.ABI == "3.0.0" and PM.MAGIC == b"GCPACK3\n" and PM.SCHEMA == "gc-pack" and list(PM.RUNTIMES) == ["gc-c"]
 
 
 def test_caps_and_numerics_of_a_bucket(toy, key):
-    m = P.verify(toy[0], trusted=(key.kid,))
-    b = P.select(m, sku="mock", B=8)
-    assert numerics_of(m, b) == dict(contract="K1", bodies={}, desc=None)
-    assert caps_of_bucket(b)["tree"] and caps_of_bucket(b)["taps"] == {"result_norm": 4}
+    m = PV.verify(toy[0], trusted=(key.kid,))
+    b = PS.select(m, sku="mock", B=8)
+    assert PM.numerics_of(m, b) == dict(contract="K1", bodies={}, desc=None)
+    assert PM.caps_of_bucket(b)["tree"] and PM.caps_of_bucket(b)["taps"] == {"result_norm": 4}
 
 
 def test_other_majors_refused_newer_minor_read():
-    with pytest.raises(P.PackError, match="major"):
-        P.validate(dict(schema=P.SCHEMA, abi="2.1.0"))
-    with pytest.raises(P.PackError):
-        P.validate(dict(schema="other", abi="3.0.0"))
-    with pytest.raises(P.PackError, match="lacks"):
-        P.validate(dict(schema=P.SCHEMA, abi="3.7.0"))  # a newer minor parses; this one lacks its fields
+    with pytest.raises(PM.PackError, match="major"):
+        PM.validate(dict(schema=PM.SCHEMA, abi="2.1.0"))
+    with pytest.raises(PM.PackError):
+        PM.validate(dict(schema="other", abi="3.0.0"))
+    with pytest.raises(PM.PackError, match="lacks"):
+        PM.validate(dict(schema=PM.SCHEMA, abi="3.7.0"))  # a newer minor parses; this one lacks its fields
 
 
 def minor_fields(m):
@@ -38,8 +37,8 @@ def minor_fields(m):
         v.update(desc=dict(quant="q4_0"), source=dict(hf_repo="org/toy", revision="0" * 40))
     m["requires"] = []
     for b in m["buckets"]:
-        b["lanes"] = P.lanes(b)
-    if P.semver(m["abi"])[1] >= 5:
+        b["lanes"] = PS.lanes(b)
+    if PM.semver(m["abi"])[1] >= 5:
         day1(m)
 
 
@@ -47,12 +46,12 @@ def minor_fields(m):
 def test_every_published_abi_minor_still_loads(tmp_path, key, mocklib, abi):
     """Each ABI 3 minor a published pack uses (a new published minor is added here); a reader that stops loading one fails."""
     pack, _, _ = toy_pack(str(tmp_path), key, mocklib, abi=abi, mutate=minor_fields)
-    assert P.verify(pack, trusted=(key.kid,))["abi"] == abi
+    assert PV.verify(pack, trusted=(key.kid,))["abi"] == abi
 
 
 @pytest.mark.parametrize("abi,requires,refused", [
     ("3.3.0", ["no_such_feature"], "no_such_feature"),     # a feature this engine lacks: refused, named
-    ("3.3.0", sorted(P.FEATURES), None),                   # every feature it implements: loads
+    ("3.3.0", sorted(PM.FEATURES), None),                   # every feature it implements: loads
     ("3.3.0", [], None),                                   # [] declares none
     ("3.3.0", None, "required from minor 3"),              # absent from minor 3: refused
     ("3.3.0", "round_step", "list of engine features"),    # not a list
@@ -65,10 +64,10 @@ def test_requires_refuses_a_feature_this_engine_lacks(tmp_path, key, mocklib, ab
         m.pop("requires") if requires is None else m.update(requires=requires)
     pack, _, _ = toy_pack(str(tmp_path), key, mocklib, abi=abi, mutate=fields)
     if refused is None:
-        P.verify(pack, trusted=(key.kid,))
+        PV.verify(pack, trusted=(key.kid,))
     else:
-        with pytest.raises(P.PackError, match=refused):
-            P.verify(pack, trusted=(key.kid,))
+        with pytest.raises(PM.PackError, match=refused):
+            PV.verify(pack, trusted=(key.kid,))
 
 
 @pytest.mark.parametrize("abi,lanes,want", [
@@ -86,10 +85,10 @@ def test_lanes_is_the_buckets_field_from_minor_4(tmp_path, key, mocklib, abi, la
         b.pop("lanes") if lanes is None else b.update(lanes=lanes)
     pack, _, _ = toy_pack(str(tmp_path), key, mocklib, abi=abi, mutate=fields)
     if isinstance(want, str):
-        with pytest.raises(P.PackError, match=want):
-            P.verify(pack, trusted=(key.kid,))
+        with pytest.raises(PM.PackError, match=want):
+            PV.verify(pack, trusted=(key.kid,))
     else:
-        assert P.lanes(P.verify(pack, trusted=(key.kid,))["buckets"][0]) == want
+        assert PS.lanes(PV.verify(pack, trusted=(key.kid,))["buckets"][0]) == want
 
 
 def test_manifest_model_must_be_an_object(tmp_path, key, mocklib):
@@ -100,8 +99,8 @@ def test_manifest_model_must_be_an_object(tmp_path, key, mocklib):
         minor_fields(m)
         m["model"] = 0
     pack, _, _ = toy_pack(str(tmp_path), key, mocklib, mutate=fields)
-    with pytest.raises(P.PackError, match="model is not an object"):
-        P.verify(pack, trusted=(key.kid,))
+    with pytest.raises(PM.PackError, match="model is not an object"):
+        PV.verify(pack, trusted=(key.kid,))
 
 
 def test_manifest_buckets_and_spec_entries_must_be_objects(tmp_path, key, mocklib):
@@ -112,15 +111,15 @@ def test_manifest_buckets_and_spec_entries_must_be_objects(tmp_path, key, mockli
         minor_fields(m)
         m["buckets"][0] = 0
     pack, _, _ = toy_pack(str(tmp_path), key, mocklib, mutate=bad_bucket)
-    with pytest.raises(P.PackError, match="bucket is not an object"):
-        P.verify(pack, trusted=(key.kid,))
+    with pytest.raises(PM.PackError, match="bucket is not an object"):
+        PV.verify(pack, trusted=(key.kid,))
 
     def bad_spec(m):
         minor_fields(m)
         m["spec"] = [0]
     pack, _, _ = toy_pack(str(tmp_path / "b"), key, mocklib, mutate=bad_spec)
-    with pytest.raises(P.PackError, match="spec entry is not an object"):
-        P.verify(pack, trusted=(key.kid,))
+    with pytest.raises(PM.PackError, match="spec entry is not an object"):
+        PV.verify(pack, trusted=(key.kid,))
 
 
 def test_bucket_and_variant_sub_objects_must_be_objects(tmp_path, key, mocklib):
@@ -139,35 +138,35 @@ def test_bucket_and_variant_sub_objects_must_be_objects(tmp_path, key, mocklib):
             minor_fields(m)
             m["buckets"][0][key_name] = "not-an-object"
         pack, _, _ = toy_pack(str(tmp_path / key_name), key, mocklib, mutate=fields)
-        with pytest.raises(P.PackError, match=bad):
-            P.verify(pack, trusted=(key.kid,))
+        with pytest.raises(PM.PackError, match=bad):
+            PV.verify(pack, trusted=(key.kid,))
 
     def bad_desc(m):
         minor_fields(m)
         next(iter(m["variants"].values()))["desc"] = "not-an-object"
     pack, _, _ = toy_pack(str(tmp_path / "desc"), key, mocklib, mutate=bad_desc)
-    with pytest.raises(P.PackError, match="desc is not an object"):
-        P.verify(pack, trusted=(key.kid,))
+    with pytest.raises(PM.PackError, match="desc is not an object"):
+        PV.verify(pack, trusted=(key.kid,))
 
     def bad_policy(m):
         minor_fields(m)
         m["spec"] = [{"target": "x", "drafter": "y", "policy": "not-an-object"}]
     pack, _, _ = toy_pack(str(tmp_path / "policy"), key, mocklib, mutate=bad_policy)
-    with pytest.raises(P.PackError, match="policy is not an object"):
-        P.verify(pack, trusted=(key.kid,))
+    with pytest.raises(PM.PackError, match="policy is not an object"):
+        PV.verify(pack, trusted=(key.kid,))
 
 
 # --- fail-closed load: signature, key, hashes, ABI, arch, runtime
 
 def test_toy_pack_loads_and_verifies(toy, key):
-    m = P.verify(toy[0], trusted=(key.kid,), arch="sm_120a")
+    m = PV.verify(toy[0], trusted=(key.kid,), arch="sm_120a")
     assert m["runtime"]["kind"] == "gc-c"
 
 
 def test_default_allow_list_is_pinned_and_refuses(toy):
     assert isinstance(sign.TRUSTED_KEY_IDS, tuple)
-    with pytest.raises(P.PackError, match="allow-list"):
-        P.verify(toy[0])
+    with pytest.raises(PM.PackError, match="allow-list"):
+        PV.verify(toy[0])
 
 
 def test_missing_and_bad_signature_refused(toy, key):
@@ -176,11 +175,11 @@ def test_missing_and_bad_signature_refused(toy, key):
     j = json.loads(good)
     j["sig"] = j["sig"][:-8] + "AAAAAAA="
     open(sig, "wb").write(json.dumps(j).encode())
-    with pytest.raises(P.PackError, match="does not verify|malformed"):
-        P.verify(toy[0], trusted=(key.kid,))
+    with pytest.raises(PM.PackError, match="does not verify|malformed"):
+        PV.verify(toy[0], trusted=(key.kid,))
     os.remove(sig)
-    with pytest.raises(P.PackError, match="no signature"):
-        P.verify(toy[0], trusted=(key.kid,))
+    with pytest.raises(PM.PackError, match="no signature"):
+        PV.verify(toy[0], trusted=(key.kid,))
 
 
 def _rewrite(pack, edit):
@@ -192,21 +191,21 @@ def _rewrite(pack, edit):
     man = raw[base + hdr["manifest"][0]:base + hdr["manifest"][0] + hdr["manifest"][1]]
     blobs = {h: raw[base + o:base + o + l] for h, (o, l, *_) in hdr["blobs"].items()}
     man, blobs = edit(man, blobs)
-    P.frame(pack, man, blobs)
+    PV.frame(pack, man, blobs)
 
 
 def test_altered_manifest_refused(toy, key):
     _rewrite(toy[0], lambda man, blobs: (man.replace(b'"ncol": 8', b'"ncol": 9'), blobs))
-    with pytest.raises(P.PackError, match="does not verify"):
-        P.verify(toy[0], trusted=(key.kid,))
+    with pytest.raises(PM.PackError, match="does not verify"):
+        PV.verify(toy[0], trusted=(key.kid,))
 
 
 def test_swapped_manifest_signature_refused(tmp_path, key, mocklib):
     a = toy_pack(str(tmp_path / "a"), key, mocklib)[0]
     b = toy_pack(str(tmp_path / "b"), key, mocklib, mutate=lambda m: m["compiler"].update(commit="1" * 40))[0]
     os.replace(b + ".sig", a + ".sig")                 # a valid signature of another manifest
-    with pytest.raises(P.PackError, match="does not verify"):
-        P.verify(a, trusted=(key.kid,))
+    with pytest.raises(PM.PackError, match="does not verify"):
+        PV.verify(a, trusted=(key.kid,))
 
 
 def test_altered_container_header_refused(toy, key):
@@ -217,20 +216,20 @@ def test_altered_container_header_refused(toy, key):
     hdr["blobs"][h][0] += 1                            # an altered offset: the bytes read no longer hash to the blob's name
     hb = json.dumps(hdr).encode()
     open(toy[0], "wb").write(raw[:8] + len(hb).to_bytes(8, "little") + hb + raw[16 + n:])
-    with pytest.raises(P.PackError, match="does not hash|out of range|truncated"):
-        P.verify(toy[0], trusted=(key.kid,))
+    with pytest.raises(PM.PackError, match="does not hash|out of range|truncated"):
+        PV.verify(toy[0], trusted=(key.kid,))
 
 
 def test_a_v2_container_is_not_a_pack(tmp_path, key):
     f = str(tmp_path / "x.gcpack")
     open(f, "wb").write(b"GCPACK2\n" + (2).to_bytes(8, "little") + b"{}")
-    with pytest.raises(P.PackError, match="magic"):
-        P.verify(f, trusted=(key.kid,))
+    with pytest.raises(PM.PackError, match="magic"):
+        PV.verify(f, trusted=(key.kid,))
 
 
 def test_unpinned_key_refused(toy, key):
-    with pytest.raises(P.PackError, match="allow-list"):
-        P.verify(toy[0], trusted=("0" * 64,))
+    with pytest.raises(PM.PackError, match="allow-list"):
+        PV.verify(toy[0], trusted=("0" * 64,))
 
 
 def test_blob_not_hashing_to_its_name_refused_even_if_signed(tmp_path, key, mocklib):
@@ -240,21 +239,21 @@ def test_blob_not_hashing_to_its_name_refused_even_if_signed(tmp_path, key, mock
         h = sorted(blobs)[0]
         return man, dict(blobs, **{h: blobs[h] + b"x"})
     _rewrite(pack, flip)
-    with pytest.raises(P.PackError, match="does not hash"):
-        P.verify(pack, trusted=(key.kid,))
+    with pytest.raises(PM.PackError, match="does not hash"):
+        PV.verify(pack, trusted=(key.kid,))
 
     def drop(man, blobs):
         return man, {k: v for k, v in blobs.items() if k != sorted(blobs)[0]}
     _rewrite(pack, drop)
-    with pytest.raises(P.PackError, match="missing"):
-        P.verify(pack, trusted=(key.kid,))
+    with pytest.raises(PM.PackError, match="missing"):
+        PV.verify(pack, trusted=(key.kid,))
 
 
 def test_not_a_gcpack_refused(tmp_path, key):
     f = str(tmp_path / "x.gcpack")
     open(f, "wb").write(b"not a pack at all")
-    with pytest.raises(P.PackError, match="magic"):
-        P.verify(f, trusted=(key.kid,))
+    with pytest.raises(PM.PackError, match="magic"):
+        PV.verify(f, trusted=(key.kid,))
 
 
 def test_arch_abi_runtime_refused(tmp_path, key, mocklib):
@@ -262,39 +261,39 @@ def test_arch_abi_runtime_refused(tmp_path, key, mocklib):
     d = str(tmp_path / "a")
     os.makedirs(d)
     pack = toy_pack(d, key, mocklib)[0]
-    with pytest.raises(P.PackError, match="arch"):
-        P.verify(pack, trusted=t, arch="sm_90a")
+    with pytest.raises(PM.PackError, match="arch"):
+        PV.verify(pack, trusted=t, arch="sm_90a")
     for kw, pat in ((dict(abi="2.0.0"), "major"), (dict(runtime="mystery-rt"), "runtime")):
         d = str(tmp_path / pat)
         os.makedirs(d)
-        with pytest.raises(P.PackError, match=pat):
-            P.verify(toy_pack(d, key, mocklib, **kw)[0], trusted=t)
+        with pytest.raises(PM.PackError, match=pat):
+            PV.verify(toy_pack(d, key, mocklib, **kw)[0], trusted=t)
 
 
 def test_unsigned_pack_is_refused_even_with_env_override(toy, monkeypatch):
     os.remove(toy[0] + ".sig")
     monkeypatch.setenv("GOETHE_ENGINE_ALLOW_UNSIGNED", "1")
-    with pytest.raises(P.PackError, match="no signature"):
-        P.verify(toy[0])
+    with pytest.raises(PM.PackError, match="no signature"):
+        PV.verify(toy[0])
 
 
 def test_write_is_the_only_writer():
     # write (checked) and frame (raw container, for tests of refused packs) are the one way to make a pack; no builder-side helpers.
-    assert callable(P.write) and callable(P.frame)
-    assert not any(hasattr(P, n) for n in ("add_blob", "bucket_entry", "bucket_files", "RUNTIME", "load", "blobs"))
+    assert callable(PV.write) and callable(PV.frame)
+    assert not any(hasattr(mod, n) for mod in (PM, PV, PS, PF, PB, PC) for n in ("add_blob", "bucket_entry", "bucket_files", "RUNTIME", "load", "blobs"))
 
 
 # --- staging: verify then load the same bytes
 
 def test_stage_is_private_and_independent_of_the_source(toy, key):
     import stat, hashlib
-    st = P.stage(toy[0], trusted=(key.kid,))
+    st = PV.stage(toy[0], trusted=(key.kid,))
     assert stat.S_IMODE(os.stat(st.dir).st_mode) == 0o700
     assert st.keyid == key.kid and len(st.manifest_sha256) == 64
     open(toy[0], "ab").write(b"tamper")   # the source changes after staging
     h = sorted(os.listdir(os.path.join(st.dir, "blobs")))[0]
     assert hashlib.sha256(open(os.path.join(st.dir, "blobs", h), "rb").read()).hexdigest() == h
-    d = P.materialize(st, P.select(st.manifest, sku="mock", B=2))
+    d = PB.materialize(st, PS.select(st.manifest, sku="mock", B=2))
     assert d.startswith(st.dir)
     st.close()
     assert not os.path.exists(st.dir or "/nonexistent-dir")
@@ -305,8 +304,8 @@ def test_failed_stage_leaves_no_dir(toy, key, tmp_path, monkeypatch):
     import tempfile
     tempfile.tempdir = None
     os.remove(toy[0] + ".sig")
-    with pytest.raises(P.PackError):
-        P.stage(toy[0], trusted=(key.kid,))
+    with pytest.raises(PM.PackError):
+        PV.stage(toy[0], trusted=(key.kid,))
     assert [d for d in os.listdir(tmp_path) if d.startswith("goethe-engine-")] == []
     tempfile.tempdir = None
 
@@ -314,12 +313,12 @@ def test_failed_stage_leaves_no_dir(toy, key, tmp_path, monkeypatch):
 def test_symlinks_refused(toy, key, tmp_path):
     os.symlink(toy[0], str(tmp_path / "l.gcpack"))
     os.symlink(toy[0] + ".sig", str(tmp_path / "l.gcpack.sig"))
-    with pytest.raises(P.PackError, match="symlink"):
-        P.stage(str(tmp_path / "l.gcpack"), trusted=(key.kid,))
+    with pytest.raises(PM.PackError, match="symlink"):
+        PV.stage(str(tmp_path / "l.gcpack"), trusted=(key.kid,))
     os.rename(toy[0] + ".sig", str(tmp_path / "s"))
     os.symlink(str(tmp_path / "s"), toy[0] + ".sig")
-    with pytest.raises(P.PackError, match="symlink"):
-        P.stage(toy[0], trusted=(key.kid,))
+    with pytest.raises(PM.PackError, match="symlink"):
+        PV.stage(toy[0], trusted=(key.kid,))
 
 
 def test_overlong_component_refused_before_the_filesystem_sees_it(tmp_path, key, mocklib):
@@ -328,9 +327,9 @@ def test_overlong_component_refused_before_the_filesystem_sees_it(tmp_path, key,
     def bad(m):
         for b in m["buckets"]:
             b["files"]["a" * 300] = b["files"]["libgck.so"]
-    with pytest.raises(P.PackError, match="bad file entry"):
-        P.verify(toy_pack(str(tmp_path), key, mocklib, mutate=bad)[0], trusted=(key.kid,))
-    assert P.safe_rel("a" * 255) and not P.safe_rel("a" * 256), "the cap is exactly MAX_NAME bytes per component"
+    with pytest.raises(PM.PackError, match="bad file entry"):
+        PV.verify(toy_pack(str(tmp_path), key, mocklib, mutate=bad)[0], trusted=(key.kid,))
+    assert PM.safe_rel("a" * 255) and not PM.safe_rel("a" * 256), "the cap is exactly MAX_NAME bytes per component"
 
 
 @pytest.mark.parametrize("name", ["../x", "/abs/x", "a/../b", "a//b", "./a", "a/./b", "a\\b", "", "a\0b", "a\ud800b"])
@@ -338,61 +337,61 @@ def test_traversal_names_refused(tmp_path, key, mocklib, name):
     def bad(m):
         for b in m["buckets"]:
             b["files"][name] = b["files"]["libgck.so"]
-    with pytest.raises(P.PackError, match="bad file entry"):
-        P.verify(toy_pack(str(tmp_path), key, mocklib, mutate=bad)[0], trusted=(key.kid,))
+    with pytest.raises(PM.PackError, match="bad file entry"):
+        PV.verify(toy_pack(str(tmp_path), key, mocklib, mutate=bad)[0], trusted=(key.kid,))
 
 
 def test_oversized_json_refused_before_parsing(toy, key, monkeypatch):
-    monkeypatch.setattr(P, "MAX_JSON", 100)
-    with pytest.raises(P.PackError, match="larger than"):
-        P.stage(toy[0], trusted=(key.kid,))
+    monkeypatch.setattr(PM, "MAX_JSON", 100)
+    with pytest.raises(PM.PackError, match="larger than"):
+        PV.stage(toy[0], trusted=(key.kid,))
     monkeypatch.undo()
     open(toy[0] + ".sig", "ab").write(b" " * sign.MAX_SIG)
-    with pytest.raises(P.PackError, match="larger than|too large"):
-        P.stage(toy[0], trusted=(key.kid,))
+    with pytest.raises(PM.PackError, match="larger than|too large"):
+        PV.stage(toy[0], trusted=(key.kid,))
 
 
 def test_cli_verify_prints_json(toy, key, monkeypatch, capsys):
     monkeypatch.setattr(sign, "TRUSTED_KEY_IDS", (key.kid,))
-    P.main(["verify", toy[0], "--arch", "sm_120a"])
+    PC.main(["verify", toy[0], "--arch", "sm_120a"])
     j = json.loads(capsys.readouterr().out)
     assert j["ok"] and j["keyid"] == key.kid and j["buckets"] == 2 and len(j["manifest_sha256"]) == 64 and j["variants"] == ["alt", "d", "q4"]
     with pytest.raises(SystemExit, match="REFUSED"):
-        P.main(["verify", toy[0], "--arch", "sm_90a"])
+        PC.main(["verify", toy[0], "--arch", "sm_90a"])
 
 
 def test_weights_must_not_be_world_writable(toy, key):
-    m = P.for_variant(P.verify(toy[0], trusted=(key.kid,)), "q4")
-    P.check_weights(m, [toy[1]])
+    m = PS.for_variant(PV.verify(toy[0], trusted=(key.kid,)), "q4")
+    PS.check_weights(m, [toy[1]])
     os.chmod(toy[1], 0o666)
-    with pytest.raises(P.PackError, match="world-writable"):
-        P.check_weights(m, [toy[1]])
+    with pytest.raises(PM.PackError, match="world-writable"):
+        PS.check_weights(m, [toy[1]])
 
 
 def test_the_weights_choose_the_variant_by_structure(tmp_path, key, mocklib):
     pack, w, dw = toy_pack(str(tmp_path), key, mocklib, alt=True)
-    m = P.verify(pack, trusted=(key.kid,))
+    m = PV.verify(pack, trusted=(key.kid,))
     alt = str(tmp_path / "alt.gguf")
-    assert P.pick_variant(m, [w]) == "q4" and P.pick_variant(m, [alt]) == "alt"
+    assert PS.pick_variant(m, [w]) == "q4" and PS.pick_variant(m, [alt]) == "alt"
     from toypack import gguf
     gguf(str(tmp_path / "other.gguf"), [("a.weight", [64, 9], 12), ("b.weight", [64], 0)])      # another tensor type: no variant
-    with pytest.raises(P.PackError, match="a.weight"):
-        P.pick_variant(m, [str(tmp_path / "other.gguf")])
-    mv = P.for_variant(m, "alt")
-    assert {b["variant"] for b in mv["buckets"]} == {"alt"} and P.select(mv, sku="mock", B=2)["id"].endswith(".alt")
-    with pytest.raises(P.PackError, match="not the structure"):                      # the other variant's model under this variant
-        P.check_weights(P.for_variant(m, "q4"), [alt])
+    with pytest.raises(PM.PackError, match="a.weight"):
+        PS.pick_variant(m, [str(tmp_path / "other.gguf")])
+    mv = PS.for_variant(m, "alt")
+    assert {b["variant"] for b in mv["buckets"]} == {"alt"} and PS.select(mv, sku="mock", B=2)["id"].endswith(".alt")
+    with pytest.raises(PM.PackError, match="not the structure"):                      # the other variant's model under this variant
+        PS.check_weights(PS.for_variant(m, "q4"), [alt])
 
 
 def test_a_pair_has_a_variant_per_role(tmp_path, key, mocklib):
     pack, w, dw = toy_pack(str(tmp_path), key, mocklib, spec=True)
-    m = P.verify(pack, trusted=(key.kid,))
-    assert P.pick_variant(m, [w]) == "q4" and P.pick_variant(m, [dw], "drafter") == "d"
-    mv = P.for_variant(m, "q4", "d")
+    m = PV.verify(pack, trusted=(key.kid,))
+    assert PS.pick_variant(m, [w]) == "q4" and PS.pick_variant(m, [dw], "drafter") == "d"
+    mv = PS.for_variant(m, "q4", "d")
     assert len(mv["buckets"]) == 2 and len(mv["spec"]) == 1
-    P.check_weights(mv, [w], [dw])
-    with pytest.raises(P.PackError, match="drafter weight files are needed"):
-        P.check_weights(mv, [w])
+    PS.check_weights(mv, [w], [dw])
+    with pytest.raises(PM.PackError, match="drafter weight files are needed"):
+        PS.check_weights(mv, [w])
 
 
 # --- partial files: only the chosen branch's blobs are read
@@ -410,12 +409,12 @@ def test_partial_file_serves_the_branch_whose_blobs_are_present(tmp_path, key, m
     import hashlib
     pack, w, dw = toy_pack(str(tmp_path), key, mocklib, alt=True)
     _hole(pack, hashlib.sha256(b"alt-plan").hexdigest())                 # the alt branch's own blob is a hole
-    with pytest.raises(P.PackError, match="does not hash"):              # the full check refuses the file
-        P.verify(pack, trusted=(key.kid,))
-    st = P.stage(pack, trusted=(key.kid,), defer=True)                   # the q4 branch does not touch it
-    m = P.for_variant(st.manifest, "q4")
-    st.ensure(P.ladder(m, P.select(m, sku="mock", B=8)))
-    with pytest.raises(P.PackError, match="does not hash"):
+    with pytest.raises(PM.PackError, match="does not hash"):              # the full check refuses the file
+        PV.verify(pack, trusted=(key.kid,))
+    st = PV.stage(pack, trusted=(key.kid,), defer=True)                   # the q4 branch does not touch it
+    m = PS.for_variant(st.manifest, "q4")
+    st.ensure(PS.ladder(m, PS.select(m, sku="mock", B=8)))
+    with pytest.raises(PM.PackError, match="does not hash"):
         st.ensure([b for b in st.manifest["buckets"] if b["variant"] == "alt"])
     st.close()
 
@@ -431,7 +430,7 @@ def test_pack_need_lists_exactly_the_branch_ranges(tmp_path, key, mocklib, capsy
     d = tmp_path / "model"
     d.mkdir()
     os.link(w, d / "w.gguf")
-    P.main(["need", str(prefix), "--model-dir", str(d), "--sku", "mock"])
+    PC.main(["need", str(prefix), "--model-dir", str(d), "--sku", "mock"])
     j = json.loads(capsys.readouterr().out)
     import hashlib
     assert j["prefix"] == dict(off=0, len=end) and len(j["manifest_sha256"]) == 64
@@ -442,7 +441,7 @@ def test_pack_need_lists_exactly_the_branch_ranges(tmp_path, key, mocklib, capsy
     (tmp_path / "bad").mkdir()
     os.link(tmp_path / "x.gguf", tmp_path / "bad" / "x.gguf")
     with pytest.raises(SystemExit, match="not a model this pack was compiled for"):
-        P.main(["need", str(prefix), "--model-dir", str(tmp_path / "bad"), "--sku", "mock"])
+        PC.main(["need", str(prefix), "--model-dir", str(tmp_path / "bad"), "--sku", "mock"])
 
 
 def test_verify_partial_checks_the_manifest_signature_and_the_branch(tmp_path, key, mocklib, monkeypatch, capsys):
@@ -451,13 +450,13 @@ def test_verify_partial_checks_the_manifest_signature_and_the_branch(tmp_path, k
     d = tmp_path / "m"
     d.mkdir()
     os.link(w, d / "w.gguf")
-    P.main(["verify", pack, "--partial", "--model-dir", str(d), "--sku", "mock"])
+    PC.main(["verify", pack, "--partial", "--model-dir", str(d), "--sku", "mock"])
     j = json.loads(capsys.readouterr().out)
     assert j["ok"] and j["weights"] == ["w.gguf"]
-    h = sorted(P.stage(pack, trusted=(key.kid,), defer=True).blobs)[0]
+    h = sorted(PV.stage(pack, trusted=(key.kid,), defer=True).blobs)[0]
     _hole(pack, h)
     with pytest.raises(SystemExit, match="does not hash"):
-        P.main(["verify", pack, "--partial", "--model-dir", str(d), "--sku", "mock"])
+        PC.main(["verify", pack, "--partial", "--model-dir", str(d), "--sku", "mock"])
 
 
 def test_verify_and_need_without_sku_take_every_sku_of_the_branch(tmp_path, key, mocklib, monkeypatch, capsys):
@@ -470,16 +469,16 @@ def test_verify_and_need_without_sku_take_every_sku_of_the_branch(tmp_path, key,
     d = tmp_path / "m"
     d.mkdir()
     os.link(w, d / "w.gguf")
-    P.main(["verify", pack, "--partial", "--model-dir", str(d)])
+    PC.main(["verify", pack, "--partial", "--model-dir", str(d)])
     assert json.loads(capsys.readouterr().out)["weights"] == ["w.gguf"]
     raw = open(pack, "rb").read()
     n = int.from_bytes(raw[8:16], "little")
     hdr = json.loads(raw[16:16 + n])
     prefix = tmp_path / "prefix"
     prefix.write_bytes(raw[:16 + n + hdr["manifest"][0] + hdr["manifest"][1]])
-    P.main(["need", str(prefix), "--model-dir", str(d)])
+    PC.main(["need", str(prefix), "--model-dir", str(d)])
     every = {r["sha256"] for r in json.loads(capsys.readouterr().out)["ranges"]}
-    P.main(["need", str(prefix), "--model-dir", str(d), "--sku", "mock"])
+    PC.main(["need", str(prefix), "--model-dir", str(d), "--sku", "mock"])
     assert {r["sha256"] for r in json.loads(capsys.readouterr().out)["ranges"]} <= every
 
 
@@ -494,11 +493,11 @@ def test_contract_and_body_labels_are_opaque():
         return dict(id=i, role="target", sku="s", contract=c, ncol=1, batch=False, maxctx=8, bodies=kw.get("bodies"))
     m = dict(contracts=["Zq", "Yp"], runtime=dict(kind="gc-c", version=1), buckets=[bk("a", "Yp"), bk("b", "Zq", bodies={"f": "w9"})],
              contract_desc={"Zq": "text"})
-    b = P.select(m, sku="s")
+    b = PS.select(m, sku="s")
     assert b["id"] == "b"                                    # default = first label the pack lists, any string
-    assert P.select(m, sku="s", contract="Yp")["id"] == "a"  # exact-string match
-    assert numerics_of(m, b) == dict(contract="Zq", bodies={"f": "w9"}, desc="text")
-    assert P.usable(m, b) == ""
+    assert PS.select(m, sku="s", contract="Yp")["id"] == "a"  # exact-string match
+    assert PM.numerics_of(m, b) == dict(contract="Zq", bodies={"f": "w9"}, desc="text")
+    assert PS.usable(m, b) == ""
 
 
 def test_pair_target_advertises_device_acceptance_by_io_or_spec_caps(tmp_path, key, mocklib):
@@ -512,26 +511,26 @@ def test_pair_target_advertises_device_acceptance_by_io_or_spec_caps(tmp_path, k
     for i, (how, ok) in enumerate((([], False), (["exact"], True))):
         pack, _, _ = toy_pack(str(tmp_path / str(i)), key, mocklib, spec=True, mutate=via(how))
         if ok:
-            assert P.verify(pack, trusted=(key.kid,))["spec"]
+            assert PV.verify(pack, trusted=(key.kid,))["spec"]
         else:
-            with pytest.raises(P.PackError, match="device acceptance"):
-                P.verify(pack, trusted=(key.kid,))
+            with pytest.raises(PM.PackError, match="device acceptance"):
+                PV.verify(pack, trusted=(key.kid,))
 
 
 def test_prefill_bucket_is_beside_the_ladder_never_in_it(tmp_path, key, mocklib):
-    """A non-batch W column bucket marked "prefill" is found by P.prefill (widest wins) and is not a ladder step or a
+    """A non-batch W column bucket marked "prefill" is found by PS.prefill (widest wins) and is not a ladder step or a
     selectable decode bucket."""
     def mut(m):
         b = dict(m["buckets"][1], id="target.mock.K1.8v.256", batch=False, prefill=8)
         w = dict(m["buckets"][1], id="target.mock.K1.32v.256", ncol=32, batch=False, prefill=32)
         m["buckets"] += [b, w]
     pack, _, _ = toy_pack(str(tmp_path), key, mocklib, mutate=mut)
-    m = P.verify(pack, trusted=(key.kid,))
-    b = P.select(m, sku="mock", B=8)
+    m = PV.verify(pack, trusted=(key.kid,))
+    b = PS.select(m, sku="mock", B=8)
     assert b["id"] == "target.mock.K1.8.256"
-    assert [x["id"] for x in P.ladder(m, b)] == ["target.mock.K1.2.256", "target.mock.K1.8.256"]
-    assert P.prefill(m, b)["id"] == "target.mock.K1.32v.256"
-    assert P.prefill(m, dict(b, maxctx=512)) is None
+    assert [x["id"] for x in PS.ladder(m, b)] == ["target.mock.K1.2.256", "target.mock.K1.8.256"]
+    assert PS.prefill(m, b)["id"] == "target.mock.K1.32v.256"
+    assert PS.prefill(m, dict(b, maxctx=512)) is None
 
 
 def test_prefill_bucket_is_the_cheapest_total_for_the_prompt_length():
@@ -542,13 +541,13 @@ def test_prefill_bucket_is_the_cheapest_total_for_the_prompt_length():
     w512 = dict(base, id="w512", prefill=512, step_us=32600.0, step_us_kv=[[1024, 8150.0]])  # 15.7k at L128, 63k at L1k
     b = dict(base, id="bi8", batch=True, ncol=8)
     m = dict(buckets=[b, w64, w512])
-    assert P.prefill(m, b, 128)["id"] == "w64"
-    assert P.prefill(m, b, 1000)["id"] == "w512"
-    assert P.prefill(m, b)["id"] == "w512"
-    assert P.prefill_us(w512, 1024) == 2 * 8150.0 and P.prefill_us(w512, 1536) == 2 * 8150.0 + 32600.0
+    assert PS.prefill(m, b, 128)["id"] == "w64"
+    assert PS.prefill(m, b, 1000)["id"] == "w512"
+    assert PS.prefill(m, b)["id"] == "w512"
+    assert PS.prefill_us(w512, 1024) == 2 * 8150.0 and PS.prefill_us(w512, 1536) == 2 * 8150.0 + 32600.0
     m["buckets"][1] = {k: v for k, v in w64.items() if k != "step_us"}
-    assert P.prefill(m, b, 128)["id"] == "w512"
-    assert P.prefill(m, dict(b, batch=False), 128) is None
+    assert PS.prefill(m, b, 128)["id"] == "w512"
+    assert PS.prefill(m, dict(b, batch=False), 128) is None
 
 
 def test_single_stream_bucket_is_the_cheapest_predicted_step_of_any_contract():
@@ -558,19 +557,19 @@ def test_single_stream_bucket_is_the_cheapest_predicted_step_of_any_contract():
         return dict(id=i, role="target", sku="s", contract=c, ncol=n, batch=batch, maxctx=8, **({"step_us": us} if us else {}))
     m = dict(contracts=["Zq", "Yp"], runtime=dict(kind="gc-c", version=1),
              buckets=[bk("z2", "Zq", 2, True, 900.0), bk("z8", "Zq", 8, True, 950.0), bk("y1", "Yp", 1, False, 700.0)])
-    assert P.single_stream(m, sku="s")["id"] == "y1"
+    assert PS.single_stream(m, sku="s")["id"] == "y1"
     m["buckets"][2]["step_us"] = 1000.0
-    assert P.single_stream(m, sku="s")["id"] == "z2"           # priced: the cheaper contract wins, whatever its shape
+    assert PS.single_stream(m, sku="s")["id"] == "z2"           # priced: the cheaper contract wins, whatever its shape
     m["buckets"][0].pop("step_us")
-    assert P.single_stream(m, sku="s")["id"] == "y1"           # an unpriced bucket is not ranked
+    assert PS.single_stream(m, sku="s")["id"] == "y1"           # an unpriced bucket is not ranked
     m["buckets"][0]["step_us"] = 900.0
-    assert P.single_stream(m, sku="s", contract="Yp")["id"] == "y1"
+    assert PS.single_stream(m, sku="s", contract="Yp")["id"] == "y1"
     for b in m["buckets"]:
         b.pop("step_us")
-    assert P.single_stream(m, sku="s")["id"] == "y1"           # unpriced: the 1 column bucket
+    assert PS.single_stream(m, sku="s")["id"] == "y1"           # unpriced: the 1 column bucket
     m["buckets"].pop()
-    assert P.single_stream(m, sku="s") is None
-    assert P.select(m, sku="s", B=2)["id"] == "z2"
+    assert PS.single_stream(m, sku="s") is None
+    assert PS.select(m, sku="s", B=2)["id"] == "z2"
 
 
 def test_numerics_request_selects_by_capability_records():
@@ -581,58 +580,58 @@ def test_numerics_request_selects_by_capability_records():
     m = dict(contracts=["Hh", "Aa", "Ee"], runtime=dict(kind="gc-c", version=1),
              buckets=[bk("h2", "Hh", 2, "batch_invariant", "a16"), bk("a2", "Aa", 2, "batch_invariant", "a8"),
                       bk("e1", "Ee", 1, "exact", None, batch=False)])
-    pick = lambda B, **kw: P.select(m, sku="s", B=B, want=P.wanted(single=B == 1, **kw))["id"]
+    pick = lambda B, **kw: PS.select(m, sku="s", B=B, want=PS.wanted(single=B == 1, **kw))["id"]
     assert pick(2) == "h2"                          # default tolerance: an invariant bucket meets it, a16 where a bucket has it
     assert pick(2, act="a8") == "a2"
-    assert P.single_stream(m, sku="s", want=P.wanted("reference", single=True))["id"] == "e1"
-    assert P.select(m, sku="s", B=2, want=P.wanted("tolerance"))["id"] == "h2"
+    assert PS.single_stream(m, sku="s", want=PS.wanted("reference", single=True))["id"] == "e1"
+    assert PS.select(m, sku="s", B=2, want=PS.wanted("tolerance"))["id"] == "h2"
     m["contracts"].append("Tt")                   # a tolerance contract, listed last: only a tolerance request reaches it
     m["buckets"].append(bk("t2", "Tt", 2, "tolerance", "a8"))
-    assert P.select(m, sku="s", B=2, want=P.wanted("tolerance"))["id"] == "h2"        # unpriced: the pack's order
+    assert PS.select(m, sku="s", B=2, want=PS.wanted("tolerance"))["id"] == "h2"        # unpriced: the pack's order
     m["buckets"][-1]["step_us"], m["buckets"][0]["step_us"] = 5.0, 9.0
-    assert P.select(m, sku="s", B=2, want=P.wanted("tolerance"))["id"] == "t2"        # the fastest bucket that meets it
-    assert P.select(m, sku="s", B=2, want=P.wanted("invariant"))["id"] == "h2"        # invariant is opt-in and never the tolerance bucket
-    assert P.select(m, sku="s", B=2)["id"] == "h2"
+    assert PS.select(m, sku="s", B=2, want=PS.wanted("tolerance"))["id"] == "t2"        # the fastest bucket that meets it
+    assert PS.select(m, sku="s", B=2, want=PS.wanted("invariant"))["id"] == "h2"        # invariant is opt-in and never the tolerance bucket
+    assert PS.select(m, sku="s", B=2)["id"] == "h2"
     only = dict(m, contracts=["Tt"], buckets=[m["buckets"][-1]])
-    with pytest.raises(P.PackError):
-        P.select(only, sku="s", B=2)               # never implicit, even as the only bucket
-    assert P.select(only, sku="s", B=2, contract="Tt")["id"] == "t2"
-    with pytest.raises(P.PackError, match="kv=fp8.*the pack has"):
-        P.need_bucket(m, "s", P.wanted(kv="fp8"), "kv=fp8")
-    with pytest.raises(P.PackError, match="act"):
-        P.wanted(act="a4")
+    with pytest.raises(PM.PackError):
+        PS.select(only, sku="s", B=2)               # never implicit, even as the only bucket
+    assert PS.select(only, sku="s", B=2, contract="Tt")["id"] == "t2"
+    with pytest.raises(PM.PackError, match="kv=fp8.*the pack has"):
+        PS.need_bucket(m, "s", PS.wanted(kv="fp8"), "kv=fp8")
+    with pytest.raises(PM.PackError, match="act"):
+        PS.wanted(act="a4")
 
     # single_stream: a tolerance request takes the priced-fastest bucket that meets it; unpriced, the pack's order
     m_ss = dict(contracts=["Hh", "Tt"], runtime=dict(kind="gc-c", version=1),
                 buckets=[bk("h1", "Hh", 1, "batch_invariant", "a16", batch=False),
                          bk("t1", "Tt", 1, "tolerance", "a8", batch=False)])
-    assert P.single_stream(m_ss, sku="s", want=P.wanted("invariant", single=True))["id"] == "h1"
-    assert P.single_stream(m_ss, sku="s", want=P.wanted("tolerance", single=True))["id"] == "h1"
+    assert PS.single_stream(m_ss, sku="s", want=PS.wanted("invariant", single=True))["id"] == "h1"
+    assert PS.single_stream(m_ss, sku="s", want=PS.wanted("tolerance", single=True))["id"] == "h1"
     m_ss["buckets"][1]["step_us"], m_ss["buckets"][0]["step_us"] = 3.0, 4.0
-    assert P.single_stream(m_ss, sku="s", want=P.wanted("tolerance", single=True))["id"] == "t1"
+    assert PS.single_stream(m_ss, sku="s", want=PS.wanted("tolerance", single=True))["id"] == "t1"
 
     # kv=auto prefers f16 when both exist and falls back to fp8 on fp8-only packs; explicit kv stays strict
     m_both = dict(contracts=["Hh"], runtime=dict(kind="gc-c", version=1),
                   buckets=[bk("a_fp8", "Hh", 1, "batch_invariant", "a16", batch=False, kv="fp8"),
                            bk("z_f16", "Hh", 1, "batch_invariant", "a16", batch=False, kv="f16")])   # fp8 first by id and order
-    assert P.select(m_both, sku="s", B=1, want=P.wanted(kv="auto", single=True))["id"] == "z_f16"
-    assert P.single_stream(m_both, sku="s", want=P.wanted(kv="auto", single=True))["id"] == "z_f16"
-    assert P.select(m_both, sku="s", B=1, want=P.wanted(kv="fp8", single=True))["id"] == "a_fp8"
+    assert PS.select(m_both, sku="s", B=1, want=PS.wanted(kv="auto", single=True))["id"] == "z_f16"
+    assert PS.single_stream(m_both, sku="s", want=PS.wanted(kv="auto", single=True))["id"] == "z_f16"
+    assert PS.select(m_both, sku="s", B=1, want=PS.wanted(kv="fp8", single=True))["id"] == "a_fp8"
     m_fp8 = dict(contracts=["Hh"], runtime=dict(kind="gc-c", version=1),
                  variants=dict(v=dict(structure=dict(kv={}, tensors=[]), weights=[0])),
                  buckets=[dict(bk("h_fp8", "Hh", 1, "batch_invariant", "a16", batch=False, kv="fp8"), variant="v")])
-    assert P.select(m_fp8, sku="s", B=1, want=P.wanted(kv="auto", single=True))["id"] == "h_fp8"
-    assert P.single_stream(m_fp8, sku="s", want=P.wanted(kv="auto", single=True))["id"] == "h_fp8"
-    with pytest.raises(P.PackError, match="kv=f16.*the pack has"):
-        P.need_bucket(m_fp8, "s", P.wanted(kv="f16"), "kv=f16")
+    assert PS.select(m_fp8, sku="s", B=1, want=PS.wanted(kv="auto", single=True))["id"] == "h_fp8"
+    assert PS.single_stream(m_fp8, sku="s", want=PS.wanted(kv="auto", single=True))["id"] == "h_fp8"
+    with pytest.raises(PM.PackError, match="kv=f16.*the pack has"):
+        PS.need_bucket(m_fp8, "s", PS.wanted(kv="f16"), "kv=f16")
     both = m_both["buckets"]
-    assert [b["id"] for b in P.auto_kv(both, "auto")] == ["z_f16"], "kv=auto fetches only what select runs"
-    assert P.auto_kv(m_fp8["buckets"], "auto") == m_fp8["buckets"] and P.auto_kv(both, "fp8") == both
+    assert [b["id"] for b in PS.auto_kv(both, "auto")] == ["z_f16"], "kv=auto fetches only what select runs"
+    assert PS.auto_kv(m_fp8["buckets"], "auto") == m_fp8["buckets"] and PS.auto_kv(both, "fp8") == both
 
 
 
 def test_backend_runs_the_variant_the_weights_choose_and_refuses_other_weights(tmp_path, key, mocklib):
-    from goethe_engine.gc_c import GcBackend
+    from goethe_engine.backends.gc.backend import GcBackend
     from toypack import gguf
     pack, w, dw = toy_pack(str(tmp_path), key, mocklib, alt=True)
     for weights, want in ((w, "q4"), (str(tmp_path / "alt.gguf"), "alt")):
@@ -640,7 +639,7 @@ def test_backend_runs_the_variant_the_weights_choose_and_refuses_other_weights(t
         assert be.bucket["variant"] == want and be.m["variants"][want]["weights"]
         be.close()
     gguf(str(tmp_path / "other.gguf"), [("a.weight", [64, 8], 12), ("b.weight", [64], 0)])
-    with pytest.raises(P.PackError, match="not a model this pack was compiled for"):
+    with pytest.raises(PM.PackError, match="not a model this pack was compiled for"):
         GcBackend(pack, str(tmp_path / "other.gguf"), B=2, sku="mock", trusted=(key.kid,))
 
 
@@ -649,19 +648,19 @@ def test_weight_files_may_be_resharded_reordered_and_are_found_by_tensor_name(tm
     tensor are refused naming it."""
     from toypack import TARGET, gguf
     pack, w, dw = toy_pack(str(tmp_path), key, mocklib)
-    m = P.for_variant(P.verify(pack, trusted=(key.kid,)), "q4")
+    m = PS.for_variant(PV.verify(pack, trusted=(key.kid,)), "q4")
     a, b = str(tmp_path / "s-b.gguf"), str(tmp_path / "s-a.gguf")
     gguf(a, TARGET[1:])                                       # b.weight alone
     gguf(b, TARGET[:1])                                       # a.weight alone
-    P.check_weights(m, [a, b])                                # shard count and order do not matter
-    P.check_weights(m, [b, a])
-    with pytest.raises(P.PackError, match="b.weight.*missing from this model"):
-        P.check_weights(m, [b])
+    PS.check_weights(m, [a, b])                                # shard count and order do not matter
+    PS.check_weights(m, [b, a])
+    with pytest.raises(PM.PackError, match="b.weight.*missing from this model"):
+        PS.check_weights(m, [b])
     gguf(str(tmp_path / "extra.gguf"), [("c.weight", [4], 0)])
-    with pytest.raises(P.PackError, match="c.weight.*missing from the model the pack was compiled for"):
-        P.check_weights(m, [a, b, str(tmp_path / "extra.gguf")])
-    with pytest.raises(P.PackError, match="occurs twice"):
-        P.check_weights(m, [a, b, w])
+    with pytest.raises(PM.PackError, match="c.weight.*missing from the model the pack was compiled for"):
+        PS.check_weights(m, [a, b, str(tmp_path / "extra.gguf")])
+    with pytest.raises(PM.PackError, match="occurs twice"):
+        PS.check_weights(m, [a, b, w])
 
 
 # --- xz blobs: [off, len, "xz"], name = sha256 of the raw bytes
@@ -686,9 +685,9 @@ def test_xz_blob_loads_with_a_pin_and_stored_still_does(tmp_path, key, mocklib):
     import lzma
     pack = toy_pack(str(tmp_path), key, mocklib)[0]
     _xz(pack, key, lambda b: (lzma.compress(b), "xz"))
-    st = P.stage(pack, trusted=(key.kid,))
+    st = PV.stage(pack, trusted=(key.kid,))
     st.ensure(None)
-    assert P.verify(pack, trusted=(key.kid,))
+    assert PV.verify(pack, trusted=(key.kid,))
     st.close()
 
 
@@ -700,11 +699,11 @@ def test_xz_bomb_refused_with_bounded_memory(tmp_path, key, mocklib, monkeypatch
     for _ in range(64):                                  # 1 GiB of zeros in a few KiB
         bomb.append(z.compress(zero))
     bomb.append(z.flush())
-    monkeypatch.setattr(P, "MAX_RAW", 256 << 20)
+    monkeypatch.setattr(PM, "MAX_RAW", 256 << 20)
     _xz(pack, key, lambda b: (b"".join(bomb), "xz"))
     r0 = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    with pytest.raises(P.PackError, match="inflates past"):
-        P.verify(pack, trusted=(key.kid,))
+    with pytest.raises(PM.PackError, match="inflates past"):
+        PV.verify(pack, trusted=(key.kid,))
     assert resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - r0 < 200 * 1024     # KiB: far below the 1 GiB output
 
 
@@ -715,9 +714,9 @@ def test_xz_memlimit_truncated_and_wrong_codec_refused(tmp_path, key, mocklib, m
                                     (lambda b: (b, "gzip"), "codecs")]):
         pack = toy_pack(str(tmp_path / str(i)), key, mocklib)[0]
         _xz(pack, key, how)
-        monkeypatch.setattr(P, "XZ_MEM", 1 << 16 if i == 0 else 64 << 20)    # i = 0: the dictionary needs more than the limit
-        with pytest.raises(P.PackError, match=err):
-            P.verify(pack, trusted=(key.kid,))
+        monkeypatch.setattr(PM, "XZ_MEM", 1 << 16 if i == 0 else 64 << 20)    # i = 0: the dictionary needs more than the limit
+        with pytest.raises(PM.PackError, match=err):
+            PV.verify(pack, trusted=(key.kid,))
 
 
 def test_blob_raw_size_pin_is_signed_and_bounds_the_decode(tmp_path, key, mocklib, monkeypatch):
@@ -739,22 +738,22 @@ def test_blob_raw_size_pin_is_signed_and_bounds_the_decode(tmp_path, key, mockli
         sign_pack(pack_)
     sign_pack = key.sign_pack
     build(len(b), pack)
-    P.verify(pack, trusted=(key.kid,))                      # exact pin: loads
+    PV.verify(pack, trusted=(key.kid,))                      # exact pin: loads
     build(len(b) - 1, pack)
-    with pytest.raises(P.PackError, match="inflates past"):
-        P.verify(pack, trusted=(key.kid,))
+    with pytest.raises(PM.PackError, match="inflates past"):
+        PV.verify(pack, trusted=(key.kid,))
     build(len(b) + 1, pack)
-    with pytest.raises(P.PackError, match="pins"):
-        P.verify(pack, trusted=(key.kid,))
+    with pytest.raises(PM.PackError, match="pins"):
+        PV.verify(pack, trusted=(key.kid,))
 
 
 def test_xz_blob_without_a_signed_raw_size_is_refused_but_stored_unpinned_loads(tmp_path, key, mocklib):
     import lzma
     pack = toy_pack(str(tmp_path), key, mocklib)[0]
-    P.verify(pack, trusted=(key.kid,))                      # stored blobs, no `blobs` field: loads
+    PV.verify(pack, trusted=(key.kid,))                      # stored blobs, no `blobs` field: loads
     _xz(pack, key, lambda b: (lzma.compress(b), "xz"), pin=False)
-    with pytest.raises(P.PackError, match="without a raw size"):
-        P.verify(pack, trusted=(key.kid,))
+    with pytest.raises(PM.PackError, match="without a raw size"):
+        PV.verify(pack, trusted=(key.kid,))
 
 
 def test_b1_takes_the_batch_ladder_when_only_it_has_a_prefill_bucket():
@@ -763,11 +762,11 @@ def test_b1_takes_the_batch_ladder_when_only_it_has_a_prefill_bucket():
         return dict(id=i, role="target", sku="s", contract=c, ncol=n, batch=batch, maxctx=8, **kw)
     m = dict(contracts=["BI", "E0"], runtime=dict(kind="gc-c", version=1),
              buckets=[bk("bi2", "BI", 2, True), bk("e1", "E0", 1, False, step_us=700.0), bk("bi16", "BI", 16, False, prefill=16)])
-    s = P.single_stream(m, sku="s")
-    assert s["id"] == "e1" and P.prefill(m, s) is None
-    assert P.with_prefill(m, s, sku="s")["id"] == "bi2"
+    s = PS.single_stream(m, sku="s")
+    assert s["id"] == "e1" and PS.prefill(m, s) is None
+    assert PS.with_prefill(m, s, sku="s")["id"] == "bi2"
     m["buckets"].pop()                                          # no prefill bucket anywhere: the stream bucket stays
-    assert P.with_prefill(m, s, sku="s")["id"] == "e1"
+    assert PS.with_prefill(m, s, sku="s")["id"] == "e1"
 
 
 def test_b1_non_batch_stream_of_the_prefill_contract_takes_the_batch_ladder():
@@ -777,49 +776,49 @@ def test_b1_non_batch_stream_of_the_prefill_contract_takes_the_batch_ladder():
         return dict(id=i, role="target", sku="s", contract="BIH", ncol=n, batch=batch, maxctx=8, **kw)
     m = dict(contracts=["BIH"], runtime=dict(kind="gc-c", version=1),
              buckets=[bk("h1", 1, False), bk("h2", 2, True), bk("h128v", 128, False, prefill=128)])
-    s = P.single_stream(m, sku="s")
-    assert s["id"] == "h1" and P.prefill(m, s) is None
-    b = P.with_prefill(m, s, sku="s")
-    assert b["id"] == "h2" and P.prefill(m, b)["id"] == "h128v"
-    assert [x["id"] for x in P.ladder(m, b)] == ["h2"]
+    s = PS.single_stream(m, sku="s")
+    assert s["id"] == "h1" and PS.prefill(m, s) is None
+    b = PS.with_prefill(m, s, sku="s")
+    assert b["id"] == "h2" and PS.prefill(m, b)["id"] == "h128v"
+    assert [x["id"] for x in PS.ladder(m, b)] == ["h2"]
     m["buckets"].pop(1)                                         # no batch bucket: the stream bucket opens alone, no chain
-    assert P.with_prefill(m, s, sku="s")["id"] == "h1" and P.prefill(m, s) is None
+    assert PS.with_prefill(m, s, sku="s")["id"] == "h1" and PS.prefill(m, s) is None
 
 
 def test_numerics_keywords_resolve_and_the_default_is_tolerance():
     """four keywords; no old aliases (no released goethe passes them); the default is the tolerance tier."""
-    from goethe_engine import numerics_kw as NK
+    from goethe_engine.core import numerics as NK
     assert [NK.resolve(k)[0] for k in NK.KEYWORDS] == ["tolerance", "invariant", "invariant", "reference"] and NK.DEFAULT == "tolerance"
     assert NK.resolve("invariant-hp") == ("invariant", "a16") and NK.resolve("invariant-hp", "a8") == ("invariant", "a8")
     for bad in ("bogus", "fast", "exact", "deterministic"):
         with pytest.raises(ValueError):
             NK.resolve(bad)
-    assert callable(P.wanted("reference")) and callable(P.wanted("invariant-hp")) and callable(P.wanted())
+    assert callable(PS.wanted("reference")) and callable(PS.wanted("invariant-hp")) and callable(PS.wanted())
 
 
 def test_manifest_limits_desc_broken_and_name(tmp_path, key, mocklib):
     """model.limits refuses a longer context with its why and caps the handle; a variant marked broken refuses unless allow_broken;
     a no-match refusal names each variant's desc and where other weights go; model.name is required from abi minor 1."""
-    from goethe_engine.gc_c import GcBackend
+    from goethe_engine.backends.gc.backend import GcBackend
 
     def mut(m):
         m["abi"] = "3.1.0"
         m["model"].update(name="toy", limits=[dict(maxctx=100, why="sparse FA not yet implemented: ctx > 100")])
         m["variants"]["q4"]["desc"] = dict(format="gguf", quant="q4_0", registry_key="toy")
     pack, w, dw = toy_pack(str(tmp_path / "a"), key, mocklib, mutate=mut)
-    with pytest.raises(P.PackError, match="context 200 > 100: sparse FA not yet implemented"):
+    with pytest.raises(PM.PackError, match="context 200 > 100: sparse FA not yet implemented"):
         GcBackend(pack, w, sku="mock", trusted=(key.kid,), ctx=200)
     be = GcBackend(pack, w, sku="mock", trusted=(key.kid,))
     assert be.max_len == 100 and be.limit[0] == 100
     be.close()
-    with pytest.raises(P.PackError, match=r"variant q4 \[gguf q4_0 \(toy\)\].*build a variant for them"):
+    with pytest.raises(PM.PackError, match=r"variant q4 \[gguf q4_0 \(toy\)\].*build a variant for them"):
         GcBackend(pack, dw, sku="mock", trusted=(key.kid,))
 
     def broken(m):
         mut(m)
         m["variants"]["q4"]["desc"]["broken"] = "binding fix pending"
     pack, w, _ = toy_pack(str(tmp_path / "b"), key, mocklib, mutate=broken)
-    with pytest.raises(P.PackError, match="marked broken: binding fix pending"):
+    with pytest.raises(PM.PackError, match="marked broken: binding fix pending"):
         GcBackend(pack, w, sku="mock", trusted=(key.kid,))
     GcBackend(pack, w, sku="mock", trusted=(key.kid,), allow_broken=True).close()
 
@@ -827,19 +826,19 @@ def test_manifest_limits_desc_broken_and_name(tmp_path, key, mocklib):
         mut(m)
         del m["model"]["name"]
     pack, _, _ = toy_pack(str(tmp_path / "c"), key, mocklib, mutate=noname)
-    with pytest.raises(P.PackError, match="model.name"):
-        P.verify(pack, trusted=(key.kid,))
+    with pytest.raises(PM.PackError, match="model.name"):
+        PV.verify(pack, trusted=(key.kid,))
 
 
 def test_manifest_schema_describes_the_packs_the_loader_reads(tmp_path, key, mocklib):
     """spec/manifest.schema.json accepts the manifests the loader accepts (toy packs: decoder, spec pair) and catches a broken one."""
     import json as J
     import os as O
-    from goethe_engine import params
+    from goethe_engine.core import params
     sch = J.load(open(O.path.join(params.SPEC, "manifest.schema.json")))
     for spec in (False, True):
         pack, _, _ = toy_pack(str(tmp_path / str(spec)), key, mocklib, spec=spec)
-        m = P.verify(pack, trusted=(key.kid,))
+        m = PV.verify(pack, trusted=(key.kid,))
         assert params.errors(sch, m, "m") == []
     bad = dict(m, buckets=[dict(m["buckets"][0], files={"lib": "nothex"})])
     assert any("must match" in e for e in params.errors(sch, bad, "m"))
@@ -849,5 +848,5 @@ def test_device_refuses_an_empty_nvidia_smi_answer(monkeypatch):
     """nvidia-smi exiting 0 with nothing on stdout (no such device id) is a typed refusal, not an IndexError."""
     import subprocess
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout="", stderr=""))
-    with pytest.raises(P.PackError, match="nvidia-smi"):
-        P.device(0)
+    with pytest.raises(PM.PackError, match="nvidia-smi"):
+        PS.device(0)

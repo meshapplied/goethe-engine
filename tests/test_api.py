@@ -3,7 +3,8 @@ drafter opens the pack's speculative pair with output equal to plain decode."""
 import numpy as np
 import pytest
 
-from goethe_engine import api, pack as P
+from goethe_engine.pack import manifest as PM, select as PS, verify as PV
+from goethe_engine import api
 from conftest import fake_greedy
 from test_embed import encode_pack, mockgce  # noqa: F401 (fixture)
 from test_media import media_pack, mockgcm  # noqa: F401 (fixture)
@@ -17,7 +18,7 @@ def test_generate_and_capabilities(tmp_path, key, mocklib):
     ps = [[1, 2, 3], [9, 9]]
     with api.open(pack, w, B=2, sku="mock", trusted=(key.kid,)) as m:
         assert m.kind == "generate" and m.generate(ps, 7) == [fake_greedy(p, 7) for p in ps]
-        with pytest.raises(P.PackError, match="this model is a text model, not an embedding model"):
+        with pytest.raises(PM.PackError, match="this model is a text model, not an embedding model"):
             m.embed([[1]])
 
 
@@ -60,7 +61,7 @@ def test_gc_c_paths_never_import_torch(tmp_path, key, mocklib, mockgce):  # noqa
 def test_request_parameters_are_checked_against_the_task_and_the_pack(tmp_path, key, mocklib, mockgce):  # noqa: F811
     """One mechanism (params.check): unknown names and names the pack does not declare in io.params are unsupported_parameter, bad
     values invalid_parameter; declared ones map onto the task (sampling, embedding dimensions)."""
-    from goethe_engine.errors import InvalidParameter, UnsupportedParameter
+    from goethe_engine.core.errors import InvalidParameter, UnsupportedParameter
     pack, w, _ = toy_pack(str(tmp_path / "d"), key, mocklib)
     with api.open(pack, w, B=2, sku="mock", trusted=(key.kid,)) as m:
         assert m.sampling(temperature=0.5, stop=["x"], seed=3).stop_sequences == ("x",)
@@ -71,7 +72,7 @@ def test_request_parameters_are_checked_against_the_task_and_the_pack(tmp_path, 
         with pytest.raises(UnsupportedParameter, match="token ids only"):
             m.generate([[1]], 2, logprobs=2)
         assert m.generate([[1, 2]], 3, min_p=0.1, repetition_penalty=1.3, logit_bias={"5": 100}) == [[5, 5, 5]]   # the engine's own (logits)
-    from goethe_engine import params
+    from goethe_engine.core import params
     narrow = {"io": {"params": ["temperature"]}}     # io.params gates the pack's names, never the engine's host names
     assert params.check("generate", dict(min_p=0.1, logprobs=2, logit_bias={"1": 2}), narrow) == dict(min_p=0.1, logprobs=2, logit_bias={"1": 2})
     with pytest.raises(UnsupportedParameter, match="does not support it"):
@@ -129,7 +130,7 @@ def test_a_request_that_fails_beside_others_leaves_no_work_behind(tmp_path, key,
 
 
 def test_transcribe_raises_a_failed_request_instead_of_its_partial_tokens():
-    from goethe_engine.engine import RequestOutput
+    from goethe_engine.core.engine import RequestOutput
 
     class Runner:
         steps = [[RequestOutput(0, 0, [5, 6])], [RequestOutput(0, 0, [], True, "error", "no valid token")]]
@@ -159,8 +160,8 @@ def test_fp8_only_pack_kv_auto_and_explicit(tmp_path, key, mocklib, monkeypatch)
         for b in mm["buckets"]:
             b["kv"] = "fp8"
     pack, w, _ = toy_pack(str(tmp_path), key, mocklib, mutate=mut)
-    m_ver = P.verify(pack, trusted=(key.kid,))
-    assert P.branch(m_ver, [w], sku="mock")[1]
+    m_ver = PV.verify(pack, trusted=(key.kid,))
+    assert PS.branch(m_ver, [w], sku="mock")[1]
     monkeypatch.setenv("GCK_MOCK_KV_FP8", "1")
     for kv in ("auto", "fp8"):
         with api.open(pack, w, B=2, sku="mock", kv=kv, trusted=(key.kid,)) as m:
@@ -168,7 +169,7 @@ def test_fp8_only_pack_kv_auto_and_explicit(tmp_path, key, mocklib, monkeypatch)
             assert m.generate([[1, 2, 3]], 4) == [fake_greedy([1, 2, 3], 4)]
     with pytest.raises(ValueError, match="backend KV dtype fp8 != config f16"):
         api.open(pack, w, B=2, sku="mock", kv="fp8", config={"kv_dtype": "f16"}, trusted=(key.kid,))
-    with pytest.raises(P.PackError, match="kv=f16"):
+    with pytest.raises(PM.PackError, match="kv=f16"):
         api.open(pack, w, B=2, sku="mock", kv="f16", trusted=(key.kid,))
 
 
@@ -183,7 +184,7 @@ def test_a_checkpoint_dir_stands_for_the_files_its_index_names(tmp_path):
 
 
 def test_a_malformed_checkpoint_index_is_refused_typed(tmp_path):
-    from goethe_engine.errors import Refused
+    from goethe_engine.core.errors import Refused
     for body in ("{not json", '{"no": "weight_map"}'):
         (tmp_path / "model.safetensors.index.json").write_text(body)
         with pytest.raises(Refused, match="model.safetensors.index.json"):

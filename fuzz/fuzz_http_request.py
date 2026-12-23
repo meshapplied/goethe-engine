@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Hypothesis fuzz: the handler's JSON-to-request path and sampling-parameter validation
-(serve.sampling / serve.checked / serve.response_format / serve.forced_calls /
-serve.parse_stop, and the OpenAI-Responses / Anthropic-Messages request translators
-serve.from_responses / serve.from_anthropic), against a real --ref server object so
+(SO.sampling / SO.checked / SO.response_format / SO.forced_calls /
+SO.parse_stop, and the OpenAI-Responses / Anthropic-Messages request translators
+SR.from_responses / SA.from_anthropic), against a real --ref server object so
 params.check runs against a real bucket instead of a stub.
 
 Run: python fuzz/fuzz_http_request.py
@@ -17,9 +17,10 @@ sys.path.insert(0, ROOT)
 
 from hypothesis import given, settings, strategies as st, HealthCheck  # noqa: E402
 
-from goethe_engine import serve  # noqa: E402
+from goethe_engine.core.errors import EngineError  # noqa: E402
+from goethe_engine.serve import anthropic as SA, cli as SC, openai as SO, responses as SR  # noqa: E402
 
-ApiError = serve.ApiError
+ApiError = SO.ApiError
 
 # A JSON-ish value strategy: the handler must never do worse than a clean 400 (ApiError)
 # or a clean, well-typed success on any JSON an HTTP client can send as a body.
@@ -43,15 +44,15 @@ SRV = None
 def get_srv():
     global SRV
     if SRV is None:
-        args = serve.parser().parse_args(["--ref", "--port", "0", "--served-model-name", "ref", "--api-key", "k",
+        args = SC.parser().parse_args(["--ref", "--port", "0", "--served-model-name", "ref", "--api-key", "k",
                                           "--max-running-requests", "4", "--context-length", "128"])
-        httpd, s = serve.make_server(args)
+        httpd, s = SC.make_server(args)
         httpd.server_close()   # we never serve HTTP, just want the Server object s
         SRV = s
     return SRV
 
 
-ALLOWED = (ApiError, serve.EngineError if hasattr(serve, "EngineError") else ApiError, ValueError, TypeError,
+ALLOWED = (ApiError, EngineError, ValueError, TypeError,
            KeyError, AttributeError, OverflowError, json.JSONDecodeError, StopIteration, UnicodeError)
 
 
@@ -61,7 +62,7 @@ def fuzz_sampling(body):
     srv = get_srv()
     for chat in (False, True):
         try:
-            serve.sampling(dict(body), srv, chat=chat)
+            SO.sampling(dict(body), srv, chat=chat)
         except ALLOWED:
             pass
 
@@ -69,7 +70,7 @@ def fuzz_sampling(body):
 @settings(max_examples=40000, deadline=None, suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large])
 @given(body=body_st)
 def fuzz_translators(body):
-    for fn in (serve.from_anthropic, serve.from_responses):
+    for fn in (SA.from_anthropic, SR.from_responses):
         try:
             fn(dict(body))
         except ALLOWED:
@@ -80,11 +81,11 @@ def fuzz_translators(body):
 @given(v=st.one_of(st.none(), json_value))
 def fuzz_stop_and_format(v):
     try:
-        serve.parse_stop(v)
+        SO.parse_stop(v)
     except ALLOWED:
         pass
     try:
-        serve.response_format(v)
+        SO.response_format(v)
     except ALLOWED:
         pass
 
@@ -93,7 +94,7 @@ def fuzz_stop_and_format(v):
 @given(body=body_st)
 def fuzz_forced_calls(body):
     try:
-        serve.forced_calls(dict(body))
+        SO.forced_calls(dict(body))
     except ALLOWED:
         pass
 

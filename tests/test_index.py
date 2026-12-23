@@ -3,8 +3,8 @@ from datetime import datetime, timezone
 
 import pytest
 
-from goethe_engine import index as I
-from goethe_engine import sign, structure
+from goethe_engine.pack import index as I
+from goethe_engine.pack import sign, structure
 from toypack import ALT, TARGET, gguf
 
 H = lambda c: c * 64
@@ -157,7 +157,7 @@ def test_model_files_are_optional_informational_and_never_used_to_match(key, tmp
 def test_model_sets_give_each_role_its_own_files(tmp_path):
     """A folder's candidate sets: a safetensors checkpoint without the drafter beside it, the drafter alone, each GGUF quant alone and
     with the projector; never every GGUF of the folder at once."""
-    from goethe_engine.index import model_sets
+    from goethe_engine.pack.index import model_sets
     from toypack import gguf, safetensors
     t = lambda *ns: [str(tmp_path / n) for n in ns]
     for n in ("m-00001-of-00002.gguf", "m-00002-of-00002.gguf"):

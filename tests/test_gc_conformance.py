@@ -14,8 +14,9 @@ import pytest
 
 from conftest import fake_greedy
 from goethe_engine import Config, Engine, SamplingParams
-from goethe_engine.backend import Work
-from goethe_engine.gc_c import GcBackend
+from goethe_engine.core.backend import Work
+from goethe_engine.backends.gc.backend import GcBackend
+from goethe_engine.pack import verify as PV
 from toypack import toy_pack
 
 REAL = os.environ.get("GC_CONF_PACK")
@@ -234,23 +235,23 @@ def test_mock_spec_round_matches_oracle(tmp_path, key, mocklib):
 @pytest.mark.skipif(bool(REAL), reason="mock library")
 def test_abi_1_0_struct_sizes_still_load(make, tmp_path, key, mocklib):
     import ctypes as C
-    from goethe_engine import gc_c
+    from goethe_engine.backends.gc import abi as GA
     be = make()
     assert be.L.gc_abi_version() == (1 << 16 | 9) and be.state_pages == 0
 
     class Open10(C.Structure):
-        _fields_ = gc_c.OpenParams._fields_[:-3]
+        _fields_ = GA.OpenParams._fields_[:-3]
 
     class Layout10(C.Structure):
-        _fields_ = gc_c.Layout._fields_[:17]
+        _fields_ = GA.Layout._fields_[:17]
     pack, w, _ = toy_pack(str(tmp_path / "old"), key, mocklib)
-    stage = gc_c.P.stage(pack, trusted=(key.kid,))
-    ws, bk = gc_c.arr(C.c_char_p, [w.encode()]), gc_c.arr(C.c_char_p, [b"target.mock.K1.2.256"])
-    p = Open10(C.sizeof(Open10), gc_c.OPEN_NO_CHECK, os.fsencode(stage.dir), ws, 1, -1, bk, 1, 0, None, None)
+    stage = PV.stage(pack, trusted=(key.kid,))
+    ws, bk = GA.arr(C.c_char_p, [w.encode()]), GA.arr(C.c_char_p, [b"target.mock.K1.2.256"])
+    p = Open10(C.sizeof(Open10), GA.OPEN_NO_CHECK, os.fsencode(stage.dir), ws, 1, -1, bk, 1, 0, None, None)
     h = C.c_void_p()
-    assert be.L.gc_open(C.cast(C.byref(p), C.POINTER(gc_c.OpenParams)), C.byref(h)) == 0
+    assert be.L.gc_open(C.cast(C.byref(p), C.POINTER(GA.OpenParams)), C.byref(h)) == 0
     lo = Layout10(size=C.sizeof(Layout10))
-    assert be.L.gc_layout_get(h, C.cast(C.byref(lo), C.POINTER(gc_c.Layout))) == 0 and lo.num_blocks > 0
+    assert be.L.gc_layout_get(h, C.cast(C.byref(lo), C.POINTER(GA.Layout))) == 0 and lo.num_blocks > 0
     be.L.gc_close(h)
     stage.close()
 
@@ -440,12 +441,12 @@ def test_encode_media_is_per_item_and_refuses_a_bad_grid(make):
 def test_a_1_5_caller_is_read_as_1_5(tmp_path, key, mocklib, monkeypatch):
     """A caller whose gc_work is 1.5's size gets 1.5 behaviour from a 1.6 runtime: the 1.6 fields past its size are never read (a rope
     delta there changes nothing), while a 1.6 caller's delta does."""
-    from goethe_engine import gc_c
+    from goethe_engine.backends.gc import abi as GA
     pack, w, _ = toy_pack(str(tmp_path), key, mocklib)
     req = {1: ([3, 9, 4, 5, 6, 8], (None, None, None, 0))}
     moved = {1: (req[1][0], (None, None, None, 5))}
-    for size, same in ((gc_c._WORK_SZ, False), (gc_c.Work.n_rows.offset, True)):
-        monkeypatch.setattr(gc_c, "_WORK_SZ", size)
+    for size, same in ((GA._WORK_SZ, False), (GA.Work.n_rows.offset, True)):
+        monkeypatch.setattr(GA, "_WORK_SZ", size)
         be = GcBackend(pack, w, sku="mock", trusted=(key.kid,))
         try:
             a, b = run_media(be, moved)[1], run_media(be, req)[1]
@@ -669,7 +670,7 @@ def test_robustness_nan_state_restore_and_preempt_async_drain(make, monkeypatch)
 def test_unified_pack_numerics_branching_ar_and_spec(tmp_path, key, mocklib):
     import copy
     import os
-    from goethe_engine import pack as P
+    from goethe_engine.pack import select as PS, verify as PV
 
     def add_tiers(m):
         m["contracts"] = ["K1", "K1_fast"]
@@ -709,11 +710,11 @@ def test_unified_pack_numerics_branching_ar_and_spec(tmp_path, key, mocklib):
     finally:
         be_alt.close()
     # Direct spec_pairs unit check: invariant filters out tolerance; tolerance accepts both, in manifest order
-    st = P.stage(pack, trusted=(key.kid,))
+    st = PV.stage(pack, trusted=(key.kid,))
     try:
-        m_v = P.for_variant(st.manifest, "q4", "d")
-        inv_pairs = P.spec_pairs(m_v, sku="mock", want=P.wanted("invariant", single=True))
-        tol_pairs = P.spec_pairs(m_v, sku="mock", want=P.wanted("tolerance", single=True))
+        m_v = PS.for_variant(st.manifest, "q4", "d")
+        inv_pairs = PS.spec_pairs(m_v, sku="mock", want=PS.wanted("invariant", single=True))
+        tol_pairs = PS.spec_pairs(m_v, sku="mock", want=PS.wanted("tolerance", single=True))
         assert [t["contract"] for t, *_ in inv_pairs] == ["K1"]
         assert [t["contract"] for t, *_ in tol_pairs] == ["K1", "K1_fast"]
     finally:

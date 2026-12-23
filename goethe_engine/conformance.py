@@ -11,12 +11,13 @@ back; a rollout's logprobs equal what scoring the sequence gives (tier invariant
 show (no pair, no prefix cache, a tolerance tier) is skipped with the reason, never passed."""
 import random
 
-from . import numerics_kw as NK
-from .engine import Engine
-from .errors import Refused
-from .sampling import SamplingParams as SP
-from .scheduler import Config
-from .spec import caps_of
+from .core import numerics as NK
+from .core.engine import Engine
+from .core.errors import Refused
+from .core.sampling import SamplingParams as SP
+from .core.scheduler import Config
+from .core.spec import caps_of
+from .plugins import open_mode
 
 
 class Nonconformant(AssertionError):
@@ -39,7 +40,7 @@ class _Subject:
         self.lanes, self.pair, self.vocab, self.max_cols = min(lanes, be.max_seqs), bool(c.spec_width), be.vocab_size, c.max_cols or 2048
 
     def runner(self, mode=None, **cfg):
-        return Engine(self.factory(), Config(max_model_len=self.ctx, **cfg), mode=mode)
+        return Engine(self.factory(), Config(max_model_len=self.ctx, **cfg), mode=None if mode is None else open_mode(mode))
 
     def prompt(self, i, n):
         return [1 + (i * 7 + j * 3) % (self.vocab - 3) for j in range(n)]
@@ -152,7 +153,7 @@ def abort(s, trials):
 
 def logprobs(s, trials):
     """A rollout's logprob of each sampled token is the same alone and batched and equals scoring's (rl.check, in rl mode)."""
-    from . import rl
+    from .modes import rl
     be = s.factory()
     if NK.ORDER.index(NK.tier(be)) < NK.ORDER.index("invariant"):
         raise Skip("a tolerance tier owes no bitwise logprobs")

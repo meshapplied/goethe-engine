@@ -4,9 +4,13 @@ import json
 
 import pytest
 
-from goethe_engine import build as B, cli, gc_c, pack as P, sign
-from goethe_engine.errors import OutOfMemory
-from goethe_engine.gc_c import GcBackend
+from goethe_engine import check as CK
+from goethe_engine.backends.gc import abi as GA
+from goethe_engine.pack import fit as PF, manifest as PM, select as PS, verify as PV
+from goethe_engine import cli
+from goethe_engine.pack import sign
+from goethe_engine.core.errors import OutOfMemory
+from goethe_engine.backends.gc.backend import GcBackend
 from test_day_one import minor6, rows
 from test_pack import minor_fields
 from toypack import KV1, STATE1, toy_pack
@@ -43,27 +47,27 @@ def tier_bucket(ncol=8, *, wparts=None, fixed=256 * 10 ** 6, scratch=512 * 10 **
 def test_fit_separates_device_resident_from_host_tier(wparts, free, hf, want_ok, want_base, err):
     b = tier_bucket(wparts=wparts)
     if want_ok:
-        pb, res = P.fit([b], 0, free, margin=G, host_free=hf)
+        pb, res = PF.fit([b], 0, free, margin=G, host_free=hf)
         assert res is not None and want_base < res <= free - G
         if pb is not None:
             assert res == want_base + pb * b["resident"]["block"]
     else:
-        with pytest.raises(P.PackError, match=err):
-            P.fit([b], 0, free, margin=G, host_free=hf)
+        with pytest.raises(PM.PackError, match=err):
+            PF.fit([b], 0, free, margin=G, host_free=hf)
 
 
 def test_fit_checks_host_memory_without_resident_and_host_need_sums_by_variant_and_role():
     b_no_res = dict(tier_bucket(), resident=None)
-    assert P.fit([b_no_res], 0, None, host_free=64 * G) == (None, None)
-    with pytest.raises(P.PackError, match="of host memory"):
-        P.fit([b_no_res], 0, None, host_free=16 * G)
+    assert PF.fit([b_no_res], 0, None, host_free=64 * G) == (None, None)
+    with pytest.raises(PM.PackError, match="of host memory"):
+        PF.fit([b_no_res], 0, None, host_free=16 * G)
     # Two buckets of the same (variant, role) deduplicate global host weights; a drafter sharing the variant sums its own
     t2 = tier_bucket(ncol=2, variant="v0", role="target")
     t8 = tier_bucket(ncol=8, variant="v0", role="target")
     d1 = tier_bucket(ncol=1, variant="v0", role="drafter",
                      host_rows=(dict(name="draft.host", addressing="global", residency="host", format="nvfp4", layers=[0], bytes=2 * G),))
-    assert P.host_need([t2, t8]) == 48 * G
-    assert P.host_need([t2, t8, d1]) == 50 * G
+    assert PF.host_need([t2, t8]) == 48 * G
+    assert PF.host_need([t2, t8, d1]) == 50 * G
 
 
 def _multi_sku_manifest(tmp_path, key, mocklib):
@@ -87,7 +91,7 @@ def _multi_sku_manifest(tmp_path, key, mocklib):
         m["arches"] = {"sm_120a": dict(platform="cuda", cc="12.0"), "sm_90a": dict(platform="cuda", cc="9.0")}
         m["hw"]["full"] = m["hw"]["mock"]
     pack, _, _ = toy_pack(str(tmp_path), key, mocklib, abi="3.6.0", mutate=mut)
-    return pack, P.verify(pack, trusted=(key.kid,))
+    return pack, PV.verify(pack, trusted=(key.kid,))
 
 
 @pytest.mark.parametrize("cc,sms,hf,runs,weights,host_fixed,max_ctx,why", [
@@ -102,8 +106,8 @@ def _multi_sku_manifest(tmp_path, key, mocklib):
 ])
 def test_plan_reports_resident_and_sku_scoped_host_tier(tmp_path, key, mocklib, cc, sms, hf, runs, weights, host_fixed, max_ctx, why):
     _, m = _multi_sku_manifest(tmp_path, key, mocklib)
-    dev = None if cc is None else dict(name="toy", cc=cc, sms=sms, smem_block=101376, cuda="12.8", arch_ok=P.cuda_arch_ok)
-    q4 = next(v for v in P.plan(m, dev, host_free=hf) if v["id"] == "q4")
+    dev = None if cc is None else dict(name="toy", cc=cc, sms=sms, smem_block=101376, cuda="12.8", arch_ok=PS.cuda_arch_ok)
+    q4 = next(v for v in PS.plan(m, dev, host_free=hf) if v["id"] == "q4")
     assert q4["runs"] is runs and q4["max_ctx"] == max_ctx
     assert q4["resident"]["weights"] == weights and q4["state"]["host"]["fixed"] == host_fixed
     assert (q4["why"] is None) if why is None else (why in q4["why"])
@@ -112,13 +116,13 @@ def test_plan_reports_resident_and_sku_scoped_host_tier(tmp_path, key, mocklib, 
 def test_pack_runs_enforces_host_memory(tmp_path, key, mocklib, monkeypatch, capsys):
     pack, _ = _multi_sku_manifest(tmp_path, key, mocklib)
     monkeypatch.setattr(sign, "TRUSTED_KEY_IDS", (key.kid,))
-    monkeypatch.setattr(P, "device", lambda i=None: dict(platform="cuda", name="card", cc="12.0", sms=170, smem_block=1,
-                                                         cuda="12.8", arch_ok=P.cuda_arch_ok))
-    monkeypatch.setattr(P, "host_free", lambda: 64 * G)
+    monkeypatch.setattr(PS, "device", lambda i=None: dict(platform="cuda", name="card", cc="12.0", sms=170, smem_block=1,
+                                                         cuda="12.8", arch_ok=PS.cuda_arch_ok))
+    monkeypatch.setattr(PF, "host_free", lambda: 64 * G)
     with pytest.raises(SystemExit) as ok:
         cli.main(["pack", "runs", pack])
     assert ok.value.code == 0 and json.loads(capsys.readouterr().out)["runs"] is True
-    monkeypatch.setattr(P, "host_free", lambda: 16 * G)
+    monkeypatch.setattr(PF, "host_free", lambda: 16 * G)
     with pytest.raises(SystemExit) as no:
         cli.main(["pack", "runs", pack])
     j = json.loads(capsys.readouterr().out)
@@ -131,21 +135,21 @@ def test_open_steps_down_on_host_memory_and_refuses_before_extracting_blobs(tmp_
     pack, w, _ = toy_pack(str(tmp_path), key, mocklib, abi="3.6.0", mutate=minor6(rows(h_glob, h_req)))
     # ncol=8 needs 4096 + 8*1024 = 12288 B; ncol=2 needs 4096 + 2*1024 = 6144 B
     monkeypatch.setenv("GCK_MOCK_HOST_BYTES", "4096")
-    monkeypatch.setattr(P, "host_free", lambda: 16384)
+    monkeypatch.setattr(PF, "host_free", lambda: 16384)
     be = GcBackend(pack, w, B=8, sku="mock", trusted=(key.kid,))
     assert be.bucket["ncol"] == 8 and be.host_bytes == 4096
     be.close()
 
-    monkeypatch.setattr(P, "host_free", lambda: 8192)
+    monkeypatch.setattr(PF, "host_free", lambda: 8192)
     be2 = GcBackend(pack, w, B=8, sku="mock", trusted=(key.kid,))
     assert be2.bucket["ncol"] == 2 and be2.host_bytes == 4096
     be2.close()
 
     # Too little host RAM for any width: PackError (not OutOfMemory), refused before extracting blobs
     ensured = []
-    monkeypatch.setattr(P.Staged, "ensure", lambda self, bs: ensured.append(bs))
-    monkeypatch.setattr(P, "host_free", lambda: 4095)
-    with pytest.raises(P.PackError, match="of host memory") as exc:
+    monkeypatch.setattr(PV.Staged, "ensure", lambda self, bs: ensured.append(bs))
+    monkeypatch.setattr(PF, "host_free", lambda: 4095)
+    with pytest.raises(PM.PackError, match="of host memory") as exc:
         GcBackend(pack, w, B=8, sku="mock", trusted=(key.kid,))
     assert not isinstance(exc.value, OutOfMemory) and exc.value.code == "refused" and ensured == []
 
@@ -161,7 +165,7 @@ def test_spec_pair_falls_back_to_target_alone_when_pair_exceeds_host_memory(tmp_
             if b["role"] == "drafter":
                 b["state_groups"] = [dict(h_d)]
     pack, w, dw = toy_pack(str(tmp_path), key, mocklib, abi="3.6.0", spec=True, mutate=mut)
-    monkeypatch.setattr(P, "host_free", lambda: 6000)   # fits target alone (4096), not target + drafter (8192)
+    monkeypatch.setattr(PF, "host_free", lambda: 6000)   # fits target alone (4096), not target + drafter (8192)
     be = GcBackend(pack, w, drafter_weights=dw, B=1, sku="mock", trusted=(key.kid,))
     try:
         assert not be.spec and be.spec_note and "of host memory" in be.spec_note
@@ -179,36 +183,36 @@ def test_declared_validates_host_bytes_and_requires_abi_1_6(tmp_path, key, mockl
     lib = mocklib if lib_kind == "17" else mocklib12
     pack, w, _ = toy_pack(str(tmp_path), key, lib, abi="3.6.0", mutate=minor6(rows(h_glob)))
     monkeypatch.setenv("GCK_MOCK_HOST_BYTES", mock_bytes)
-    monkeypatch.setattr(P, "host_free", lambda: 1 << 30)
+    monkeypatch.setattr(PF, "host_free", lambda: 1 << 30)
     if refused is None:
         be = GcBackend(pack, w, sku="mock", trusted=(key.kid,), B=2)
         assert be.host_bytes == 4096 and be.layout.host_bytes == 4096
         be.close()
     else:
-        with pytest.raises(P.PackError, match=refused):
+        with pytest.raises(PM.PackError, match=refused):
             GcBackend(pack, w, sku="mock", trusted=(key.kid,), B=2)
 
 
 def test_declared_refuses_truncated_pre_1_6_layout_when_host_declared():
     b = dict(id="t", role="target", variant="v0", kv="f16", spec_caps=dict(paged_kv=True),
              state_groups=list(STATE1) + [dict(name="weights.host", addressing="global", residency="host", format="nvfp4", layers=[0], bytes=4096)])
-    lo = gc_c.Layout(size=176, layers=1, kv_heads=1, head_dim=1, block_size=4, num_blocks=4, kv_bytes=64, host_bytes=0)
-    with pytest.raises(P.PackError, match=r"cannot report host_bytes \(needs gc\.h 1\.6\+"):
-        gc_c.declared(lo, [b], paged=True, host=4096, minor=6, abi_minor=6)
-    lo.size = C.sizeof(gc_c.Layout)
+    lo = GA.Layout(size=176, layers=1, kv_heads=1, head_dim=1, block_size=4, num_blocks=4, kv_bytes=64, host_bytes=0)
+    with pytest.raises(PM.PackError, match=r"cannot report host_bytes \(needs gc\.h 1\.6\+"):
+        GA.declared(lo, [b], paged=True, host=4096, minor=6, abi_minor=6)
+    lo.size = C.sizeof(GA.Layout)
     lo.host_bytes = 4096
-    gc_c.declared(lo, [b], paged=True, host=4096, minor=6, abi_minor=6)
+    GA.declared(lo, [b], paged=True, host=4096, minor=6, abi_minor=6)
 
 
 def test_pack_check_passes_with_host_weights_and_device_global_cache(tmp_path, key, mocklib, monkeypatch):
     h_glob = dict(name="weights.host", addressing="global", residency="host", format="nvfp4", layers=[0], bytes=4096)
     d_glob = dict(name="experts.cache", addressing="global", residency="device", format="nvfp4", layers=[0], bytes=2048)
     monkeypatch.setenv("GCK_MOCK_HOST_BYTES", "4096")
-    monkeypatch.setattr(P, "host_free", lambda: 1 << 30)
+    monkeypatch.setattr(PF, "host_free", lambda: 1 << 30)
     pack, w, _ = toy_pack(str(tmp_path), key, mocklib, abi="3.6.0", mutate=minor6(rows(h_glob, d_glob)))
-    r = B.check(pack, w, trusted=(key.kid,), sku="mock")
+    r = CK.check(pack, w, trusted=(key.kid,), sku="mock")
     assert r["targets"] and not r["failures"], r
     # Minor 5 pack without resident keeps plan resident=None
     m5 = dict(buckets=[dict(id="t", role="target", variant="q4", sku="mock", maxctx=256, ncol=2, batch=True, kv_groups=KV1)],
               variants=dict(q4=dict(weights=[0])), model=dict(weights=[dict(file="w.gguf", bytes=100)]))
-    assert P.plan(m5)[0]["resident"] is None
+    assert PS.plan(m5)[0]["resident"] is None

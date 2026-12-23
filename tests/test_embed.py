@@ -11,9 +11,11 @@ import numpy as np
 import pytest
 import torch
 
-from goethe_engine import pack as P, registry as R, serve
-from goethe_engine.embed import EmbedRunner, GcEmbed, RefEmbed, normalize
-from goethe_engine.ref import RefModel
+from goethe_engine.pack import manifest as PM, select as PS, verify as PV
+from goethe_engine.serve import cli as SC
+from goethe_engine import plugins as R
+from goethe_engine.models.embed import EmbedRunner, GcEmbed, RefEmbed, normalize
+from goethe_engine.backends.ref import RefModel
 from toypack import toy_pack
 
 
@@ -33,7 +35,7 @@ def test_launches_respect_rows_and_sequences(ref):
     bs = r.batches(items)
     assert bs == [[0, 1], [2, 3, 4], [5, 6]]
     assert all(sum(len(items[i]) for i in b) <= ref.max_cols and len(b) <= ref.max_seqs for b in bs)
-    with pytest.raises(P.PackError, match="17 tokens"):
+    with pytest.raises(PM.PackError, match="17 tokens"):
         r.check([0] * 17)
 
 
@@ -96,18 +98,18 @@ def encode_pack(tmp_path, key, lib, decoder=False):
 
 def test_encode_bucket_never_serves_a_decoder(tmp_path, key, mocklib):
     pack, w, _ = encode_pack(tmp_path, key, mocklib, decoder=True)
-    m = P.stage(pack, trusted=(key.kid,), defer=True).manifest
+    m = PV.stage(pack, trusted=(key.kid,), defer=True).manifest
     for B, verify in ((1, True), (2, False), (8, True), (64, True)):
         try:
-            b = P.select(m, sku="mock", B=B, verify=verify)
-        except P.PackError:
+            b = PS.select(m, sku="mock", B=B, verify=verify)
+        except PM.PackError:
             continue
         assert b.get("kind") != "encode", (B, verify, b["id"])
-    with pytest.raises(P.PackError):
-        P.select(m, sku="mock", B=64, verify=True)
-    assert P.select(m, sku="mock", verify=True, kind="encode")["id"] == "target.mock.K1.64e.256"
-    assert all(x.get("kind") != "encode" for b in m["buckets"] for x in P.ladder(m, b) if b.get("kind") != "encode")
-    assert "encode" in P.KINDS and P.axes(m["buckets"][-1])[1] == "encode"
+    with pytest.raises(PM.PackError):
+        PS.select(m, sku="mock", B=64, verify=True)
+    assert PS.select(m, sku="mock", verify=True, kind="encode")["id"] == "target.mock.K1.64e.256"
+    assert all(x.get("kind") != "encode" for b in m["buckets"] for x in PS.ladder(m, b) if b.get("kind") != "encode")
+    assert "encode" in PM.KINDS and PM.axes(m["buckets"][-1])[1] == "encode"
 
 
 def test_gc_embed_through_the_registry(tmp_path, key, mockgce):
@@ -137,9 +139,9 @@ def call(base, path, body):
 
 @pytest.fixture(scope="module")
 def esrv():
-    args = serve.parser().parse_args(["--ref", "--ref-type", "embedding", "--port", "0", "--served-model-name", "emb",
+    args = SC.parser().parse_args(["--ref", "--ref-type", "embedding", "--port", "0", "--served-model-name", "emb",
                                       "--context-length", "32", "--max-running-requests", "4"])
-    httpd, s = serve.make_server(args)
+    httpd, s = SC.make_server(args)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{httpd.server_address[1]}", s
     httpd.shutdown()

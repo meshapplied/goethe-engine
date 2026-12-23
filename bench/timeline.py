@@ -17,7 +17,8 @@ import time
 import numpy as np
 
 from goethe_engine import Config, Engine, SamplingParams
-from goethe_engine.backend import Caps, KVGeometry
+from goethe_engine.core.backend import Caps, KVGeometry
+from goethe_engine.plugins import open_mode
 
 ns = time.perf_counter_ns
 PHASES = ("lib", "marshal", "sched", "post", "gap")
@@ -110,13 +111,13 @@ def summary(rows):
 
 
 def engine(args):
-    mode = {"mode": args.mode} if args.mode else {}
+    mode = {"mode": open_mode(args.mode)} if args.mode else {}
     if args.nop:
         be = Nop(args.prompt + args.tokens + 64, vocab=args.vocab, seqs=args.batch, device_us=args.device_us,
                  device_sample=args.device_sample)
         return Engine(be, Config(max_model_len=be.caps.max_len, max_num_seqs=args.batch), **mode), be.vocab_size
     if args.ref:
-        from goethe_engine.ref import RefModel, TorchBackend
+        from goethe_engine.backends.ref import RefModel, TorchBackend
         ctx = args.prompt + args.tokens + 64
         be = TorchBackend(RefModel(vocab=args.vocab), num_blocks=args.batch * (ctx // 16 + 2), block_size=16, max_seqs=args.batch)
         return Engine(be, Config(max_model_len=ctx, max_num_seqs=args.batch), **mode), be.vocab_size

@@ -16,8 +16,8 @@ sys.path.insert(0, ROOT)
 import atheris  # noqa: E402
 
 with atheris.instrument_imports():
-    from goethe_engine import index as I  # noqa: E402
-    from goethe_engine import sign  # noqa: E402
+    from goethe_engine.pack import index as I  # noqa: E402
+    from goethe_engine.pack import sign  # noqa: E402
 
 CAUGHT = (I.IndexError_, sign.SignatureError, ValueError, TypeError, KeyError, UnicodeDecodeError,
           AttributeError, IndexError)

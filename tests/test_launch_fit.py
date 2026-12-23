@@ -2,8 +2,10 @@
 local memory, launch workspace) drops to the next narrower ladder with one note; a forced bucket and the narrowest ladder refuse."""
 import pytest
 
-from goethe_engine import api, pack as P
-from goethe_engine.gc_c import GcBackend
+from goethe_engine.core.errors import OutOfMemory
+from goethe_engine.pack import fit as PF
+from goethe_engine import api
+from goethe_engine.backends.gc.backend import GcBackend
 from conftest import fake_greedy
 from toypack import toy_pack
 
@@ -31,10 +33,10 @@ def test_launch_oom_drops_to_the_narrower_ladder(tmp_path, key, mocklib, monkeyp
 def test_forced_bucket_and_narrowest_ladder_refuse(tmp_path, key, mocklib, monkeypatch):
     pack, w, _ = toy_pack(str(tmp_path), key, mocklib)
     monkeypatch.setenv("GCK_MOCK_LAUNCH_MAX", "4")
-    with pytest.raises(P.OutOfMemory, match="launch: out of memory"):
+    with pytest.raises(OutOfMemory, match="launch: out of memory"):
         GcBackend(pack, w, sku="mock", trusted=(key.kid,), bucket="target.mock.K1.8.256")
     monkeypatch.setenv("GCK_MOCK_LAUNCH_MAX", "1")
-    with pytest.raises(P.OutOfMemory, match="launch: out of memory"):
+    with pytest.raises(OutOfMemory, match="launch: out of memory"):
         GcBackend(pack, w, B=8, sku="mock", trusted=(key.kid,))
 
 
@@ -43,7 +45,7 @@ def test_measured_launch_memory_retries_the_wider_ladder_once(tmp_path, key, moc
     pack, w, _ = toy_pack(str(tmp_path), key, mocklib)
     monkeypatch.setenv("GCK_MOCK_LAUNCH_MAX", "4")
     free = iter(range(100 * 10 ** 9, 0, -10 ** 9))          # every read 1 GB lower: the warm takes 1 GB
-    monkeypatch.setattr(P, "device_free", lambda idx=None: next(free))
+    monkeypatch.setattr(PF, "device_free", lambda idx=None: next(free))
     be = GcBackend(pack, w, B=8, sku="mock", trusted=(key.kid,))
     try:
         assert [b["ncol"] for b in be.ladder] == [2] and be.launch_ws == 10 ** 9
@@ -56,8 +58,8 @@ def test_measured_launch_memory_retries_the_wider_ladder_once(tmp_path, key, moc
 def test_a_device_fault_stops_the_engine_and_oom_fails_only_its_batch(tmp_path, key, mocklib, monkeypatch):
     """A non-OOM GC_E_DEVICE (a sticky CUDA fault) is a typed DeviceFault out of Engine.step (serve then turns /health 503); an
     out-of-memory step only fails its batch and the engine serves on."""
-    from goethe_engine.errors import DeviceFault
-    from goethe_engine.sampling import SamplingParams
+    from goethe_engine.core.errors import DeviceFault
+    from goethe_engine.core.sampling import SamplingParams
     pack, w, _ = toy_pack(str(tmp_path), key, mocklib)
     with api.open(pack, w, B=8, sku="mock", trusted=(key.kid,)) as m:
         e = m.runner

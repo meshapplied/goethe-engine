@@ -4,7 +4,8 @@ import os
 
 import pytest
 
-from goethe_engine import pack as P, structure
+from goethe_engine.pack import cli as PC, manifest as PM, select as PS, verify as PV
+from goethe_engine.pack import structure
 from toypack import gguf, safetensors, toy_pack
 
 CK = {"a.weight": ("U8", [8, 32]), "a.weight_scale": ("F32", [8]), "b.weight": ("BF16", [64])}
@@ -29,26 +30,26 @@ def test_gguf_and_checkpoint_variants_of_one_pack(tmp_path, key, mocklib):
     def st_variant(m):          # variant "alt" is the checkpoint's (a pack built with a GGUF and a safetensors variant)
         m["variants"]["alt"]["structure"] = structure.describe(shards, ["rope_theta"])
     pack, w, _ = toy_pack(str(tmp_path), key, mocklib, alt=True, mutate=st_variant)
-    m = P.verify(pack, trusted=(key.kid,))
-    assert P.pick_variant(m, [w]) == "q4"                     # the user holds the GGUF
-    assert P.pick_variant(m, shards) == "alt"                 # the user holds the checkpoint
-    assert P.pick_variant(m, shards[::-1]) == "alt"           # shard order does not matter
-    v, bs = P.branch(m, shards, sku="mock")
+    m = PV.verify(pack, trusted=(key.kid,))
+    assert PS.pick_variant(m, [w]) == "q4"                     # the user holds the GGUF
+    assert PS.pick_variant(m, shards) == "alt"                 # the user holds the checkpoint
+    assert PS.pick_variant(m, shards[::-1]) == "alt"           # shard order does not matter
+    v, bs = PS.branch(m, shards, sku="mock")
     assert v == "alt" and {b["variant"] for b in bs} == {"alt"}
-    P.check_weights(P.for_variant(m, "alt"), shards)
-    with pytest.raises(P.PackError, match="not the structure"):
-        P.check_weights(P.for_variant(m, "alt"), [w])         # the GGUF under the checkpoint's variant
+    PS.check_weights(PS.for_variant(m, "alt"), shards)
+    with pytest.raises(PM.PackError, match="not the structure"):
+        PS.check_weights(PS.for_variant(m, "alt"), [w])         # the GGUF under the checkpoint's variant
     other = checkpoint(str(tmp_path / "ck2"), algo="FP8")      # same tensors, another quantization config: no variant
-    with pytest.raises(P.PackError, match="not a model this pack was compiled for"):
-        P.pick_variant(m, other)
+    with pytest.raises(PM.PackError, match="not a model this pack was compiled for"):
+        PS.pick_variant(m, other)
     gguf(str(tmp_path / "x.gguf"), [("a.weight", [64, 8], 8), ("b.weight", [64], 0)])   # another GGUF type table: no variant
-    with pytest.raises(P.PackError, match="not a model this pack was compiled for"):
-        P.pick_variant(m, [str(tmp_path / "x.gguf")])
+    with pytest.raises(PM.PackError, match="not a model this pack was compiled for"):
+        PS.pick_variant(m, [str(tmp_path / "x.gguf")])
 
 
 def test_a_checkpoint_with_its_mtp_drafter_in_one_folder_binds_both(tmp_path, key, mocklib, monkeypatch, capsys):
     # A downloaded repo keeps model shards and mtp.safetensors side by side: the shards bind the target, mtp.safetensors the drafter.
-    from goethe_engine import sign
+    from goethe_engine.pack import sign
     d = tmp_path / "m"
     d.mkdir()
     safetensors(str(d / "model-00001-of-00001.safetensors"), {"a.weight": ("BF16", [64, 8]), "b.weight": ("BF16", [64])})
@@ -59,6 +60,6 @@ def test_a_checkpoint_with_its_mtp_drafter_in_one_folder_binds_both(tmp_path, ke
         m["variants"]["d"]["structure"] = structure.describe([str(d / "mtp.safetensors")], [])
     pack, _, _ = toy_pack(str(tmp_path / "p"), key, mocklib, spec=True, mutate=st)
     monkeypatch.setattr(sign, "TRUSTED_KEY_IDS", (key.kid,))
-    P.main(["verify", pack, "--partial", "--model-dir", str(d)])
+    PC.main(["verify", pack, "--partial", "--model-dir", str(d)])
     out = json.loads(capsys.readouterr().out)
     assert (out["weights"], out["drafter"]) == (["model-00001-of-00001.safetensors"], ["mtp.safetensors"])

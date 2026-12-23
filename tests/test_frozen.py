@@ -11,13 +11,16 @@ import re
 import subprocess
 import sys
 
-from goethe_engine import backend, embed, engine, errors, gc_c, media, numerics_kw, pack, params, sampling, scheduler, spec
+from goethe_engine.backends.gc import abi as GA
+from goethe_engine.pack import manifest as PM
+from goethe_engine.core import backend, engine, errors, numerics as numerics_kw, params, sampling, scheduler, spec
+from goethe_engine.models import embed, media
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 GOLDEN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "frozen.json")
-MIRRORS = [("gc_open_params", gc_c.OpenParams), ("gc_layout", gc_c.Layout), ("gc_layout", embed.Layout12), ("gc_work", gc_c.Work),
-           ("gc_batch_flat", gc_c.BatchFlat), ("gc_step_in", gc_c.StepIn), ("gc_step_out", gc_c.StepOut),
-           ("gc_embed_out", embed.EmbedOut), ("gcm_chunk", media.Chunk), ("gc_media_in", gc_c.MediaIn), ("gc_media_out", gc_c.MediaOut)]   # C struct, the engine's ctypes mirror
+MIRRORS = [("gc_open_params", GA.OpenParams), ("gc_layout", GA.Layout), ("gc_layout", embed.Layout12), ("gc_work", GA.Work),
+           ("gc_batch_flat", GA.BatchFlat), ("gc_step_in", GA.StepIn), ("gc_step_out", GA.StepOut),
+           ("gc_embed_out", embed.EmbedOut), ("gcm_chunk", media.Chunk), ("gc_media_in", GA.MediaIn), ("gc_media_out", GA.MediaOut)]   # C struct, the engine's ctypes mirror
 
 
 def constants():
@@ -92,7 +95,7 @@ def members(cls):
 
 def python_surface():
     return {**{f"class {k}": members(c) for k, c in PORTS.items()},
-            "values ACCEPT": list(pack.ACCEPT), "values ORDER": list(numerics_kw.ORDER),
+            "values ACCEPT": list(PM.ACCEPT), "values ORDER": list(numerics_kw.ORDER),
             "values errors": {c.__name__: c.code for c in vars(errors).values() if isinstance(c, type) and issubclass(c, errors.EngineError)}}
 
 

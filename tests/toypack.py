@@ -5,7 +5,8 @@ import json
 import os
 import subprocess
 
-from goethe_engine import pack as P, sign, structure
+from goethe_engine.pack import manifest as PM, verify as PV
+from goethe_engine.pack import sign, structure
 
 
 def run(*a, **kw):
@@ -32,7 +33,7 @@ class Key:
 
     def sign_pack(self, path):
         """PATH.sig: the engine's signer (pack.sign_pack)."""
-        P.sign_pack(path, self.priv)
+        PV.sign_pack(path, self.priv)
 
 
 def safetensors(path, tensors):
@@ -51,7 +52,7 @@ def safetensors(path, tensors):
 def parts(pack):
     """(manifest dict, {sha256: raw bytes}) of a toy pack (it stores its blobs raw)."""
     with open(pack, "rb") as f:
-        _, blobs, base, raw, _ = P.read_container_v(f, os.path.getsize(pack))
+        _, blobs, base, raw, _ = PV.read_container_v(f, os.path.getsize(pack))
         data = {}
         for h, (off, ln, *_) in blobs.items():
             f.seek(base + off)
@@ -135,7 +136,7 @@ def toy_pack(d, key, lib, *, spec=False, runtime="gc-c", abi="3.0.0", arch="sm_1
              model=dict(key="t", stage="t", graph_sha256="0" * 64, weights=ws), variants=variants)
     if mutate:
         mutate(m)
-    P.frame(pack, (json.dumps(m, indent=1, sort_keys=True) + "\n").encode(), blobs)
+    PV.frame(pack, (json.dumps(m, indent=1, sort_keys=True) + "\n").encode(), blobs)
     if sign:
         key.sign_pack(pack)
     return pack, w, dw
@@ -153,9 +154,9 @@ def day1(m):
     pairs = {s["target"] for s in m.get("spec", [])}
     for b in m["buckets"]:
         b.update(platform="cuda", mesh={})
-        if P.semver(m["abi"])[1] >= 6:
+        if PM.semver(m["abi"])[1] >= 6:
             b["state_groups"] = [dict(g) for g in STATE1] if b["role"] == "target" else []
         if b["role"] == "target":
             b["spec_caps"] = dict(dict(max_nodes=1, max_beam=1, round_step=False, state_restore=False, checkpoints="none"),
                                   paged_kv=b["id"] not in pairs, **(b.get("spec_caps") or {}))
-            b.update(prefill_invariant=True, invariant_over=P.invariant_over(b), io=dict(b.get("io") or {}, bounds={}), **({} if "state_groups" in b else {"kv_groups": [dict(g) for g in KV1]}))
+            b.update(prefill_invariant=True, invariant_over=PM.invariant_over(b), io=dict(b.get("io") or {}, bounds={}), **({} if "state_groups" in b else {"kv_groups": [dict(g) for g in KV1]}))

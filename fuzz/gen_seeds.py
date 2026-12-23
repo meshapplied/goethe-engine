@@ -12,7 +12,8 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 
-from goethe_engine import pack as P, index as I, sign  # noqa: E402
+from goethe_engine.pack import manifest as PM, verify as PV  # noqa: E402
+from goethe_engine.pack import index as I, sign  # noqa: E402
 import toypack  # noqa: E402
 
 
@@ -59,7 +60,7 @@ def main():
     v4path = os.path.join(d, "v4", "toy.gcpack")
     os.makedirs(os.path.dirname(v4path), exist_ok=True)
     try:
-        raw = P.write(v4path, manifest, list(blobs.values()), store=store)
+        raw = PV.write(v4path, manifest, list(blobs.values()), store=store)
         key.sign_pack(v4path)
         save(out_pack, open(v4path, "rb").read(), "v4-basic.gcpack")
         save(out_sign, open(v4path + ".sig", "rb").read(), "v4-basic.sig")
@@ -67,7 +68,7 @@ def main():
         print("v4 build skipped:", e, file=sys.stderr)
 
     # Raw container fragments: magic + header only, no signature wrapper (what read_container_v sees).
-    for magic in (P.MAGIC, P.MAGIC4):
+    for magic in (PM.MAGIC, PM.MAGIC4):
         hdr = json.dumps({"manifest": [0, 2], "blobs": {}}).encode()
         save(out_pack, magic + len(hdr).to_bytes(8, "little") + hdr + b"{}", f"raw-{magic[:-1].decode()}.bin")
 

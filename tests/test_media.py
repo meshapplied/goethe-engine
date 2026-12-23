@@ -7,9 +7,10 @@ import subprocess
 import numpy as np
 import pytest
 
-from goethe_engine import pack as P, registry as R
-from goethe_engine.media import GcMedia, MediaRunner, check_provenance, read_wav
-from goethe_engine import structure
+from goethe_engine.pack import manifest as PM
+from goethe_engine import plugins as R
+from goethe_engine.models.media import GcMedia, MediaRunner, check_provenance, read_wav
+from goethe_engine.pack import structure
 from toypack import gguf, toy_pack
 
 PROV = dict(body="ggml-pinned", cublas="13.4.1", cublasLt="13.4.1", pdl="off")
@@ -54,9 +55,9 @@ def test_transcribe_through_the_registry(tmp_path, key, mockgcm):
         r = R.runner(be, None)
         assert isinstance(r, MediaRunner)
         assert r.transcribe([pcm], "ab<m>c", max_tokens=8) == [(97 + 98) % 97, 3 * 10 + 6, 99 % 97, 1000, 1001, 1002]
-        with pytest.raises(P.PackError, match="1 media item"):
+        with pytest.raises(PM.PackError, match="1 media item"):
             r.transcribe([pcm], "no marker")
-        with pytest.raises(P.PackError, match="more media markers"):
+        with pytest.raises(PM.PackError, match="more media markers"):
             r.transcribe([pcm], "<m><m>")
     finally:
         be.close()
@@ -65,12 +66,12 @@ def test_transcribe_through_the_registry(tmp_path, key, mockgcm):
 def test_pinned_provenance_mismatch_is_refused(tmp_path, key, mockgcm, monkeypatch):
     pack, ws = media_pack(tmp_path, key, mockgcm)
     monkeypatch.setenv("GCM_MOCK_CUBLAS", "13.1.1")
-    with pytest.raises(P.PackError, match="cublas 13.4.1, this process bound cublas 13.1.1"):
+    with pytest.raises(PM.PackError, match="cublas 13.4.1, this process bound cublas 13.1.1"):
         R.open_backend(pack, ws, mesh=R.Mesh.single(0), sku="mock", trusted=(key.kid,))
     b = dict(id="x", provenance=dict(PROV, pdl="on"))
-    with pytest.raises(P.PackError, match="pdl off"):
+    with pytest.raises(PM.PackError, match="pdl off"):
         check_provenance(b, dict(PROV))
-    with pytest.raises(P.PackError, match="lacks"):
+    with pytest.raises(PM.PackError, match="lacks"):
         check_provenance(dict(id="x", provenance=dict(body="ggml-pinned")), {})
     check_provenance(dict(id="x", provenance=dict(PROV, cublas=dict(version="13.4.1"))), dict(PROV, cublasLt=dict(version="13.4.1")))
     check_provenance(dict(id="x", provenance={}), {})          # a compiled body pins no reference library
@@ -80,7 +81,7 @@ def test_no_in_library_decode_names_the_missing_piece(tmp_path, key, mockgcm):
     pack, ws = media_pack(tmp_path, key, mockgcm, decode=False)
     be = R.open_backend(pack, ws, mesh=R.Mesh.single(0), sku="mock", trusted=(key.kid,))
     try:
-        with pytest.raises(P.PackError, match="supplied-rows prefill"):
+        with pytest.raises(PM.PackError, match="supplied-rows prefill"):
             MediaRunner(be).transcribe([np.zeros(4, np.float32)], "<m>")
     finally:
         be.close()
@@ -97,7 +98,7 @@ def test_read_wav(tmp_path):
     p = str(tmp_path / "a.wav")
     wav(p, [0, 16384, -32768])
     assert read_wav(p, 16000).tolist() == [0.0, 0.5, -1.0]
-    with pytest.raises(P.PackError, match="8000 Hz"):
+    with pytest.raises(PM.PackError, match="8000 Hz"):
         wav(p, [0], rate=8000)
         read_wav(p, 16000)
     wav(p, [16384, 0, -16384, -16384], ch=2)
@@ -132,19 +133,20 @@ def test_openai_transcriptions_route(tmp_path, key, mockgcm, monkeypatch):
     import json as J
     import threading
     import urllib.request
-    from goethe_engine import serve
+    from goethe_engine.serve import cli as SC
     from toypack import gguf
     (tmp_path / "m").mkdir()
     pack, ws = media_pack(tmp_path / "m", key, mockgcm)
     pieces = [chr(65 + i % 26) for i in range(1100)]          # id -> one letter; ids 1000.. are the mock's tail
     gguf(ws[1], [("a.weight", [64, 8], 2), ("b.weight", [64], 0)], {"general.architecture": "toy", "tokenizer.ggml.model": "llama",
          "tokenizer.ggml.tokens": pieces, "tokenizer.chat_template": "{% for m in messages %}[{{ m.content }}]{% endfor %}"})
-    from goethe_engine import pack as P, sign
+    from goethe_engine.pack import select as PS
+    from goethe_engine.pack import sign
     monkeypatch.setattr(sign, "TRUSTED_KEY_IDS", (key.kid,))
-    args = serve.parser().parse_args(["--pack", pack, "--weights", *ws, "--port", "0", "--instruction", "hi"])
-    monkeypatch.setattr(P, "device", lambda i=None: dict(platform="cuda", name="toy", cc="12.0", sms=170, smem_block=1, cuda="12.8",
-                                                          arch_ok=P.cuda_arch_ok))
-    httpd, s = serve.make_server(args)
+    args = SC.parser().parse_args(["--pack", pack, "--weights", *ws, "--port", "0", "--instruction", "hi"])
+    monkeypatch.setattr(PS, "device", lambda i=None: dict(platform="cuda", name="toy", cc="12.0", sms=170, smem_block=1, cuda="12.8",
+                                                          arch_ok=PS.cuda_arch_ok))
+    httpd, s = SC.make_server(args)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{httpd.server_address[1]}"
 
@@ -190,5 +192,5 @@ def test_audio_past_the_context_is_refused(tmp_path, key, mockgcm):
     pack, ws = media_pack(tmp_path / "m", key, mockgcm)
     with api.open(pack, ws, device=0, sku="mock", trusted=(key.kid,)) as m:
         assert m.transcribe([np.ones(400, np.float32)], "<m>", 8)                         # 100 rows + 8 <= 256
-        with pytest.raises(P.PackError, match="more than the context 256"):
+        with pytest.raises(PM.PackError, match="more than the context 256"):
             m.transcribe([np.ones(1200, np.float32)], "<m>", 8)                            # 300 rows

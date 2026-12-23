@@ -17,7 +17,7 @@ R, C = "The user wants two cities.", "Checking both."
 def tokenizer(d, fam):
     """A byte-level tokenizer (no merges) whose added tokens are the family's, under the family's template: the HFTokenizer of dir d."""
     from tokenizers import AddedToken, Tokenizer, decoders, models, pre_tokenizers
-    from goethe_engine.tokenizer import HFTokenizer
+    from goethe_engine.text.tokenizer import HFTokenizer
     f = FIX[fam]
     t = Tokenizer(models.BPE({c: i for i, c in enumerate(pre_tokenizers.ByteLevel.alphabet())}, []))
     t.pre_tokenizer, t.decoder = pre_tokenizers.ByteLevel(add_prefix_space=False), decoders.ByteLevel()
@@ -46,7 +46,7 @@ CASES = [("qwen4", (R, C, CALLS), False, False), ("qwen4", (R, C, []), False, Fa
 
 @pytest.mark.parametrize("fam,turn,as_text,lead", CASES, ids=[f"{c[0]}-{i}" for i, c in enumerate(CASES)])
 def test_a_turn_the_template_renders_reads_back_as_its_parts(tmp_path, fam, turn, as_text, lead):
-    from goethe_engine.tokenizer import Turn, kinds
+    from goethe_engine.text.tokenizer import Turn, kinds
     tok = tokenizer(str(tmp_path / "tok"), fam)
     r, c, cs = turn
     tools = TOOLS if cs else None
@@ -76,7 +76,7 @@ def test_a_turn_the_template_renders_reads_back_as_its_parts(tmp_path, fam, turn
 def test_each_family_matches_its_own_row(tmp_path, fam, repo):
     """The first row whose markers the vocabulary holds is the family's: a more general row (ChatML) never shadows it; a vocabulary
     holding no family's markers has no row."""
-    from goethe_engine.tokenizer import TURNS
+    from goethe_engine.text.tokenizer import TURNS
     FIX["none"] = dict(FIX[fam], added={})
     try:
         assert tokenizer(str(tmp_path / "none"), "none").turn is None
@@ -97,11 +97,11 @@ def test_earlier_tool_calls_reach_the_template_in_the_rows_form_and_read_back_as
     family's template, and its calls read back as sent: rendered as the template is (it tests a call-only turn's content for none, which
     transformers drops, so DeepSeek-V3 renders no earlier call through it) and, for the others, as serve renders it."""
     from transformers.utils.chat_template_utils import _compile_jinja_template
-    from goethe_engine import serve
-    from goethe_engine.tokenizer import Turn, template_messages
+    from goethe_engine.serve import openai as SO
+    from goethe_engine.text.tokenizer import Turn, template_messages
     tok, f = tokenizer(str(tmp_path / "tok"), fam), FIX[fam]
     sent = [call(i, n, a, True) for i, (n, a) in enumerate(CALLS)]
-    ms = [serve.message(m) for m in [dict(role="user", content="Weather and time in Paris and Rome?"),
+    ms = [SO.message(m) for m in [dict(role="user", content="Weather and time in Paris and Rome?"),
                                      dict(role="assistant", content=None, tool_calls=sent),
                                      *(dict(role="tool", tool_call_id=c["id"], content="sunny") for c in sent)]]
     back = lambda ids: [(v["name"], json.loads(v["arguments"])) for x, v in Turn(tok, tok.turn).feed(ids, True) if x == "tool"]
@@ -116,7 +116,7 @@ def test_a_template_that_drops_earlier_tool_calls_is_found_as_the_tokenizer_load
     """The canonical earlier call, rendered through the family's own template on serve's path as the tokenizer loads, carries its
     name and arguments, or the tokenizer keeps no tool history: DeepSeek-V3 (a call only where content is None, which transformers
     drops), Gemma (refuses the tool turn) and InternLM2 (no call syntax) drop it."""
-    from goethe_engine.tokenizer import HFTokenizer
+    from goethe_engine.text.tokenizer import HFTokenizer
     seen, chat = [], HFTokenizer.chat
     monkeypatch.setattr(HFTokenizer, "chat", lambda self, ms, **kw: seen.append(ms) or chat(self, ms, **kw))
     tok = tokenizer(str(tmp_path / "tok"), fam)
@@ -152,7 +152,7 @@ def test_xml_call_values_are_typed_by_the_request_s_tool_schema(tmp_path):
     """Qwen4 writes a string "123" and a number 123 alike: the tool's schema decides (a string-typed parameter stays text, an integer
     one decodes); without a schema a value that parses as JSON decodes."""
     from transformers.utils.chat_template_utils import _compile_jinja_template
-    from goethe_engine.tokenizer import Turn
+    from goethe_engine.text.tokenizer import Turn
     tok, f = tokenizer(str(tmp_path / "tok"), "qwen4"), FIX["qwen4"]
     tools = [dict(type="function", function=dict(name="ship", description="ship", parameters=dict(
         type="object", properties=dict(zip=dict(type="string"), count=dict(type="integer")))))]
@@ -173,7 +173,7 @@ def test_xml_call_values_are_typed_by_the_request_s_tool_schema(tmp_path):
 def test_a_reasoning_effort_the_template_refuses_is_named(tmp_path):
     """Qwen4 refuses an effort outside its list: the error names reasoning_effort (not the prompt); an effort it lists renders, and a
     refusal that does not depend on the effort names no parameter."""
-    from goethe_engine.errors import InvalidParameter
+    from goethe_engine.core.errors import InvalidParameter
     tok, user = tokenizer(str(tmp_path / "tok"), "qwen4"), [dict(role="user", content="hi")]
     with pytest.raises(InvalidParameter, match="reasoning_effort 'medium'") as e:
         tok.chat(user, reasoning_effort="medium")

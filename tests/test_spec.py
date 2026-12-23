@@ -11,12 +11,12 @@ import torch
 
 from conftest import FakeBackend, V, alone, fold, row, run, toks
 from goethe_engine import Config, Engine, SamplingParams as P
-from goethe_engine import engine as E
-from goethe_engine.ref import DraftLM, EagleHead, MedusaHeads, RefModel, TorchBackend
-from goethe_engine.sampling import dist, sample
-from goethe_engine.drafters import NgramDrafter, TreeDrafter
-from goethe_engine.pack import POLICIES
-from goethe_engine.spec import Tree, caps_of, check, compatible, depths, mss, path
+from goethe_engine.core import engine as E
+from goethe_engine.backends.ref import DraftLM, EagleHead, MedusaHeads, RefModel, TorchBackend
+from goethe_engine.core.sampling import dist, sample
+from goethe_engine.models.drafters import NgramDrafter, TreeDrafter
+from goethe_engine.core.spec import POLICIES
+from goethe_engine.core.spec import Tree, caps_of, check, compatible, depths, mss, path
 
 MEDUSA = [(0,), (1,), (0, 0), (0, 1), (1, 0), (0, 0, 0), (2,), (0, 0, 1)]
 
@@ -342,7 +342,7 @@ def test_device_round_backend_refuses_host_drafters_and_rejection():
     assert e.spec_algorithms()["walk"] is None and e.spec_algorithms()["ar"]
     with pytest.raises(ValueError, match="accept .rejection. refused: this pair.s device rounds accept exact"):
         e.add_request("a", [1, 2], P(temperature=1.0, accept="rejection"))   # its rounds accept exact only
-    from goethe_engine.errors import UnsupportedParameter
+    from goethe_engine.core.errors import UnsupportedParameter
     for kw in (dict(min_p=0.1), dict(repetition_penalty=1.1), dict(presence_penalty=0.5), dict(frequency_penalty=0.5),
                dict(logit_bias=((3, 1.0),)), dict(logprobs=0)):
         with pytest.raises(UnsupportedParameter, match="device tokens") as ei:   # its rounds sample on the device: no logits to edit
@@ -351,6 +351,6 @@ def test_device_round_backend_refuses_host_drafters_and_rejection():
 
 
 def test_cell_rate_is_the_faster_path_at_the_measured_size():
-    from goethe_engine.spec import cell_rate
+    from goethe_engine.core.spec import cell_rate
     cell = {"b": [1, 8], "on_tok_s": [100.0, 300.0], "off_tok_s": [120.0, 250.0]}
     assert [cell_rate(cell, n) for n in (1, 2, 8, 99)] == [120.0, 300.0, 300.0, 300.0] and cell_rate(None, 4) == 0

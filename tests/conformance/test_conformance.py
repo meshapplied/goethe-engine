@@ -10,8 +10,9 @@ import numpy as np
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from goethe_engine import api, pack as P  # noqa: E402
-from goethe_engine.errors import Refused  # noqa: E402
+from goethe_engine.pack import select as PS  # noqa: E402
+from goethe_engine import api
+from goethe_engine.core.errors import Refused  # noqa: E402
 from test_embed import mockgce  # noqa: E402,F401 (fixture)
 from test_media import mockgcm  # noqa: E402,F401 (fixture)
 from cf_run import run  # noqa: E402
@@ -95,7 +96,7 @@ def test_limits_refusal(subject, tmp_path, key, mocklib):
                 mm["model"].update(name="toy", limits=[dict(maxctx=64, why="conformance limit")])
             pack, ws, _ = toy_pack(str(tmp_path / "lim"), key, mocklib, mutate=mut)
             ws = [ws]
-        lim = P.ctx_limit(api.manifest(pack))
+        lim = PS.ctx_limit(api.manifest(pack))
         if lim is None:
             pytest.skip("the pack declares no model.limits")
         with pytest.raises(Refused, match=lim[1]):

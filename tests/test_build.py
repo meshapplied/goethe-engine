@@ -7,8 +7,9 @@ import shutil
 
 import pytest
 
-from goethe_engine import build as B, pack as P
-from goethe_engine.gc_c import GcBackend
+from goethe_engine.pack import build as B
+from goethe_engine.pack import cli as PC, manifest as PM, verify as PV
+from goethe_engine.backends.gc.backend import GcBackend
 from toypack import DRAFT, TARGET, gguf
 
 CAPS = dict(verify_widths=[], verify=["linear", "tree"], tree_mask=True, taps=[dict(node="result_norm", n=4)], recurrent_commit=[],
@@ -61,7 +62,7 @@ def test_a_built_pack_opens_and_carries_only_what_was_measured(tmp_path, key, mo
 def test_an_unbuilt_library_is_refused_and_cuda_comes_from_nvcc(tmp_path, mocklib, monkeypatch):
     sp = spec_dir(str(tmp_path / "s"), mocklib)
     os.unlink(tmp_path / "s" / "libgck.so")
-    with pytest.raises(P.PackError, match="not built"):
+    with pytest.raises(PM.PackError, match="not built"):
         B.build(sp, str(tmp_path / "x.gcpack"), cuda="12.8")
     assert not os.path.exists(tmp_path / "x.gcpack")
 
@@ -75,10 +76,10 @@ def test_pack_build_cli_writes_a_signed_pack(tmp_path, key, mocklib, monkeypatch
     sp = spec_dir(str(tmp_path / "s"), mocklib)
     monkeypatch.setattr(B, "nvcc_version", lambda: "12.8")
     out = str(tmp_path / "cli.gcpack")
-    P.main(["build", sp, "--out", out, "--key", key.priv])
+    PC.main(["build", sp, "--out", out, "--key", key.priv])
     j = json.loads(capsys.readouterr().out)
     assert (j["out"], j["variants"], j["buckets"]) == (out, ["d", "q4"], 2) and os.path.exists(out + ".sig")
-    assert P.verify(out, trusted=(key.kid,))
+    assert PV.verify(out, trusted=(key.kid,))
 
 
 def test_templates_are_named_by_contract_and_suffix_and_never_twice(tmp_path, mocklib):
@@ -93,17 +94,17 @@ def test_templates_are_named_by_contract_and_suffix_and_never_twice(tmp_path, mo
     spec["spec"] = [dict(name="ar", target="K2.8.256", drafter="K1.1.256", policy=dict(kind="ar", K="3"))]
     json.dump(spec, open(sp, "w"))
     m = B.manifest(json.load(open(sp)), str(tmp_path / "s"), cuda="12.8")[0]
-    P.validate(m, m["abi"])
+    PM.validate(m, m["abi"])
     assert m["spec"][0]["target"] == "target.mock.K2.8.256"
     assert {b["id"]: b.get("step_us") for b in m["buckets"]}["target.mock.K2.8.256"] == 1.0
     for k, ok in (("auto", True), ("x", False), ("1.5", False), ("8", False)):   # ar K: auto (the runtime picks per round) or 1 .. width - 1
         m["spec"][0]["policy"]["K"] = k
         if ok:
-            P.validate(m, m["abi"])
+            PM.validate(m, m["abi"])
         else:
-            with pytest.raises(P.PackError, match="K is auto or an integer"):
-                P.validate(m, m["abi"])
+            with pytest.raises(PM.PackError, match="K is auto or an integer"):
+                PM.validate(m, m["abi"])
     spec["buckets"].append(dict(spec["buckets"][0]))
     json.dump(spec, open(sp, "w"))
-    with pytest.raises(P.PackError, match="named twice"):
+    with pytest.raises(PM.PackError, match="named twice"):
         B.manifest(json.load(open(sp)), str(tmp_path / "s"), cuda="12.8")

@@ -6,7 +6,8 @@ import os
 import jsonschema
 import pytest
 
-from goethe_engine import pack as P, params
+from goethe_engine.pack import verify as PV
+from goethe_engine.core import params
 from test_pack import minor_fields
 from test_pack4 import v4
 from toypack import toy_pack
@@ -28,7 +29,7 @@ def test_spec_json_files_parse():
 
 def manifest_of(pack):
     with open(pack, "rb") as f:
-        return json.loads(P.read_container_v(f, os.path.getsize(pack))[3])
+        return json.loads(PV.read_container_v(f, os.path.getsize(pack))[3])
 
 
 def fixtures(tmp_path, key, lib):

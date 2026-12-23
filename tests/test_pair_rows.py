@@ -9,7 +9,7 @@ from goethe_engine import Config, Engine, SamplingParams as P
 from pairfake import PairFake
 
 xgr = pytest.importorskip("xgrammar")
-from goethe_engine.grammar import XGrammarCompiler  # noqa: E402
+from goethe_engine.text.grammar import XGrammarCompiler  # noqa: E402
 from test_grammar import EOS, SCHEMA, VOCAB, text  # noqa: E402
 
 GRAMMAR = XGrammarCompiler(VOCAB, [EOS], V)
@@ -69,7 +69,7 @@ def test_the_fake_refuses_what_the_runtime_refuses():
     """A masked round, and a round in a step that also asks for host logits: UNSUPPORTED, as rt.cu step_ (the engine tests above never trip it)."""
     from dataclasses import replace
     import numpy as np
-    from goethe_engine.backend import Work
+    from goethe_engine.core.backend import Work
     rnd = Work(1, [3], 0, [0], 1, spec=True, greedy=True)
     host = Work(2, [4], 0, [1], 1)
     for step in ([replace(rnd, bitmask=np.zeros(2, np.uint32))], [rnd, host]):
@@ -81,7 +81,7 @@ def test_the_fake_refuses_what_the_runtime_refuses():
 def mockpair(tmp_path, key, mocklib, monkeypatch):
     """The C mock's pair (rt.cu's refusals in gck_mock.c) with three lanes, sampling rounds and snapshot pages; its pack declares state_restore."""
     from toypack import toy_pack
-    from goethe_engine.gc_c import GcBackend
+    from goethe_engine.backends.gc.backend import GcBackend
     for k, v in dict(GCK_MOCK_SPEC="sample", GCK_MOCK_SPEC_LANES="3", GCK_MOCK_SPEC_STATE="1").items():
         monkeypatch.setenv(k, v)
     p, w, dw = toy_pack(str(tmp_path), key, mocklib, spec=True, mutate=lambda m: m["buckets"][0]["spec_caps"].update(state_restore=True))
@@ -109,7 +109,7 @@ def test_on_the_mock_runtime_a_plain_row_beside_rounds_equals_alone_and_the_orac
 def test_the_mock_refuses_masked_rounds_and_host_rounds_like_the_runtime(mockpair):
     import numpy as np
     from dataclasses import replace
-    from goethe_engine.backend import Work
+    from goethe_engine.core.backend import Work
     be = mockpair()
     blk = [0]
     rnd = Work(1, [3], 0, blk, 1, greedy=True, spec=True)
@@ -125,7 +125,7 @@ def test_the_mock_refuses_masked_rounds_and_host_rounds_like_the_runtime(mockpai
 def test_a_step_never_runs_more_tokens_than_the_runtimes_max_cols(tmp_path, key, mocklib, monkeypatch, pair):
     """rt.cu refuses a step of more tokens than its layout's max_cols (ARG), and the engine's default budget is 2048: the budget follows the runtime."""
     from toypack import toy_pack
-    from goethe_engine.gc_c import GcBackend
+    from goethe_engine.backends.gc.backend import GcBackend
     from conftest import fake_greedy
     for k, v in dict(GCK_MOCK_SPEC="sample", GCK_MOCK_MAX_COLS="24").items():
         monkeypatch.setenv(k, v)

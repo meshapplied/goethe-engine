@@ -6,7 +6,8 @@ import subprocess
 import pytest
 import torch
 
-from goethe_engine import pack as P, registry as R
+from goethe_engine.pack import fit as PF, manifest as PM, select as PS, verify as PV
+from goethe_engine import plugins as R
 from toypack import toy_pack
 
 
@@ -21,9 +22,9 @@ class FakeBackend:
     """Opens the pack's buckets of platform fake on the mesh's axes and selects by the fake device record: the seam, no runtime."""
 
     def __init__(self, pack, weights, *, mesh, model_type, trusted=None, **_):
-        st = P.stage(pack, trusted=trusted, defer=True)
-        m = P.restrict(st.manifest, platform="fake", mesh=mesh.key)
-        self.bucket = P.select(m, dev=R.PLATFORMS["fake"].device(mesh.devices[0]), B=2)
+        st = PV.stage(pack, trusted=trusted, defer=True)
+        m = PM.restrict(st.manifest, platform="fake", mesh=mesh.key)
+        self.bucket = PS.select(m, dev=R.PLATFORMS["fake"].device(mesh.devices[0]), B=2)
         self.mesh, self.model_type = mesh, model_type
         st.close()
 
@@ -65,7 +66,7 @@ def test_fake_platform_is_chosen_from_the_pack_and_selects_by_mesh(fake, tmp_pat
     assert tp.bucket["mesh"] == {"tp": 2} and tp.bucket["platform"] == "fake"
     with pytest.raises(ValueError, match="open_replicas"):
         R.open_backend(pack, w, mesh=R.Mesh((0, 1, 2, 3), {"dp": 2, "tp": 2}), trusted=(key.kid,))
-    with pytest.raises(P.PackError, match="no bucket for platform fake, mesh {'ep': 2}"):   # the platform runs ep, the pack declares none
+    with pytest.raises(PM.PackError, match="no bucket for platform fake, mesh {'ep': 2}"):   # the platform runs ep, the pack declares none
         R.open_backend(pack, w, mesh=R.Mesh((0, 1), {"ep": 2}), trusted=(key.kid,))
     with pytest.raises(NotImplementedError, match="runs ep tp parallel axes in lockstep, not pp"):
         R.open_backend(pack, w, mesh=R.Mesh((0, 1), {"pp": 2}), trusted=(key.kid,))
@@ -73,25 +74,25 @@ def test_fake_platform_is_chosen_from_the_pack_and_selects_by_mesh(fake, tmp_pat
 
 def test_two_visible_platforms_fail_closed(fake, tmp_path, key, mocklib, monkeypatch):
     pack, w, _ = fake_pack(tmp_path, key, mocklib, both=True)
-    monkeypatch.setitem(R.PLATFORMS, "cuda", R.Platform(R.PLATFORMS["cuda"].backend, P.device, P.device_free, lambda: True))
-    with pytest.raises(P.PackError, match="pass platform= explicitly"):
+    monkeypatch.setitem(R.PLATFORMS, "cuda", R.Platform(R.PLATFORMS["cuda"].backend, PS.device, PF.device_free, lambda: True))
+    with pytest.raises(PM.PackError, match="pass platform= explicitly"):
         R.platform_of(pack)
     assert R.open_backend(pack, w, platform="fake", trusted=(key.kid,)).bucket["platform"] == "fake"
-    monkeypatch.setitem(R.PLATFORMS, "cuda", R.Platform(R.PLATFORMS["cuda"].backend, P.device, P.device_free, lambda: False))
+    monkeypatch.setitem(R.PLATFORMS, "cuda", R.Platform(R.PLATFORMS["cuda"].backend, PS.device, PF.device_free, lambda: False))
     assert R.platform_of(pack) == "fake"
 
 
 def test_selector_takes_the_platform_arch_rule(fake, tmp_path, key, mocklib):
     pack, w, _ = fake_pack(tmp_path, key, mocklib, both=True)
-    m = P.stage(pack, trusted=(key.kid,), defer=True).manifest
-    with pytest.raises(P.PackError, match="has no arch_ok"):
-        P.select(P.restrict(m, platform="fake"), dev=dict(FAKE_DEV, arch_ok=None))
-    with pytest.raises(P.PackError, match="fake device vs bucket arch sm_120a"):
-        P.select(P.restrict(m), dev=dict(FAKE_DEV, cc="12.0"))
-    cuda_dev = dict(platform="cuda", name="toy", sms=170, cc="12.0", cuda="12.8", arch_ok=P.cuda_arch_ok)
-    assert P.select(P.restrict(m), dev=cuda_dev, B=2)["requires"]["arch"] == "sm_120a"
-    with pytest.raises(P.PackError, match="driver CUDA 12.0"):
-        P.select(P.restrict(m), dev=dict(cuda_dev, cuda="12.0"), B=2)
+    m = PV.stage(pack, trusted=(key.kid,), defer=True).manifest
+    with pytest.raises(PM.PackError, match="has no arch_ok"):
+        PS.select(PM.restrict(m, platform="fake"), dev=dict(FAKE_DEV, arch_ok=None))
+    with pytest.raises(PM.PackError, match="fake device vs bucket arch sm_120a"):
+        PS.select(PM.restrict(m), dev=dict(FAKE_DEV, cc="12.0"))
+    cuda_dev = dict(platform="cuda", name="toy", sms=170, cc="12.0", cuda="12.8", arch_ok=PS.cuda_arch_ok)
+    assert PS.select(PM.restrict(m), dev=cuda_dev, B=2)["requires"]["arch"] == "sm_120a"
+    with pytest.raises(PM.PackError, match="driver CUDA 12.0"):
+        PS.select(PM.restrict(m), dev=dict(cuda_dev, cuda="12.0"), B=2)
 
 
 def test_dp_mesh_opens_one_backend_per_device(fake, tmp_path, key, mocklib):

@@ -9,14 +9,14 @@ import urllib.request
 
 import pytest
 
-from goethe_engine import serve
+from goethe_engine.serve import anthropic as SA, cli as SC, handler as SH, openai as SO, responses as SR, server as SS
 
 
 @pytest.fixture(scope="module")
 def srv():
-    args = serve.parser().parse_args(["--ref", "--port", "0", "--served-model-name", "ref", "--api-key", "k",
+    args = SC.parser().parse_args(["--ref", "--port", "0", "--served-model-name", "ref", "--api-key", "k",
                                       "--max-running-requests", "4", "--context-length", "128"])
-    httpd, s = serve.make_server(args)
+    httpd, s = SC.make_server(args)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{httpd.server_address[1]}", s
     httpd.shutdown()
@@ -114,8 +114,8 @@ def test_n_and_seed(srv):
 
 
 def test_each_stream_choice_is_built_once(srv, monkeypatch):
-    seen, choice = [], serve.Choice
-    monkeypatch.setattr(serve, "Choice", lambda *a: seen.append(None) or choice(*a))
+    seen, choice = [], SO.Choice
+    monkeypatch.setattr(SO, "Choice", lambda *a: seen.append(None) or choice(*a))
     evs = sse(srv[0], "/v1/completions", dict(prompt="abc", max_tokens=4, seed=3, n=2, stream_options={"include_usage": True}))
     assert len(seen) == 2
     assert sorted(c["index"] for e in evs for c in e["choices"] if c["finish_reason"] == "length") == [0, 1]
@@ -175,7 +175,7 @@ def test_cli_refuses_unsigned_pack(tmp_path, capsys):
 
 
 def test_serve_opens_the_pack_with_its_index_and_concurrency_pin(tmp_path, monkeypatch):
-    from goethe_engine import api, registry
+    from goethe_engine import api, plugins as registry
     got = {}
     def opened(pack, weights, **kw):
         got.update(kw)
@@ -183,15 +183,15 @@ def test_serve_opens_the_pack_with_its_index_and_concurrency_pin(tmp_path, monke
     monkeypatch.setattr(api, "Model", opened)
     monkeypatch.setattr(registry, "pack_type", lambda p: "decoder")
     with pytest.raises(SystemExit, match="opened"):
-        serve.build(serve.parser().parse_args(["--pack", "p", "--weights", "w", "d", "--index", str(tmp_path), "--max-running-requests", "8"]))
+        SC.build(SC.parser().parse_args(["--pack", "p", "--weights", "w", "d", "--index", str(tmp_path), "--max-running-requests", "8"]))
     assert (got["index"], got["drafter"], got["config"]["max_num_seqs"]) == (str(tmp_path), "d", 8), got
 
 
 def test_a_kv_pool_in_tokens_reaches_the_pack_or_is_refused_before_it_loads(monkeypatch):
     """--kv-pool-tokens goes to the pack's open; one below the served context, without --context-length, or on the reference model
     is refused (invalid_parameter, one line on exit) before anything loads."""
-    from goethe_engine import api, registry
-    from goethe_engine.errors import InvalidParameter
+    from goethe_engine import api, plugins as registry
+    from goethe_engine.core.errors import InvalidParameter
     got = {}
     def opened(pack, weights, **kw):
         got.update(kw)
@@ -200,22 +200,22 @@ def test_a_kv_pool_in_tokens_reaches_the_pack_or_is_refused_before_it_loads(monk
     monkeypatch.setattr(registry, "pack_type", lambda p: "decoder")
     pack = ["--pack", "p", "--weights", "w", "--kv-pool-tokens"]
     with pytest.raises(SystemExit, match="opened"):
-        serve.build(serve.parser().parse_args(pack + ["9000", "--context-length", "8192"]))
+        SC.build(SC.parser().parse_args(pack + ["9000", "--context-length", "8192"]))
     assert got["pool_tokens"] == 9000
     got.clear()
     for a, why in ((pack + ["9000"], "needs a --context-length of at most 9000"), (pack + ["8000", "--context-length", "8192"], "at most 8000"),
                    (["--ref", "--kv-pool-tokens", "64", "--context-length", "64"], "reference model")):
         with pytest.raises(InvalidParameter, match=why) as e:
-            serve.build(serve.parser().parse_args(a))
+            SC.build(SC.parser().parse_args(a))
         assert e.value.code == "invalid_parameter" and e.value.param == "kv_pool_tokens"
     with pytest.raises(SystemExit, match="^goethe-engine: REFUSED: --kv-pool-tokens 9000 needs"):
-        serve.main(pack + ["9000"])
+        SC.main(pack + ["9000"])
     assert not got, "refused before the pack opens"
 
 
 def test_hf_chat_accepts_a_mapping_result():
     """transformers 5 returns {"input_ids": [...], ...} from apply_chat_template, older versions a list."""
-    from goethe_engine.tokenizer import HFTokenizer
+    from goethe_engine.text.tokenizer import HFTokenizer
     t = HFTokenizer.__new__(HFTokenizer)
     t.turn, t.marks = None, re.compile("(?!)")
     for r in ({"input_ids": [1, 2, 3], "attention_mask": [1, 1, 1]}, [1, 2, 3]):
@@ -226,7 +226,7 @@ def test_hf_chat_accepts_a_mapping_result():
 def test_stop_ids_come_from_generation_config_then_config(tmp_path):
     """A chat model ends a turn on its own token (gemma <turn|>, qwen <|im_end|>): every declared stop id ends a generation."""
     import json
-    from goethe_engine.tokenizer import model_stop_ids
+    from goethe_engine.text.tokenizer import model_stop_ids
     assert model_stop_ids(str(tmp_path)) == []
     (tmp_path / "config.json").write_text(json.dumps({"eos_token_id": 7}))
     assert model_stop_ids(str(tmp_path)) == [7]
@@ -256,7 +256,7 @@ def test_parameter_refusals_have_one_shape(srv):
     """Every parameter refusal: HTTP 400 {"error": {type invalid_request_error, code (spec/errors.json), param, message}}."""
     import json as J
     import os as O
-    codes = J.load(open(O.path.join(O.path.dirname(__file__), "..", "goethe_engine", "spec", "errors.json")))["codes"]
+    codes = J.load(open(O.path.join(O.path.dirname(__file__), "..", "goethe_engine", "pack", "schema", "errors.json")))["codes"]
     for body, code, param in ((dict(top_p=2.0), "invalid_parameter", "top_p"), (dict(logprobs=True), "invalid_parameter", "logprobs"),
                               (dict(echo=True), "unsupported_parameter", "echo"), (dict(top_logprobs=2), "unsupported_parameter", "top_logprobs"), (dict(stop=[""]), "invalid_parameter", "stop"),
                               (dict(foo_bar=1), "unsupported_parameter", "foo_bar")):
@@ -278,13 +278,13 @@ def test_min_tokens_holds_the_end_back_and_a_stop_string_can_stay(srv):
         c = j["choices"][0]
         assert st == 200 and (c["finish_reason"], j["usage"]["completion_tokens"]) == (why, n) and text in (None, c["text"]), (body, j)
         assert body.get("min_tokens") is None or len(c["text"]) == 3
-    assert serve.sampling(dict(prompt="x", priority=-2), s).priority == -2
+    assert SO.sampling(dict(prompt="x", priority=-2), s).priority == -2
     assert call(base, "/v1/completions", dict(prompt="x", include_stop_str_in_output="yes"))[1]["error"]["param"] == "include_stop_str_in_output"
-    e, _, _ = serve.build(serve.parser().parse_args(["--ref", "--max-num-batched-tokens", "64"]))
+    e, _, _ = SC.build(SC.parser().parse_args(["--ref", "--max-num-batched-tokens", "64"]))
     assert e.cfg.max_num_batched_tokens == 64
     for v in ("0", "-3", "x"):   # never read as the default
         with pytest.raises(SystemExit):
-            serve.parser().parse_args(["--ref", "--max-num-batched-tokens", v])
+            SC.parser().parse_args(["--ref", "--max-num-batched-tokens", v])
     st, j = call(base, "/v1/completions", dict(prompt="hello", max_tokens=8, temperature=0, stop=["x"], min_tokens=3, **x))
     assert st == 200 and (j["choices"][0]["text"], j["usage"]["completion_tokens"]) == ("xx", 3), j   # the stop is looked for from token 3
 
@@ -311,7 +311,7 @@ def test_response_format_starts_after_a_reasoning_block_the_prompt_opened(srv, m
     opens none gets it from the first token. Either way response_format's content is the schema's JSON and a forced tool_choice's
     answer is its call."""
     pytest.importorskip("xgrammar")
-    from goethe_engine.tokenizer import ByteTokenizer
+    from goethe_engine.text.tokenizer import ByteTokenizer
     base, s = srv
     msg = dict(messages=[{"role": "user", "content": "hi"}], max_tokens=80, seed=0,
                logit_bias={"2": 100, **{str(ord(c)): -100 for c in " \t\r\n"}})   # the close marker at once (then masked out)
@@ -448,7 +448,7 @@ _s = lambda x: [ord(c) for c in x]
      [("reasoning", "hm"), ("content", "ok "), ("tool", {"name": "g", "arguments": "{}"})]),
 ])
 def test_a_turn_reads_reasoning_content_and_whole_tool_calls_alike_streamed_or_not(fmt, ids, want):
-    from goethe_engine.tokenizer import Turn
+    from goethe_engine.text.tokenizer import Turn
     join = lambda ps: [(k, "".join(v for _, v in g)) if k != "tool" else (k, next(g)[1])
                        for k, g in __import__("itertools").groupby(ps, key=lambda p: p[0])]
     t = Turn(_Chars(), fmt)
@@ -463,7 +463,7 @@ def test_a_turn_reads_reasoning_content_and_whole_tool_calls_alike_streamed_or_n
     (dict(PAIRS, call=r"(?P<name>\w+)\n(?P<args>.*)"), [1008, *_s('{"name":"f"}'), 1009], [("content", '{"name":"f"}')]),   # not its form
 ])
 def test_a_tool_part_reads_a_list_of_calls_or_the_rows_own_form(fmt, ids, want):
-    from goethe_engine.tokenizer import Turn
+    from goethe_engine.text.tokenizer import Turn
     assert Turn(_Chars(), fmt).feed(ids, True) == want
 
 
@@ -473,7 +473,7 @@ def test_a_tool_part_reads_a_list_of_calls_or_the_rows_own_form(fmt, ids, want):
     ([1010, 1006, *_s("x"), 1007, *_s("\n")], [("content", "hmok")]),                # closed in the prompt
 ])
 def test_a_turn_starts_inside_the_part_its_prompt_opened(prompt, want):
-    from goethe_engine.tokenizer import Turn
+    from goethe_engine.text.tokenizer import Turn
     t = Turn(_Chars(), dict(PAIRS, edges={1006, 1007, 1008, 1009, 1010}), prompt)
     import itertools
     got = [(k, "".join(v for _, v in g)) for k, g in itertools.groupby(t.feed([*_s("hm"), 1007, *_s("ok")], True), key=lambda p: p[0])]
@@ -481,7 +481,7 @@ def test_a_turn_starts_inside_the_part_its_prompt_opened(prompt, want):
 
 
 def test_a_turn_without_markers_does_not_scan_the_prompt():
-    from goethe_engine.tokenizer import Turn
+    from goethe_engine.text.tokenizer import Turn
 
     class Prompt:
         def __reversed__(self):
@@ -507,25 +507,25 @@ def test_a_chat_reply_starts_inside_the_part_its_prompt_opened(srv):
 def test_tools_are_refused_where_the_row_reads_no_calls():
     tool = [dict(type="function", function=dict(name="f", parameters={}))]
     body = dict(messages=[{"role": "user", "content": "x"}], tools=tool)
-    assert serve.chat_options(body, type("T", (), dict(turn=PAIRS))())["tools"] == tool
+    assert SO.chat_options(body, type("T", (), dict(turn=PAIRS))())["tools"] == tool
     for fmt in (None, dict(parts={1006: ("reasoning", 1007)}), dict(parts={})):
-        with pytest.raises(serve.ApiError, match="cannot read this model's tool calls"):
-            serve.chat_options(body, type("T", (), dict(turn=fmt))())
+        with pytest.raises(SO.ApiError, match="cannot read this model's tool calls"):
+            SO.chat_options(body, type("T", (), dict(turn=fmt))())
 
 
 def test_a_choice_stops_on_content_only_and_keeps_one_call_when_asked():
     calls = [1001, 1005, *_s('{"name":"f","args":{}}'), 1002] * 2
-    c = serve.Choice(_Chars(), ("hm",), FMT, one_call=True)
+    c = SO.Choice(_Chars(), ("hm",), FMT, one_call=True)
     c.feed([1001, 1003, *_s("hm"), 1002, *calls, 1001, 1004, *_s("ahmb"), 1002], final=True)
     assert (c.reasoning, [x["function"]["name"] for x in c.calls], c.text, c.finish) == ("hm", ["f"], "a", "stop")
 
 
 def test_messages_are_parsed_once_at_the_boundary():
-    m = serve.message(dict(role="assistant", content=None, tool_calls=[dict(id="c", function=dict(name="f", arguments='{"x": 1}'))]))
+    m = SO.message(dict(role="assistant", content=None, tool_calls=[dict(id="c", function=dict(name="f", arguments='{"x": 1}'))]))
     assert m == dict(role="assistant", content="", tool_calls=[dict(id="c", type="function", function=dict(name="f", arguments={"x": 1}))])
     for bad in (dict(role="user", content=3), dict(role="assistant", tool_calls=[dict(function=dict(name="f", arguments="{x"))])):
-        with pytest.raises(serve.ApiError):
-            serve.message(bad)
+        with pytest.raises(SO.ApiError):
+            SO.message(bad)
 
 
 def test_tools_are_refused_where_the_engine_cannot_read_calls_back(srv):
@@ -544,14 +544,14 @@ def test_a_tool_without_a_function_never_drops_the_connection(srv):
         st, _ = call(base, "/v1/chat/completions", dict(messages=[{"role": "user", "content": "x"}], tools=[{"type": "function"}], max_tokens=2,
                                                         **({"tool_choice": choice} if choice else {})))
         assert st in (200, 400), choice
-        assert serve.forced_calls(dict(tools=[{"type": "function"}], tool_choice=choice)) is None
+        assert SO.forced_calls(dict(tools=[{"type": "function"}], tool_choice=choice)) is None
 
 
 def test_a_forced_tool_choice_answers_calls_of_the_named_or_listed_tools(srv, monkeypatch):
     """tool_choice required or a named function answers tool calls (whole, streamed as one delta) through a grammar, on a model whose
     own call syntax the engine cannot read; a choice naming no listed tool, or with response_format, refuses."""
     pytest.importorskip("xgrammar")
-    from goethe_engine.tokenizer import ByteTokenizer
+    from goethe_engine.text.tokenizer import ByteTokenizer
     base, s = srv
     monkeypatch.setattr(s.tok, "chat", lambda ms, tools=None, **kw: ByteTokenizer().chat(ms))   # a template that takes tools
     fn = lambda n, p: dict(type="function", function=dict(name=n, parameters=dict(type="object", properties=p, required=list(p),
@@ -598,7 +598,8 @@ def test_earlier_tool_calls_are_refused_where_the_template_drops_them(srv):
 
 
 def test_turn_reports_the_parts_of_the_models_turn_format(monkeypatch):
-    from goethe_engine import cli, tokenizer
+    from goethe_engine import cli
+    from goethe_engine.text import tokenizer
     for fmt, want in ((FMT, dict(reasoning=True, tools=True)), (dict(parts={1004: ("content", 1002)}, args="args"), dict(reasoning=False, tools=False)), (None, dict(reasoning=False, tools=False))):
         monkeypatch.setattr(tokenizer, "HFTokenizer", lambda d, fmt=fmt: type("T", (), dict(turn=fmt))())
         assert cli.turn("x") == want
@@ -645,13 +646,13 @@ def test_responses_answer_in_their_own_shape_streamed_or_not(srv):
 
 
 def test_anthropic_and_responses_requests_become_the_same_chat_request():
-    a = serve.from_anthropic(dict(system=[{"type": "text", "text": "sys"}], max_tokens=9, stop_sequences=["x"], tool_choice={"type": "any"},
+    a = SA.from_anthropic(dict(system=[{"type": "text", "text": "sys"}], max_tokens=9, stop_sequences=["x"], tool_choice={"type": "any"},
                                   tools=[dict(name="f", input_schema={"type": "object"}), dict(type="web_search_20250305", name="web")],
                                   messages=[{"role": "user", "content": "q"},
                                             {"role": "assistant", "content": [{"type": "thinking", "thinking": "t"}, {"type": "text", "text": "a"},
                                                                               {"type": "tool_use", "id": "c1", "name": "f", "input": {"x": 1}}]},
                                             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": [{"type": "text", "text": "r"}]}]}]))
-    r = serve.from_responses(dict(instructions="sys", max_output_tokens=9, tool_choice="required",
+    r = SR.from_responses(dict(instructions="sys", max_output_tokens=9, tool_choice="required",
                                   tools=[dict(type="function", name="f", parameters={"type": "object"}), dict(type="web_search")],
                                   input=[{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "q"}]},
                                          {"type": "reasoning", "summary": []},
@@ -664,13 +665,13 @@ def test_anthropic_and_responses_requests_become_the_same_chat_request():
     for c in (a, r):
         assert c["messages"][0] == dict(role="system", content="sys") and c["messages"][-1] == dict(role="tool", tool_call_id="c1", content="r")
         assert c["max_tokens"] == 9 and c["tool_choice"] == "required" and [t["function"]["name"] for t in c["tools"]] == ["f"]
-        assert [serve.message(m) for m in c["messages"]]
-    assert serve.from_responses(dict(input="q"))["messages"] == [dict(role="user", content="q")]
+        assert [SO.message(m) for m in c["messages"]]
+    assert SR.from_responses(dict(input="q"))["messages"] == [dict(role="user", content="q")]
     named = dict(type="function", function=dict(name="f"))
-    assert serve.from_anthropic(dict(tool_choice=dict(type="tool", name="f")))["tool_choice"] == named
-    assert serve.from_anthropic(dict(tool_choice=dict(type="any", disable_parallel_tool_use=True)))["parallel_tool_calls"] is False
-    assert "parallel_tool_calls" not in serve.from_anthropic(dict(tool_choice=dict(type="any")))
-    assert serve.from_responses(dict(tool_choice=dict(type="function", name="f")))["tool_choice"] == named
+    assert SA.from_anthropic(dict(tool_choice=dict(type="tool", name="f")))["tool_choice"] == named
+    assert SA.from_anthropic(dict(tool_choice=dict(type="any", disable_parallel_tool_use=True)))["parallel_tool_calls"] is False
+    assert "parallel_tool_calls" not in SA.from_anthropic(dict(tool_choice=dict(type="any")))
+    assert SR.from_responses(dict(tool_choice=dict(type="function", name="f")))["tool_choice"] == named
 
 
 class _Sink:
@@ -688,7 +689,7 @@ def test_thinking_text_and_calls_stream_as_blocks_and_items():
     call_ = dict(index=0, id="c1", type="function", function=dict(name="f", arguments='{"x": 1}'))
     c = type("C", (), dict(finish="tool_calls", ntok=3, reasoning="t", text="a", calls=[call_]))()
     u = dict(prompt_tokens=2, completion_tokens=3, total_tokens=5)
-    for cls in (serve.MessagesOut, serve.ResponsesOut):
+    for cls in (SA.MessagesOut, SR.ResponsesOut):
         h = _Sink()
         w = cls(h, {}, True, 2)
         w.start(1)
@@ -697,7 +698,7 @@ def test_thinking_text_and_calls_stream_as_blocks_and_items():
         w.finish(0, c)
         w.done(u)
         streamed, whole = [e for e, _ in h.out], cls(_Sink(), {}, True, 2).body([c], u)
-        if cls is serve.MessagesOut:
+        if cls is SA.MessagesOut:
             starts = [d["content_block"]["type"] for e, d in h.out if e == "content_block_start"]
             assert starts == ["thinking", "text", "tool_use"] and streamed.count("content_block_stop") == 3
             assert [b["type"] for b in whole["content"]] == starts and whole["content"][2]["input"] == {"x": 1} and whole["stop_reason"] == "tool_use"
@@ -708,29 +709,29 @@ def test_thinking_text_and_calls_stream_as_blocks_and_items():
 
 
 @pytest.mark.parametrize("conv,body", [
-    (serve.from_anthropic, dict(system=5, messages=[])),
-    (serve.from_anthropic, dict(tool_choice="auto", messages=[])),
-    (serve.from_anthropic, dict(messages=[{"role": "user", "content": [{"type": "tool_result", "content": 3}]}])),
-    (serve.from_responses, dict(input=5)),
-    (serve.from_responses, dict(input=[{"type": "message", "role": "user", "content": 7}])),
+    (SA.from_anthropic, dict(system=5, messages=[])),
+    (SA.from_anthropic, dict(tool_choice="auto", messages=[])),
+    (SA.from_anthropic, dict(messages=[{"role": "user", "content": [{"type": "tool_result", "content": 3}]}])),
+    (SR.from_responses, dict(input=5)),
+    (SR.from_responses, dict(input=[{"type": "message", "role": "user", "content": 7}])),
 ])
 def test_a_malformed_messages_or_responses_request_is_a_400(conv, body):
-    with pytest.raises(serve.ApiError) as e:
-        serve.converted(conv, body)
+    with pytest.raises(SO.ApiError) as e:
+        SO.converted(conv, body)
     assert e.value.status == 400
 
 
-@pytest.mark.parametrize("kind", serve.MEDIA_PARTS)
+@pytest.mark.parametrize("kind", SO.MEDIA_PARTS)
 def test_a_media_content_part_is_refused_never_dropped(kind):
     """Chat, Anthropic and Responses requests whose content holds an image, audio, video, file or document part are a 400 naming it, never answered as text
     alone."""
     part = {"type": kind, kind: {"url": "data:,"}}
-    for go, param in ((lambda: serve.message(dict(role="user", content=[{"type": "text", "text": "hi"}, part])), "messages"),
-                      (lambda: serve.converted(serve.from_anthropic, dict(messages=[dict(role="user", content=[part])])), "messages"),
-                      (lambda: serve.converted(serve.from_anthropic, dict(messages=[dict(role="user", content=[
+    for go, param in ((lambda: SO.message(dict(role="user", content=[{"type": "text", "text": "hi"}, part])), "messages"),
+                      (lambda: SO.converted(SA.from_anthropic, dict(messages=[dict(role="user", content=[part])])), "messages"),
+                      (lambda: SO.converted(SA.from_anthropic, dict(messages=[dict(role="user", content=[
                           {"type": "tool_result", "tool_use_id": "t", "content": [part]}])])), "messages"),
-                      (lambda: serve.converted(serve.from_responses, dict(input=[dict(role="user", content=[part])])), "input")):
-        with pytest.raises(serve.ApiError) as e:
+                      (lambda: SO.converted(SR.from_responses, dict(input=[dict(role="user", content=[part])])), "input")):
+        with pytest.raises(SO.ApiError) as e:
             go()
         assert (e.value.status, e.value.code, e.value.param) == (400, "unsupported_parameter", param) and kind in str(e.value)
 
@@ -766,9 +767,9 @@ def ref_server(step_s=0.0, monkeypatch=None, tok=None):
     """A --ref server whose engine steps take step_s more (a model's prefill and decode time); tok replaces its tokenizer."""
     import time
     if tok is not None:
-        real = serve.build
-        monkeypatch.setattr(serve, "build", lambda a: (lambda e, _, c: (e, tok, c))(*real(a)))
-    httpd, s = serve.make_server(serve.parser().parse_args(["--ref", "--port", "0"]))
+        real = SC.build
+        monkeypatch.setattr(SC, "build", lambda a: (lambda e, _, c: (e, tok, c))(*real(a)))
+    httpd, s = SC.make_server(SC.parser().parse_args(["--ref", "--port", "0"]))
     step = s.engine.step
     s.engine.step = lambda: (time.sleep(step_s), step())[1]
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
@@ -832,7 +833,7 @@ def test_a_client_that_resets_its_connection_is_not_an_error(capfd):
 
 def test_a_template_refusal_names_its_parameter(srv, monkeypatch):
     """A refused render names the parameter the tokenizer blames (reasoning_effort), else messages: never prompt on a chat request."""
-    from goethe_engine.errors import InvalidParameter
+    from goethe_engine.core.errors import InvalidParameter
     base, s = srv
     for err, param in ((InvalidParameter("refused", "reasoning_effort"), "reasoning_effort"), (ValueError("refused"), "messages")):
         monkeypatch.setattr(s.tok, "chat", lambda ms, err=err, **kw: (_ for _ in ()).throw(err))
@@ -856,9 +857,9 @@ def test_a_chat_prompt_is_checkpointed_where_a_replaceable_last_message_starts(s
 def test_max_waiting_requests_rejects_excess_with_429_and_recovers():
     """--max-waiting-requests caps active requests at running + waiting, rejects excess with 429 server_overloaded while keeping
     /health, /metrics and /v1/models at 200, and recovers once slots clear without leaking the counter."""
-    args = serve.parser().parse_args(["--ref", "--port", "0", "--max-running-requests", "1", "--max-waiting-requests", "1",
+    args = SC.parser().parse_args(["--ref", "--port", "0", "--max-running-requests", "1", "--max-waiting-requests", "1",
                                       "--context-length", "64"])
-    httpd, s = serve.make_server(args)
+    httpd, s = SC.make_server(args)
     base = f"http://127.0.0.1:{httpd.server_address[1]}"
     gate = threading.Event()
     real_step = s.engine.step
@@ -900,9 +901,9 @@ def test_max_waiting_requests_rejects_excess_with_429_and_recovers():
 def test_request_timeout_cancels_and_returns_504_and_ends_streams():
     """--request-timeout bounds total request wait/wall time: cancels the request in the engine, returns HTTP 504 timeout before
     streaming starts, and terminates an already-started SSE stream cleanly with a timeout error event."""
-    args = serve.parser().parse_args(["--ref", "--port", "0", "--max-running-requests", "2", "--request-timeout", "0.4",
+    args = SC.parser().parse_args(["--ref", "--port", "0", "--max-running-requests", "2", "--request-timeout", "0.4",
                                       "--context-length", "64"])
-    httpd, s = serve.make_server(args)
+    httpd, s = SC.make_server(args)
     base = f"http://127.0.0.1:{httpd.server_address[1]}"
     real_step = s.engine.step
     gate = threading.Event()
@@ -966,34 +967,34 @@ def test_request_timeout_cancels_and_returns_504_and_ends_streams():
 
 def test_bounded_admission_and_timeout_argument_validation():
     """--max-waiting-requests and --request-timeout fail closed on non-positive, non-finite or non-numeric values in CLI and Server."""
-    from goethe_engine.errors import InvalidParameter
+    from goethe_engine.core.errors import InvalidParameter
     for flag, bad in (("--max-waiting-requests", ("0", "-1", "1.5", "abc")),
                       ("--request-timeout", ("0", "-1", "-0.1", "nan", "inf", "-inf", "abc"))):
         for v in bad:
             with pytest.raises(SystemExit):
-                serve.parser().parse_args(["--ref", flag, v])
-    a = serve.parser().parse_args(["--ref", "--max-waiting-requests", "3", "--request-timeout", "2.5"])
+                SC.parser().parse_args(["--ref", flag, v])
+    a = SC.parser().parse_args(["--ref", "--max-waiting-requests", "3", "--request-timeout", "2.5"])
     assert a.max_waiting_requests == 3 and a.request_timeout == 2.5
     dummy = object()
     for bad in (0, -1, True, 1.5, "2"):
         with pytest.raises(InvalidParameter) as e:
-            serve.Server(dummy, None, "m", 64, max_waiting_requests=bad)
+            SS.Server(dummy, None, "m", 64, max_waiting_requests=bad)
         assert e.value.param == "max_waiting_requests"
     for bad in (0, -1.0, float("nan"), float("inf"), float("-inf"), True, "1"):
         with pytest.raises(InvalidParameter) as e:
-            serve.Server(dummy, None, "m", 64, request_timeout=bad)
+            SS.Server(dummy, None, "m", 64, request_timeout=bad)
         assert e.value.param == "request_timeout"
 
 
 def test_long_prefill_token_threshold_cli_wiring_and_validation(monkeypatch):
     """--long-prefill-token-threshold reaches Config on --ref and --pack, and invalid values fail closed before load."""
-    from goethe_engine import api, registry
-    from goethe_engine.errors import InvalidParameter
-    e, _, _ = serve.build(serve.parser().parse_args(["--ref", "--max-num-batched-tokens", "64", "--long-prefill-token-threshold", "16"]))
+    from goethe_engine import api, plugins as registry
+    from goethe_engine.core.errors import InvalidParameter
+    e, _, _ = SC.build(SC.parser().parse_args(["--ref", "--max-num-batched-tokens", "64", "--long-prefill-token-threshold", "16"]))
     assert (e.cfg.max_num_batched_tokens, e.cfg.long_prefill_token_threshold) == (64, 16)
     for v in ("0", "-3", "x"):
         with pytest.raises(SystemExit):
-            serve.parser().parse_args(["--ref", "--long-prefill-token-threshold", v])
+            SC.parser().parse_args(["--ref", "--long-prefill-token-threshold", v])
     got = {}
 
     def opened(pack, weights, **kw):
@@ -1003,16 +1004,16 @@ def test_long_prefill_token_threshold_cli_wiring_and_validation(monkeypatch):
     monkeypatch.setattr(api, "Model", opened)
     monkeypatch.setattr(registry, "pack_type", lambda p: "decoder")
     with pytest.raises(SystemExit, match="opened"):
-        serve.build(serve.parser().parse_args(["--pack", "p", "--weights", "w", "--long-prefill-token-threshold", "128"]))
+        SC.build(SC.parser().parse_args(["--pack", "p", "--weights", "w", "--long-prefill-token-threshold", "128"]))
     assert got["config"]["long_prefill_token_threshold"] == 128
     got.clear()
     for a in (["--ref", "--max-num-batched-tokens", "32", "--long-prefill-token-threshold", "64"],
               ["--pack", "p", "--weights", "w", "--long-prefill-token-threshold", "4096"]):
         with pytest.raises(InvalidParameter, match="exceeds --max-num-batched-tokens") as exc:
-            serve.build(serve.parser().parse_args(a))
+            SC.build(SC.parser().parse_args(a))
         assert (exc.value.code, exc.value.param) == ("invalid_parameter", "long_prefill_token_threshold")
     with pytest.raises(SystemExit, match="^goethe-engine: REFUSED: --long-prefill-token-threshold 4096 exceeds"):
-        serve.main(["--pack", "p", "--weights", "w", "--long-prefill-token-threshold", "4096"])
+        SC.main(["--pack", "p", "--weights", "w", "--long-prefill-token-threshold", "4096"])
     assert not got, "refused before the pack opens"
 
 
@@ -1033,11 +1034,11 @@ def test_a_pack_receipt_names_what_the_open_knows_and_nothing_else(tmp_path):
     from types import SimpleNamespace as N
     st, b = N(manifest_sha256="ab" * 32, keyid="k1"), dict(prefill_invariant=True, determinism="batch_invariant", requires=dict(arch="sm_90"))
     be = N(stage=st, bucket=b, record=lambda p: {})
-    r = serve.make_receipt(be, N(numerics="invariant", pack=str(tmp_path / "p.gcpack")))
+    r = SS.make_receipt(be, N(numerics="invariant", pack=str(tmp_path / "p.gcpack")))
     assert (r["pack"], r["signer"], r["tier"], r["det"], r["arch"], r["check"]) == ("ab" * 32, "k1", "invariant", "invariant", "sm_90", None)
     (tmp_path / "p.gcpack.check.json").write_bytes(b"{}")
     be.record = lambda p: {"pairs": 1}
-    assert serve.make_receipt(be, N(numerics="tolerance", pack=str(tmp_path / "p.gcpack")))["check"] == hashlib.sha256(b"{}").hexdigest()
+    assert SS.make_receipt(be, N(numerics="tolerance", pack=str(tmp_path / "p.gcpack")))["check"] == hashlib.sha256(b"{}").hexdigest()
 
 
 def test_a_device_fault_fails_every_pending_request_once_and_turns_health_503():
@@ -1045,18 +1046,18 @@ def test_a_device_fault_fails_every_pending_request_once_and_turns_health_503():
     and a later request is refused with 503 instead of queueing on a dead engine, so a supervisor restarts the process."""
     from conftest import FakeBackend
     from goethe_engine import Config, Engine, SamplingParams as P
-    from goethe_engine.errors import DeviceFault
+    from goethe_engine.core.errors import DeviceFault
 
     class Faulty(FakeBackend):
         def step(self, work):
             raise DeviceFault("gc call failed (-4): an illegal memory access was encountered")
 
-    s = serve.Server(Engine(Faulty(), Config(max_num_seqs=4)), None, "m", 64)
+    s = SS.Server(Engine(Faulty(), Config(max_num_seqs=4)), None, "m", 64)
     qs = [s.submit([1, 2, 3], P(max_tokens=2))[1] for _ in range(3)]   # all three wait before the loop starts and faults
     s.thread.start()
     assert [q.get(timeout=5) for q in qs] == [None] * 3 and all(q.empty() for q in qs)
     assert "illegal memory access" in s.dead and not s.thread.is_alive()
-    with pytest.raises(serve.ApiError) as e:
+    with pytest.raises(SO.ApiError) as e:
         s.submit([1, 2, 3], P(max_tokens=2))
     assert e.value.status == 503
 
@@ -1067,14 +1068,14 @@ def test_defaults_bound_the_queue_and_idle_sockets(monkeypatch):
     import socket
     from conftest import FakeBackend
     from goethe_engine import Config, Engine, SamplingParams as P
-    s = serve.Server(Engine(FakeBackend(), Config(max_num_seqs=2)), None, "m", 64)   # loop not started: nothing drains
+    s = SS.Server(Engine(FakeBackend(), Config(max_num_seqs=2)), None, "m", 64)   # loop not started: nothing drains
     for _ in range(2 + 4 * 2):
         s.submit([1, 2, 3], P(max_tokens=2))
-    with pytest.raises(serve.ApiError) as e:
+    with pytest.raises(SO.ApiError) as e:
         s.submit([1, 2, 3], P(max_tokens=2))
     assert e.value.status == 429 and e.value.code == "server_overloaded"
-    monkeypatch.setattr(serve.Handler, "timeout", 0.3)
-    httpd, s2 = serve.make_server(serve.parser().parse_args(["--ref", "--port", "0", "--context-length", "64"]))
+    monkeypatch.setattr(SH.Handler, "timeout", 0.3)
+    httpd, s2 = SC.make_server(SC.parser().parse_args(["--ref", "--port", "0", "--context-length", "64"]))
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     try:
         c = socket.create_connection(("127.0.0.1", httpd.server_address[1]), timeout=5)
@@ -1093,13 +1094,13 @@ def test_sigterm_drains_the_request_in_flight_then_exits(tmp_path):
     import subprocess
     import sys
     script = tmp_path / "slow.py"
-    script.write_text("import sys, time\nfrom goethe_engine import serve\nmake = serve.make_server\n"
+    script.write_text("import sys, time\nfrom goethe_engine.serve import cli as SC\nmake = SC.make_server\n"
                       "def slow(args):\n    httpd, s = make(args)\n    st = s.engine.step\n"
                       "    s.engine.step = lambda: (time.sleep(0.05), st())[1]\n    return httpd, s\n"
-                      "serve.make_server = slow\nserve.main(sys.argv[1:])\n")
+                      "SC.make_server = slow\nSC.main(sys.argv[1:])\n")
     p = subprocess.Popen([sys.executable, str(script), "--ref", "--port", "0", "--context-length", "128", "--max-running-requests", "1"],
                          stderr=subprocess.PIPE, text=True,
-                         env=dict(os.environ, PYTHONPATH=os.path.dirname(os.path.dirname(serve.__file__))))
+                         env=dict(os.environ, PYTHONPATH=os.path.dirname(os.path.dirname(os.path.dirname(SC.__file__)))))
     try:
         port = int(re.search(r":(\d+)$", p.stderr.readline().strip()).group(1))
         req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/completions", headers={"Content-Type": "application/json"},
@@ -1124,14 +1125,14 @@ def test_sigterm_drains_the_request_in_flight_then_exits(tmp_path):
 
 def test_a_device_fault_outside_the_loop_turns_health_503():
     """An embedding or media device fault happens on a handler thread: Server.fault marks the server dead like the engine loop does."""
-    from goethe_engine.errors import DeviceFault
+    from goethe_engine.core.errors import DeviceFault
 
     class Dummy:
         cfg = None
-    s = serve.Server(Dummy(), None, "m", 64)
+    s = SS.Server(Dummy(), None, "m", 64)
     s.fault(DeviceFault("gc call failed (-4): an illegal memory access was encountered"))
     assert "illegal memory access" in s.dead
-    with pytest.raises(serve.ApiError) as e:
+    with pytest.raises(SO.ApiError) as e:
         s.submit([1, 2, 3], None)
     assert e.value.status == 503
 
@@ -1139,7 +1140,7 @@ def test_a_device_fault_outside_the_loop_turns_health_503():
 def test_a_stalled_stream_write_cancels_the_request(monkeypatch):
     """A client that stops reading makes the write block past Handler.timeout: the request is cancelled, not left running to max_tokens."""
     import inspect
-    src = inspect.getsource(serve.Handler._complete)
+    src = inspect.getsource(SH.Handler._complete)
     assert "except (BrokenPipeError, ConnectionResetError, TimeoutError):" in src and "s.cancel(rid)" in src
 
 
@@ -1175,13 +1176,13 @@ def test_metrics_carry_the_spec_acceptance_and_step_time_gauges():
     and a replica set averages them instead of adding them."""
     from conftest import FakeSpec
     from goethe_engine import Config, Engine, SamplingParams as P
-    from goethe_engine.replicas import ReplicaSet
+    from goethe_engine.backends.replicas import ReplicaSet
     e = Engine(FakeSpec(), Config(max_num_seqs=1, prefix_cache=False, max_model_len=150))
     assert "spec_acceptance" not in e.metrics() and "step_seconds" not in e.metrics()
     e.generate([([1, 2, 3], P(max_tokens=12))])
     m = e.metrics()
     assert 0 <= m["spec_acceptance"] <= 1 and m["spec_acceptance"] == m["spec_accepted"] / m["spec_drafted"] and m["step_seconds"] > 0
-    text = serve.Server(e, None, "m", 64).metrics_text()
+    text = SS.Server(e, None, "m", 64).metrics_text()
     assert "# TYPE goethe_engine_spec_acceptance gauge" in text and "# TYPE goethe_engine_step_seconds gauge" in text
     two = Engine(FakeSpec(), Config(max_num_seqs=1, prefix_cache=False, max_model_len=150))
     two.generate([([1, 2, 3], P(max_tokens=12))])
@@ -1196,7 +1197,7 @@ def test_the_watchdog_kills_an_engine_that_holds_work_without_finishing_a_step(m
     fail), the stall time is 100 x the bucket's priced step above a floor, and idle time never counts."""
     from conftest import FakeBackend
     from goethe_engine import Config, Engine, SamplingParams as P
-    monkeypatch.setattr(serve, "STALL_FLOOR_S", 0.3)
+    monkeypatch.setattr(SS, "STALL_FLOOR_S", 0.3)
     release = threading.Event()
 
     class Hung(FakeBackend):
@@ -1205,7 +1206,7 @@ def test_the_watchdog_kills_an_engine_that_holds_work_without_finishing_a_step(m
         def step(self, work):
             release.wait(10)
             return super().step(work)
-    s = serve.Server(Engine(Hung(), Config(max_num_seqs=2)), None, "m", 64)
+    s = SS.Server(Engine(Hung(), Config(max_num_seqs=2)), None, "m", 64)
     assert s.stall_s(s.engine) == 0.3
     s.engine.backend.bucket = dict(step_us=5e6)
     assert s.stall_s(s.engine) == pytest.approx(500)   # priced: a 5 s step may take 500 s
@@ -1217,7 +1218,7 @@ def test_the_watchdog_kills_an_engine_that_holds_work_without_finishing_a_step(m
     assert s.dead is None
     q = s.submit([1, 2, 3], P(max_tokens=2))[1]
     assert q.get(timeout=5) is None and "stalled" in s.dead
-    with pytest.raises(serve.ApiError) as e:
+    with pytest.raises(SO.ApiError) as e:
         s.submit([1, 2, 3], P(max_tokens=2))
     assert e.value.status == 503
     release.set()

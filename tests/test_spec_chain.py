@@ -6,7 +6,7 @@ import pytest
 
 from conftest import FakeSpec, alone, fake_greedy, fold, row
 from goethe_engine import Config, Engine, SamplingParams as P
-from goethe_engine.sampling import sample
+from goethe_engine.core.sampling import sample
 
 W = 4
 MML = 100
@@ -308,7 +308,7 @@ def test_a_runtime_pair_of_four_lanes_chains_its_rounds_exactly(tmp_path, key, m
     GC_W_PREV_TOKEN before the last is read, and every sequence's tokens equal those of the same pair run unchained (greedy, and
     sampled where it declares round_step)."""
     from goethe_engine.api import Model
-    from goethe_engine.gc_c import GcBackend
+    from goethe_engine.backends.gc.backend import GcBackend
     from toypack import toy_pack
     monkeypatch.setenv("GCK_MOCK_SPEC", "sample")
     monkeypatch.setenv("GCK_MOCK_SPEC_LANES", "4")
