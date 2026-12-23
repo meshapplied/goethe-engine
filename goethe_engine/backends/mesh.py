@@ -3,8 +3,8 @@
 Every rank runs the identical Work in its own graph (the brazer runtime does the collectives inside it), so the engine sees one
 backend: step / copy_blocks / release / commit / save_state / restore_state / warm_buckets / update_weights fan out to all ranks, each on its own thread (the only
 thread that calls that handle, as with replicas), and rank 0's outputs come back (sampling is replicated on identical logits). Any
-rank's error fails the call for all, after every rank has returned (no rank is left inside a collective); the mesh is then dead, and
-says so as a DeviceFault (its engine stops, serve's /health turns 503) on that call and every one after.
+rank's error fails the call for all, after every rank has returned (no rank is left inside a collective); unless every rank refused or raised the
+same RequestFault (nothing ran), the mesh is then dead, and says so as a DeviceFault (its engine stops, serve's /health turns 503) on that call and every one after.
 
 The mesh blob is data handed to every rank's open (rank, blob): the runtime's opaque communicator id (NCCL unique id bytes), built once
 per group (Mesh.groups) by Platform.mesh_id. gc_work is untouched.
@@ -18,7 +18,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
-from ..core.errors import DeviceFault, Refused
+from ..core.errors import DeviceFault, Refused, RequestFault
 from ..pack.manifest import MESH_AXES
 from ..core.spec import caps_of
 
@@ -85,8 +85,8 @@ class MeshBackend:
                 res.append(f.result())
             except BaseException as e:   # wait for every rank first: none may be left inside a collective
                 errs.append(e)
-        if errs and len(errs) == len(fs) and all(isinstance(e, Refused) for e in errs):
-            raise errs[0]   # every rank refused before it changed anything: the group is still one program
+        if len(errs) == len(fs) and (all(isinstance(e, Refused) for e in errs) or all(isinstance(e, RequestFault) and e.sids == errs[0].sids for e in errs)):
+            raise errs[0]   # every rank refused, or failed the same sequences, before it changed anything: the group is still one program
         if errs:
             self.dead = err = errs[0]
             raise err if isinstance(err, DeviceFault) else DeviceFault(f"mesh: a rank failed, the group is dead: {type(err).__name__}: {err}") from err
