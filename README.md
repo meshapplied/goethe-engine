@@ -323,6 +323,7 @@ computes for it. It is the engine's own primitives, switched on together; off, t
 - `abi/gc.h`: the C interface a pack's runtime implements
 - `goethe_engine.pack.write`: the one way to make a pack: it validates the manifest, takes exactly the blobs its buckets name, pins their sizes and frames pack 3 or 4 (sign with `pack.sign_pack`)
 - `SPEC.md`: how speculative decoding works
+- `goethe_engine.conformance`: what any backend owes the engine, run on a backend factory: `python -m goethe_engine.conformance pkg.module:factory`
 
 Tests: `pip install -e '.[test]' && python -m pytest -q` (CPU only; needs a C compiler and openssl).
 
