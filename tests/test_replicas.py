@@ -125,5 +125,5 @@ def test_registry_dp_only():
         R.open_backend("x.gcpack", [], mesh=R.Mesh((0, 1, 2, 3), {"dp": 2, "tp": 2}), platform="cuda")
     with pytest.raises(ValueError, match="open_replicas"):
         R.open_backend("x.gcpack", [], mesh=R.Mesh((0, 1), {"dp": 2}), platform="cuda")
-    with pytest.raises(NotImplementedError, match="only the dp axis"):
+    with pytest.raises(NotImplementedError, match="platform cuda runs ep tp parallel axes in lockstep, not pp"):
         R.open_replicas("x.gcpack", [], R.Mesh((0, 1), {"pp": 2}), platform="cuda")

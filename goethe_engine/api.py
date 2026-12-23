@@ -54,11 +54,11 @@ def files(weights):
 
 
 class Model:
-    """A pack (a file, or [base, overlays...]) opened on one device for its task kind. B, ctx, plen, numerics, act, kv, drafter, pool_tokens
+    """A pack (a file, or [base, overlays...]) opened on one device (or on mesh: a group of ranks in lockstep over its axes) for its task kind. B, ctx, plen, numerics, act, kv, drafter, pool_tokens
     (the KV pool in tokens; default the largest that fits), mode (an engine mode, registry.MODES): decoder handles only. config: scheduler Config fields over the defaults the backend implies (its max_len, prefix cache, max_seqs cap)."""
 
     def __init__(self, pack, weights, *, drafter=None, B=1, ctx=None, plen=None, numerics=NK.DEFAULT, act="auto", kv="auto", device=-1,
-                 sku=None, trusted=None, store=None, config=None, eos_ids=(), pool_tokens=None, mode=None, **kw):
+                 sku=None, mesh=None, trusted=None, store=None, config=None, eos_ids=(), pool_tokens=None, mode=None, **kw):
         self.type = R.pack_type(pack)
         self.kind = KIND[self.type]
         P.need(mode is None or self.type == "decoder", f"mode {mode}: a decoder model's, this is a {self.type} model")
@@ -67,7 +67,8 @@ class Model:
                       pool_tokens=pool_tokens)
         else:
             P.need(pool_tokens is None, f"this {self.type} model keeps no KV pool to size")
-        self.backend = R.open_backend(pack, files(weights), mesh=R.Mesh.single(device), sku=sku, trusted=trusted, store=store,
+        P.need(mesh is None or device == -1, "pass mesh or device, not both: the mesh names its devices")
+        self.backend = R.open_backend(pack, files(weights), mesh=mesh or R.Mesh.single(device), sku=sku, trusted=trusted, store=store,
                                       numerics=numerics, **kw)
         self._kv, self._eos_ids, self._mode = kv, eos_ids, mode
         self._configure(config)
