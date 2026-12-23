@@ -158,7 +158,7 @@ def test_a_rollout_logprob_is_the_logprob_prefill_scores(subject):
     from goethe_engine import numerics_kw as NK, rl
     if NK.ORDER.index(NK.tier(subject.m.backend)) < NK.ORDER.index("invariant"):
         pytest.skip("a tolerance bucket owes no bitwise logprobs")
-    if not subject.runner().caps["logits"]:
+    if not subject.runner().caps.logits:
         pytest.skip("this handle returns device tokens only: no host logits to score")
     m = copy.copy(subject.m)   # the handle's backend, a runner in rl mode (its logprobs are the host's, never a device's)
     m._mode = "rl"

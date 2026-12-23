@@ -140,7 +140,7 @@ def test_paged_bounded_pack_runs_many_sequences_without_block_sharing():
     from conftest import FakeTokens
 
     class Bounded(FakeTokens):
-        prefix_cache = False   # a GC_L_BOUNDED library: ring or recurrent state in the slot, no block sharing
+        caps = replace(FakeTokens.caps, prefix_cache=False)   # a GC_L_BOUNDED library: ring or recurrent state in the slot, no block sharing
 
     be = Bounded(40, 4, seqs=4) if "seqs" in Bounded.__init__.__code__.co_varnames else Bounded(40, 4)
     e = Engine(be, Config(max_model_len=60))
@@ -227,13 +227,12 @@ def test_async_chaining_with_snapshots(kind):
     from conftest import FakeBounded
 
     class AsyncSnap(FakePages if kind == "pages" else FakeBounded):
-        async_step = True
-
         def __init__(self):
             if kind == "pages":
                 super().__init__(seqs=2, spare=3, max_len=120)
             else:
                 super().__init__(num_blocks=48, bs=4, seqs=2, spare=3)
+            self.caps = replace(self.caps, async_step=True)
             self.q, self.last, self.chained = [], {}, 0
 
         @property

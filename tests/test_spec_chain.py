@@ -16,7 +16,7 @@ class AsyncSpec(FakeSpec):
     """FakeSpec with a FIFO queue of two: a step runs at step_begin on the device state (a PREV_TOKEN round takes its
     token and position from that state), step_wait pops the oldest result. Every round commits ks[i] tokens."""
 
-    async_step, device_sample, spec_prev_token, max_seqs = True, True, True, 2
+    extra, max_seqs = dict(async_step=True, device_sample=True, spec_prev_token=True), 2
 
     def __init__(self, ks=(3, 1, 4)):
         super().__init__(W)
@@ -67,7 +67,7 @@ def fake_sample(tokens, k, p, seed, step):
 
 
 class StepSpec(AsyncSpec):
-    caps = {"round_step": True}
+    extra = dict(AsyncSpec.extra, round_step=True)
 
 
 def test_a_pack_that_steps_on_the_device_chains_sampled_rounds_exactly():
@@ -196,7 +196,7 @@ def test_can_chain_table():
     work[0].greedy, work[0].sample = False, True
     assert not e._can_chain(items, work, True)                       # sampled: greedy only
     work[0].greedy, work[0].sample = True, False
-    e.backend.spec_prev_token = e._spec_chain = False
+    e._spec_chain = False
     assert not e._can_chain(items, work, True)                       # the backend does not take a device position
     e._spec_chain = True
     assert e._can_chain(items, work, True)
@@ -277,7 +277,7 @@ def test_a_batch_chains_and_sampled_or_stop_sequence_rounds_do_not():
 
 def test_a_backend_without_device_position_never_chains_spec():
     be = AsyncSpec()
-    be.spec_prev_token = False
+    be.caps = replace(be.caps, spec_prev_token=False)
     e = engine(be)
     e.add_request("a", [1, 2, 3], P(max_tokens=12))
     got, _, _ = run_all(e, be)

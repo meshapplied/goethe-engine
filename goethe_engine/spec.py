@@ -11,10 +11,11 @@ Policies: device rounds (ar:K, DFlash walk) live in the backend, which no pack r
 drafter object (propose(seqs, k) -> Trees; tests/hostdraft.py has the n-gram and tree ones). check() / compatible() decide what a
 backend's capabilities run."""
 from bisect import bisect_left
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
+from .backend import AsyncStep, Caps, Snapshots, Verify
 from .sampling import draw, host, mix, uniform
 
 SALT_ACC, SALT_RES = 1 << 40, 1 << 41  # uniform streams: acceptance coins, residual
@@ -106,14 +107,6 @@ def mss(p, kids, seed, i):
 
 # --- capabilities ---------------------------------------------------------------------------------------------------
 
-CAPS = dict(verify=None, tree=False, taps={}, recurrent=None, logits=True, round=None, drafters=None, state_restore=False, round_step=False)
-# verify: most tokens one verify item may carry (None: any); tree: ancestor-mask verify; taps: target features
-# exported per row {name: width}; recurrent: None | "chain" (rolls back along a chain) | "tree" (state per node);
-# "step" (advances every step, no rollback); logits: host logits for sampled rows; round: device policy of a backend
-# that drafts and verifies on its own; drafters: drafter kinds a pack carries (None: drafters are host objects); state_restore:
-# a pair handle restores its snapshot pages (spec_caps.state_restore), so its prefix cache is on; round_step: a chained round
-# samples at step_idx + (device position - pos) + row (spec_caps.round_step), so sampled rounds chain too
-
 # the device rounds a pack's spec policy runs (pack.POLICIES: ar, walk) -> what each needs; a host drafter states its own `needs`
 ALGOS = {
     "dflash": dict(round="walk", drafter="walk"),
@@ -122,9 +115,18 @@ ALGOS = {
 
 
 def caps_of(backend):
-    c = dict(CAPS, **getattr(backend, "caps", {}))
-    if getattr(backend, "spec_width", 0):
-        c.update(round=c["round"] or "walk", verify=backend.spec_width, logits=False)
+    """The backend's Caps (backend.Caps; none set: the defaults), a device round's verify width filled in. The one place the engine reads
+    an optional backend name; TypeError when the caps are no Caps or promise a Protocol (AsyncStep, Snapshots, Verify) it lacks."""
+    c = getattr(backend, "caps", None)
+    c = Caps() if c is None else c
+    if not isinstance(c, Caps):
+        raise TypeError(f"backend caps: a goethe_engine.backend.Caps, not {type(c).__name__}")
+    if c.spec_width:
+        c = replace(c, round=c.round or "walk", verify=c.spec_width, logits=False)
+    for on, proto, name in ((c.async_step, AsyncStep, "async_step"), (c.bounded and c.state_pages, Snapshots, "bounded with state_pages"),
+                            (c.commit, Verify, "commit")):
+        if on and not isinstance(backend, proto):
+            raise TypeError(f"backend caps {name}: the backend does not implement {proto.__name__}")
     return c
 
 
@@ -139,19 +141,19 @@ def _taps_ok(have, need):
 def check(caps, needs, spec_k=0):
     """None if a policy with needs runs on a backend with caps, else the reason it cannot."""
     if needs.get("round"):
-        return None if caps["round"] == needs["round"] else f"needs a device round ({needs['round']}), backend has " \
-                                                             f"{caps['round'] or 'none'}"
-    if caps["round"]:
-        return f"backend drafts and verifies on the device (round {caps['round']}): a host drafter would never run"
-    if caps["recurrent"] == "step":
+        return None if caps.round == needs["round"] else f"needs a device round ({needs['round']}), backend has " \
+                                                             f"{caps.round or 'none'}"
+    if caps.round:
+        return f"backend drafts and verifies on the device (round {caps.round}): a host drafter would never run"
+    if caps.recurrent == "step":
         return "backend's recurrent state advances every step and cannot roll back a rejected draft"
-    if needs.get("tree") and not caps["tree"]:
+    if needs.get("tree") and not caps.tree:
         return "needs tree verify (ancestor mask), backend verifies chains only"
-    if needs.get("tree") and caps["recurrent"] == "chain":
+    if needs.get("tree") and caps.recurrent == "chain":
         return "needs tree verify, backend's recurrent state commits along a chain only"
-    if caps["verify"] is not None and spec_k + 1 > caps["verify"]:
-        return f"spec_k {spec_k} + anchor exceeds the backend's verify width {caps['verify']}"
-    return _taps_ok(caps["taps"], tuple(needs.get("taps", ())))
+    if caps.verify is not None and spec_k + 1 > caps.verify:
+        return f"spec_k {spec_k} + anchor exceeds the backend's verify width {caps.verify}"
+    return _taps_ok(caps.taps, tuple(needs.get("taps", ())))
 
 
 def compatible(caps, spec_k=1):
@@ -159,8 +161,8 @@ def compatible(caps, spec_k=1):
     out = {}
     for a, nd in ALGOS.items():
         r = check(caps, nd, spec_k if not nd.get("round") else 0)
-        if r is None and caps["drafters"] is not None and nd["drafter"] and nd["drafter"] not in caps["drafters"]:
-            r = f"pack carries no {nd['drafter']} drafter (has {sorted(caps['drafters']) or 'none'})"
+        if r is None and caps.drafters is not None and nd["drafter"] and nd["drafter"] not in caps.drafters:
+            r = f"pack carries no {nd['drafter']} drafter (has {sorted(caps.drafters) or 'none'})"
         out[a] = r
     return out
 

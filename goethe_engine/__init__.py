@@ -1,5 +1,5 @@
 __version__ = "0.4.0"
-_LAZY = {"Backend": "backend", "KVGeometry": "backend", "Work": "backend", "Engine": "engine",
+_LAZY = {"Backend": "backend", "Caps": "backend", "KVGeometry": "backend", "Work": "backend", "Engine": "engine",
          "RequestOutput": "engine", "SamplingParams": "sampling", "Config": "scheduler"}
 
 

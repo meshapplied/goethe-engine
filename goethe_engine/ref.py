@@ -6,7 +6,7 @@ import math
 
 import torch
 
-from .backend import KVGeometry
+from .backend import Caps, KVGeometry
 from .errors import Refused
 from .spec import depths, path
 
@@ -88,9 +88,9 @@ class RefModel:
 class TorchBackend:
     def __init__(self, model, num_blocks=64, block_size=4, kv="f16", max_seqs=64, taps=()):
         self.m, self.vocab_size, self.max_seqs, self.taps = model, model.V, max_seqs, tuple(taps)
-        self.geometry = KVGeometry(block_size, num_blocks, model.L, model.KVH, model.dh, kv)
+        self.geometry = KVGeometry(block_size, num_blocks, kv)
         self.kc, self.vc = model.cache(num_blocks * block_size, kv)
-        self.caps = dict(tree=True, taps={t: model.d for t in taps}, recurrent="tree" if model.rec else None)
+        self.caps = Caps(tree=True, taps={t: model.d for t in taps}, recurrent="tree" if model.rec else None, commit=True, update_weights=True)
         self.state, self.nodes, self.blk = {}, {}, {}  # committed state; state after each token of the step; table
 
     @property

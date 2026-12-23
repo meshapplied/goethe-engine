@@ -16,9 +16,11 @@ import ctypes.util
 import hashlib
 import re
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 
 from .errors import DeviceFault
 from .pack import MESH_AXES
+from .spec import caps_of
 
 
 class MeshDivergence(DeviceFault):
@@ -67,7 +69,7 @@ class MeshBackend:
         # one single-thread pool per rank: a handle is driven from one thread only (GcBackend.bind_thread)
         self.pools = [ThreadPoolExecutor(1, thread_name_prefix=f"rank-{i}", initializer=getattr(r, "bind_thread", None))
                       for i, r in enumerate(self.ranks)]
-        self.async_step = False   # step_begin / step_wait are not fanned out: the engine takes the synchronous step
+        self.caps = replace(caps_of(r0), async_step=False)   # step_begin / step_wait are not fanned out: the engine takes the synchronous step
         for name in ("commit", "save_state", "restore_state"):   # optional Backend methods, present when the ranks have them
             if hasattr(r0, name):
                 setattr(self, name, lambda *a, _n=name: self._all(_n, *a)[0])

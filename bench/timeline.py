@@ -17,7 +17,7 @@ import time
 import numpy as np
 
 from goethe_engine import Config, Engine, SamplingParams
-from goethe_engine.backend import KVGeometry
+from goethe_engine.backend import Caps, KVGeometry
 
 ns = time.perf_counter_ns
 PHASES = ("lib", "marshal", "sched", "post", "gap")
@@ -26,12 +26,10 @@ PHASES = ("lib", "marshal", "sched", "post", "gap")
 class Nop:
     """A CPU backend that returns zero logits (or, sampling on the device, token 1 per wanted row) after device_us of sleep (a stand-in
     device): the engine's own cost, alone."""
-    caps = {}
-    prefill_invariant = True   # no rows to disturb: the timeline keeps mixed steps
-
     def __init__(self, ctx, vocab=1024, bs=16, seqs=8, device_us=0, device_sample=False):
-        self.geometry, self.vocab_size, self.max_len, self.max_seqs = KVGeometry(bs, seqs * (ctx // bs + 2), 1, 1, 1), vocab, ctx, seqs
+        self.geometry, self.vocab_size, self.max_seqs = KVGeometry(bs, seqs * (ctx // bs + 2)), vocab, seqs
         self.device_us, self.device_sample = device_us, device_sample
+        self.caps = Caps(max_len=ctx, device_sample=device_sample, prefill_invariant=True)   # no rows to disturb: the timeline keeps mixed steps
 
     def step(self, work):
         if self.device_us:
@@ -116,7 +114,7 @@ def engine(args):
     if args.nop:
         be = Nop(args.prompt + args.tokens + 64, vocab=args.vocab, seqs=args.batch, device_us=args.device_us,
                  device_sample=args.device_sample)
-        return Engine(be, Config(max_model_len=be.max_len, max_num_seqs=args.batch), **mode), be.vocab_size
+        return Engine(be, Config(max_model_len=be.caps.max_len, max_num_seqs=args.batch), **mode), be.vocab_size
     if args.ref:
         from goethe_engine.ref import RefModel, TorchBackend
         ctx = args.prompt + args.tokens + 64

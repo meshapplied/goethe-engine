@@ -5,13 +5,11 @@ from dataclasses import replace
 import torch
 
 from conftest import FakeBackend, V
+from goethe_engine.backend import Caps
 from rtrules import refuse
 
 
 class PairFake(FakeBackend):
-    host_rows = device_argmax = device_bitmask = paged = True
-    device_sample = bounded = False
-    max_len, state_pages, caps = 1000, 0, {}
 
     @property
     def bucket(self):   # a pack that declares structured (io.params), as brazer's builder will for a pair
@@ -20,7 +18,8 @@ class PairFake(FakeBackend):
 
     def __init__(self, blocks=64, bs=4, vocab=V, width=3, lanes=4, bitmask=True):
         super().__init__(blocks, bs, vocab)
-        self.spec_width, self.max_seqs, self.device_bitmask, self.n, self.rounds, self.host_steps = width, lanes, bitmask, 0, 0, 0
+        self.spec_width, self.max_seqs, self.n, self.rounds, self.host_steps = width, lanes, 0, 0, 0
+        self.caps = Caps(spec_width=width, host_rows=True, device_bitmask=bitmask, max_len=1000, prefill_invariant=True)
 
     def _pick(self, lg, mask):
         if mask is not None:

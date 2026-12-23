@@ -1,4 +1,5 @@
 """RL rollout mode: one mode over the engine's own primitives (tier gate, logprobs, scoring, weight update, consistency check)."""
+from dataclasses import replace
 from types import SimpleNamespace as N
 
 from goethe_engine import numerics_kw as NK
@@ -55,10 +56,9 @@ from goethe_engine.errors import InvalidParameter, Refused, UnsupportedParameter
 
 class Tier(TorchBackend):
     """The reference backend as a pack of the given determinism, with a device that would log-softmax in float32."""
-    device_params = ("logprobs", "min_p")
-
     def __init__(self, *a, det="batch_invariant", **k):
         super().__init__(*a, **k)
+        self.caps = replace(self.caps, device_params=frozenset(("logprobs", "min_p")))
         self.stage, self.bucket_ = N(), dict(determinism=det)
 
     @property
@@ -175,23 +175,17 @@ def test_a_weight_update_needs_the_mode_and_a_backend_that_has_one():
     with pytest.raises(Refused, match="policy"):
         ref_engine().update_weights(weights(1))
     class NoUpdate(TorchBackend):
-        update_weights = None
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.caps = replace(self.caps, update_weights=False)
     with pytest.raises(Refused, match="in place"):
         ref_engine(NoUpdate, mode="rl").update_weights(weights(1))
 
 
 def test_gc_c_refuses_a_weight_update_typed_until_the_runtime_ships_gc_update_weights():
+    """No runtime exports gc.h's proposed gc_update_weights yet: a gc-c handle's caps never claim an update, so the engine refuses it typed."""
     from goethe_engine.gc_c import GcBackend
-    class NoOpen(GcBackend):
-        __del__ = lambda self: None   # no handle was opened
-
-    be = NoOpen.__new__(NoOpen)
-    with pytest.raises(Refused, match="gc_update_weights"):
-        be.update_weights
-    e = ref_engine(mode="rl")
-    e.backend = be
-    with pytest.raises(Refused, match="gc_update_weights"):
-        e.update_weights({})
+    assert not hasattr(GcBackend, "update_weights")
 
 
 from goethe_engine import cli, rl

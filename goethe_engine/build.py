@@ -594,7 +594,7 @@ def _check(model, drafter, n, draws, cells, old=None, only=None, save=None, carr
         if not cells or not mo.runner.cfg.prefix_cache:   # step, against the same prompts on a fresh runner without the cache, TTFT_REPS each
             return
         v, g, c = mo.backend.vocab_size - 2, mo.backend.geometry, iter(range(1 << 30))
-        k = max(2, min(256, mo.backend.max_len // 2, (g.num_blocks // lanes - 1) * g.block_size))
+        k = max(2, min(256, mo.backend.caps.max_len // 2, (g.num_blocks // lanes - 1) * g.block_size))
         shared = [1 + (i * 131 + 7) % v for i in range(k)]
         tails = lambda: [shared + (lambda i: [1 + i % v, 1 + i // v % v])(next(c)) for _ in range(lanes)]
         try:
@@ -715,7 +715,7 @@ def _check(model, drafter, n, draws, cells, old=None, only=None, save=None, carr
         if old and save:
             save(merged())
     def prompt(mo, k):   # k varied ids inside the vocabulary and the handle's room for n more tokens
-        return [1 + (i * 131 + 7) % (mo.backend.vocab_size - 2) for i in range(min(k, (mo.backend.max_len - 2 * n) // 2))]
+        return [1 + (i * 131 + 7) % (mo.backend.vocab_size - 2) for i in range(min(k, (mo.backend.caps.max_len - 2 * n) // 2))]
     def chunk_prompt(mo):   # 600 tokens, or past the longest ring so its split at rows + 1 wraps. O(buckets x groups)
         return prompt(mo, max([600] + [g["rows"] + 2 for b in mo.backend.m["buckets"] for g in P.state_groups(b) if g["addressing"] == "ring"]))
     def turn(mo):   # turn 1 runs on past its snapshot, another conversation runs on the slot, then turn 2 (turn 1 + 16 tokens) restores turn 1
@@ -855,7 +855,7 @@ def _check(model, drafter, n, draws, cells, old=None, only=None, save=None, carr
                     if numerics == "invariant":
                         hit(mo, b["id"], P.lanes(b))
                     # exact only where prefill is chunk invariant
-                    restored = turn(mo) if numerics == "invariant" and mo.backend.caps["state_restore"] else None
+                    restored = turn(mo) if numerics == "invariant" and mo.backend.caps.state_restore else None
                 if restored:
                     cold(b["id"], drafter, 1, restored, pair, sn)
             except P.PackError:

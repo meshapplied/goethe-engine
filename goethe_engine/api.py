@@ -80,14 +80,14 @@ class Model:
             from .scheduler import Config
             be, c = self.backend, dict(config or {})
             c["max_num_seqs"] = min(c.get("max_num_seqs") or be.max_seqs, be.max_seqs)
-            lim = getattr(be, "max_len", None)
+            from .spec import caps_of
+            lim = caps_of(be).max_len
             if lim and (c.get("max_model_len") or 0) > lim:   # e.g. a stream bucket keeps room for its own rows: the handle's limit, said once
                 print(f"goethe-engine: max_model_len {c['max_model_len']} is above this handle's {lim}; using {lim}",
                       file=sys.stderr, flush=True)
                 c["max_model_len"] = lim
             kv_dtype = be.geometry.dtype if kv == "auto" else kv
-            self.cfg = replace(Config(max_model_len=getattr(be, "max_len", None) or 4096,
-                                      prefix_cache=getattr(be, "prefix_cache", None), kv_dtype=kv_dtype),
+            self.cfg = replace(Config(max_model_len=lim or 4096, prefix_cache=caps_of(be).prefix_cache, kv_dtype=kv_dtype),
                                **{k: v for k, v in c.items() if v is not None})
         self.runner = R.runner(self.backend, self.cfg, **({"eos_ids": self._eos_ids, **({"mode": self._mode} if self._mode else {})} if self.type == "decoder" else {}))
 

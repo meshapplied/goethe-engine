@@ -316,17 +316,17 @@ def test_capabilities_decide_and_refuse_with_reasons():
     assert set(ALGOS) == {"dflash", "ar-device"} and "device round" in ok["dflash"] and "device round" in ok["ar-device"]
     ar, tree = dict(tree=False, taps=()), dict(tree=True, taps=("result_norm",))   # a host chain drafter's needs, a host tree drafter's
     assert check(full, ar, 6) is None and check(full, tree, 6) is None
-    assert "roll back" in check(dict(full, recurrent="step"), ar, 6)
-    chain = dict(full, tree=False, taps={})
+    assert "roll back" in check(replace(full, recurrent="step"), ar, 6)
+    chain = replace(full, tree=False, taps={})
     assert check(chain, ar, 6) is None and "tree verify" in check(chain, tree, 6)
-    assert "along a chain only" in check(dict(full, recurrent="chain"), tree, 6)
-    assert "verify width 4" in check(dict(full, verify=4), ar, 6)
-    assert "layer taps" in check(dict(full, taps={"result_norm": 32}), dict(taps=("layers", 3)))
-    walk = dict(full, round="walk")
-    assert compatible(walk)["dflash"] is None and "no walk drafter" in compatible(dict(walk, drafters=["ar"]))["dflash"]
+    assert "along a chain only" in check(replace(full, recurrent="chain"), tree, 6)
+    assert "verify width 4" in check(replace(full, verify=4), ar, 6)
+    assert "layer taps" in check(replace(full, taps={"result_norm": 32}), dict(taps=("layers", 3)))
+    walk = replace(full, round="walk")
+    assert compatible(walk)["dflash"] is None and "no walk drafter" in compatible(replace(walk, drafters=["ar"]))["dflash"]
     with pytest.raises(ValueError, match="tree verify"):
         be = TorchBackend(m, 8, 2)
-        be.caps = dict(be.caps, tree=False)
+        be.caps = replace(be.caps, tree=False)
         Engine(be, Config(spec_k=4), drafter=TreeDrafter(DraftLM(m), "dynamic"))
     with pytest.raises(ValueError, match="taps"):
         Engine(TorchBackend(m, 8, 2), Config(spec_k=4), drafter=TreeDrafter(EagleHead(m), "chain"))

@@ -182,14 +182,14 @@ def test_seeded_sampling_logits_path_is_batch_independent(make):
 
 def test_tree_verify_equals_chain_and_commit(make):
     be = make()
-    if not be.caps["tree"]:
+    if not be.caps.tree:
         pytest.skip("pack does not advertise tree verify")
     hi = max(8, min(be.vocab_size - 1, 900))
     pre, a, b, c = [3, 9, 4, 1], 7 % hi, 11 % hi, 13 % hi
     blocks = list(range(0, 8))
 
     def step(sid, pos, toks, par, want):
-        w = Work(sid, toks, pos, blocks, want, False, False, par, False)
+        w = Work(sid, toks, pos, blocks, want, parents=par)
         return be.step([w])
 
     step(1, 0, pre, None, 0)

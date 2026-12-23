@@ -29,6 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from . import numerics_kw as NK, pack as P_, registry
 from .errors import DeviceFault, EngineError, InvalidParameter, Refused
 from .replicas import ReplicaSet
+from .spec import caps_of
 from .tokenizer import ByteTokenizer, HFTokenizer, Turn, calls, kinds
 
 MAX_BODY = 8 << 20
@@ -1330,7 +1331,7 @@ def build(args):
         ctx = mo.cfg.max_model_len if mo.cfg else args.context_length or mo.backend.max_len   # clamped to the handle's limit
         return mo.runner, tok, ctx
     seqs = min(args.max_running_requests or be.max_seqs, be.max_seqs)
-    eng = registry.runner(be, Config(max_num_seqs=seqs, max_model_len=ctx, kv_dtype="f16" if args.kv == "auto" else args.kv, prefix_cache=getattr(be, "prefix_cache", True),
+    eng = registry.runner(be, Config(max_num_seqs=seqs, max_model_len=ctx, kv_dtype="f16" if args.kv == "auto" else args.kv, prefix_cache=caps_of(be).prefix_cache,
                                      long_prefill_token_threshold=args.long_prefill_token_threshold,
                                      **({"max_num_batched_tokens": args.max_num_batched_tokens} if args.max_num_batched_tokens is not None else {})),
                  eos_ids=tok.eos_ids, **({"mode": mode} if mode else {}))
