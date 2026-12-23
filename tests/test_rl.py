@@ -319,7 +319,7 @@ def test_http_without_the_mode_has_no_weight_route_and_no_unasked_logprobs():
 def test_rl_mode_with_a_host_drafter_keeps_every_logprob_and_exact_acceptance():
     """Speculation in rl mode: drafts verified by tree rows, accepted exactly; the check passes bit for bit and the drafter did work."""
     from goethe_engine.ref import DraftLM
-    from hostdraft import TreeDrafter
+    from goethe_engine.drafters import TreeDrafter
     m = RefModel()
     e = Engine(TorchBackend(m, 64, 4), Config(max_model_len=64, spec_k=4, prefix_cache=False), drafter=TreeDrafter(DraftLM(m), "chain"), mode="rl")
     r = rl.check(e, tokens=8)

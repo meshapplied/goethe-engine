@@ -14,7 +14,7 @@ from goethe_engine import Config, Engine, SamplingParams as P
 from goethe_engine import engine as E
 from goethe_engine.ref import DraftLM, EagleHead, MedusaHeads, RefModel, TorchBackend
 from goethe_engine.sampling import dist, sample
-from hostdraft import NgramDrafter, TreeDrafter
+from goethe_engine.drafters import NgramDrafter, TreeDrafter
 from goethe_engine.spec import ALGOS, Tree, caps_of, check, compatible, depths, mss, path
 
 MEDUSA = [(0,), (1,), (0, 0), (0, 1), (1, 0), (0, 0, 0), (2,), (0, 0, 1)]

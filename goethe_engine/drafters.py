@@ -1,8 +1,9 @@
-"""Host drafters, test-only: no served path builds one (a pack's rounds run on the device, its runtime verifies chains).
-NgramDrafter (prompt lookup) and TreeDrafter over any next-token model: chain (ar:K, MTP), static rank paths (Medusa, EAGLE-1), dynamic
-expand + rerank (EAGLE-2 / 3), sampled children (SpecInfer)."""
-from goethe_engine.sampling import draw, mix, uniform
-from goethe_engine.spec import Tree
+"""The reference host drafters, the core's entries of registry.DRAFTERS (a plugin adds its own through the goethe_engine.drafters entry
+point group). No served path builds one (a pack's rounds run on the device, its runtime verifies chains); Engine(drafter=) takes any
+spec.Drafter. NgramDrafter (prompt lookup) and TreeDrafter over any next-token model: chain (ar:K, MTP), static rank paths (Medusa,
+EAGLE-1), dynamic expand + rerank (EAGLE-2 / 3), sampled children (SpecInfer)."""
+from .sampling import draw, mix, uniform
+from .spec import Tree
 
 SALT_DRAFT = 1 << 42  # uniform stream of a drafter
 

@@ -8,10 +8,11 @@ accept    per path from the anchor (engine.py): exact (the target's seeded sampl
 commit    the accepted path's rows to positions base .. base + len - 1, recurrent state after its last node (Backend.commit)
 
 Policies: device rounds (ar:K, DFlash walk) live in the backend, which no pack runtime verifies a tree for. An Engine also takes a host
-drafter object (propose(seqs, k) -> Trees; tests/hostdraft.py has the n-gram and tree ones). check() / compatible() decide what a
+drafter (Drafter below; registry.DRAFTERS names them, drafters.py has the n-gram and tree ones). check() / compatible() decide what a
 backend's capabilities run."""
 from bisect import bisect_left
 from dataclasses import dataclass, replace
+from typing import Protocol
 
 import numpy as np
 
@@ -63,6 +64,20 @@ class Tree:
     def ok(self, vocab):
         return (len(self.parents) == len(self.tokens) and all(0 <= p <= i for i, p in enumerate(self.parents))
                 and all(0 <= t < vocab for t in self.tokens) and (self.q is None or len(self.q) == len(self.tokens)))
+
+
+class Drafter(Protocol):
+    """A host drafter (Engine(drafter=)): needs is what it asks of the backend (check: tree, taps, round); feed and release are optional."""
+    needs: dict
+
+    def propose(self, seqs: list, k: int) -> list:
+        """One proposal per sequence: a Tree, or a list of tokens (a chain), of at most k drafted tokens after seqs[i].tokens."""
+
+    def feed(self, seq, pos: int, rows) -> None:
+        """Optional: the target's tap rows (needs taps) of the sequence's committed rows from pos."""
+
+    def release(self, sid: int) -> None:
+        """Optional: the sequence left the batch."""
 
 
 def as_tree(x):
