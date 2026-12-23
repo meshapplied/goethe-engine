@@ -13,258 +13,14 @@ import threading
 
 import numpy as np
 
-from . import index as I, numerics_kw as NK, pack as P, sign
-from .backend import Caps, KVGeometry, Work as W
-from .errors import DeviceFault
+from ...pack import branch as PB, fit as PF, manifest as PM, select as PS, verify as PV
+from ...pack import index as I, sign
+from ...core import numerics as NK
+from ...core.backend import Caps, KVGeometry, Work as W
+from ...core.errors import DeviceFault, OutOfMemory
 from .pack_backend import caps_of_bucket, numerics_of
-from .spec import cell_rate, rounds_off
-
-ABI_MAJOR, ABI_MINOR = 1, 0   # 1.1 adds state_pages, 1.2 embed/seq2seq, 1.3 device sample/bitmask/async/flat, 1.4 per-item accept, 1.5 edits,
-# 1.6 image rows and rope positions, 1.7 GC_KV_FP4_E4M3_B16, 1.8 the mesh blob of gc_open_params (a mesh rank), 1.9 a mesh open slices weights
-OK, E_DEVICE, E_CAPACITY = 0, -4, -7
-OPEN_SPEC, OPEN_NO_CHECK = 1, 2
-L_PAGED, L_DEVICE_ARGMAX, L_SPEC, L_BOUNDED = 1, 2, 4, 8
-L_DEVICE_SAMPLE, L_DEVICE_BITMASK, L_ASYNC, L_FLAT = 1 << 6, 1 << 7, 1 << 8, 1 << 9
-W_GREEDY, W_SPEC, W_FEATS, W_SAMPLE, W_BITMASK, W_PREV_TOKEN, W_REJECT, W_EDITS, W_LOGPROBS = 1, 2, 4, 8, 16, 32, 64, 128, 256
-W_ROWS, W_POSITIONS, L_MEDIA_IMAGE = 1 << 9, 1 << 10, 1 << 14
-DEVICE_PARAMS = ((1 << 10, ("min_p",)), (1 << 11, ("repetition_penalty", "presence_penalty", "frequency_penalty")), (1 << 12, ("logit_bias",)),
-                 (1 << 13, ("logprobs",)))   # 1.5 layout bit -> the sampling parameters a token row applies on the device
-LOGPROBS_MAX = 20
-S_HOST_LOGITS, S_FLAT = 1, 4
-KV_DTYPE = {0: "f16", 1: "fp8", 2: "fp4_e4m3_b16"}
-
-
-def declared(lo, loaded, paged, host=0, minor=0, abi_minor=None):
-    """The runtime's layout agrees with what its open buckets declare, else refused: the targets' spec_caps.paged_kv and the K + V rows
-    of their state (kv_groups, or state_groups' attn rows: the attention layer count, the heads and head dim), and host bytes within
-    the host the open buckets declare (with host > 0, the library must speak gc.h 1.6+ and cover gc_layout.host_bytes). Before minor 6
-    a KV dtype this engine knows (never read as another) and one row's element size; from minor 6 the rows' formats are the pack's and
-    gc.h's dtype is not read: the paged device rows of every open bucket (drafters too, pack.pool_price) cover kv_bytes; from minor 7 a
-    bucket's kv label is the dtype the runtime reports. O(rows)."""
-    bs = [b for b in loaded if b["role"] == "target"]
-    six = any("state_groups" in b for b in bs)
-    P.need(six or lo.kv_dtype in KV_DTYPE, f"the runtime's KV dtype {lo.kv_dtype} is not one this engine knows {KV_DTYPE} (refused)")
-    if host:
-        P.need((abi_minor is None or abi_minor >= 6) and lo.size >= _HOST_END,
-               f"its buckets declare {host} host bytes, its runtime (gc.h 1.{abi_minor if abi_minor is not None else '?'}, "
-               f"layout {lo.size} B) cannot report host_bytes (needs gc.h 1.6+, refused)")
-    P.need(lo.host_bytes <= host, f"the runtime holds {lo.host_bytes} host bytes, its buckets declare {host} (refused)")
-    for b in bs:
-        sc = b.get("spec_caps") or {}
-        P.need(sc.get("paged_kv", paged) == paged, f"bucket {b['id']} declares paged_kv {sc.get('paged_kv')}; its runtime's KV is "
-               f"{'' if paged else 'not '}paged (refused)")
-        P.need(minor < 7 or b.get("kv") not in P.KV_AXIS or KV_DTYPE.get(lo.kv_dtype) == b["kv"],
-               f"bucket {b['id']} declares kv {b.get('kv')}; its runtime reports KV dtype {KV_DTYPE.get(lo.kv_dtype, lo.kv_dtype)} (refused)")
-        if "kv_groups" not in b and "state_groups" not in b:
-            continue
-        gs = [g for g in P.state_groups(b) if g.get("attn")]
-        n = sum(len(g["layers"]) for g in gs)
-        P.need(n == lo.layers, f"bucket {b['id']}: kv_groups name {n} attention layers, its runtime has {lo.layers} (refused)")
-        if "state_groups" in b:
-            heads = {(g["attn"]["kv_heads"], g["attn"]["head_dim"]) for g in gs}
-            P.need(not gs or (lo.kv_heads, lo.head_dim) in heads, f"bucket {b['id']}: its attn rows' (kv_heads, head_dim) {sorted(heads)} "
-                   f"do not include its runtime's {(lo.kv_heads, lo.head_dim)} (refused)")
-            continue
-        size = lambda f: P.KV_BYTES.get(f, f)   # a format this engine does not size compares by name
-        got = (lo.kv_heads, lo.head_dim, size(KV_DTYPE[lo.kv_dtype]))
-        want = [(g["attn"]["kv_heads"], g["attn"]["head_dim"], size(g["format"])) for g in gs]
-        P.need(len(gs) != 1 or want[0] == got, f"bucket {b['id']}: its kv group (kv_heads, head_dim, element bytes) {want[0]} is not "
-               f"its runtime's {got} (refused)")
-    if six:
-        per, tok = P.pool_price(loaded)[0], lo.num_blocks * lo.block_size
-        P.need(lo.kv_bytes <= per * tok, f"the runtime's KV pool is {lo.kv_bytes} bytes, its buckets' paged device rows price its {tok} "
-               f"tokens at {per * tok} (refused)")
-
-
-P_ = C.POINTER
-_P_I32, _P_U32, _P_U64, _P_F32 = P_(C.c_int32), P_(C.c_uint32), P_(C.c_uint64), P_(C.c_float)
-_I32 = "i" if array.array("i").itemsize == 4 else "l"
-_U32 = "I" if array.array("I").itemsize == 4 else "L"
-
-
-class OpenParams(C.Structure):
-    _fields_ = [("size", C.c_uint32), ("flags", C.c_uint32), ("pack_dir", C.c_char_p), ("weights", P_(C.c_char_p)),
-                ("n_weights", C.c_uint32), ("device", C.c_int32), ("buckets", P_(C.c_char_p)),
-                ("n_buckets", C.c_uint32), ("pool_blocks", C.c_uint32), ("spec_policy", C.c_char_p),
-                ("scratch_dir", C.c_char_p), ("state_pages", C.c_uint32),
-                ("mesh", C.c_void_p), ("mesh_len", C.c_uint32)]
-
-
-OPEN_PARAMS_17 = OpenParams.mesh.offset   # a non-mesh open passes this size: the library sees the 1.7 struct, as before
-
-
-class Layout(C.Structure):
-    _fields_ = [("size", C.c_uint32)] + [(k, C.c_uint32) for k in (
-        "flags", "vocab", "max_cols", "max_seqs", "max_ctx", "block_size", "num_blocks", "layers", "kv_heads",
-        "head_dim", "kv_dtype", "spec_width", "feat_width")] + [(k, C.c_uint64) for k in (
-        "kv_bytes", "state_bytes", "device_bytes")] + [
-        ("state_pages", C.c_uint32), ("pad1", C.c_uint32),
-        ("embd_dim", C.c_uint32), ("embd_pool", C.c_uint32), ("enc_frames", C.c_uint32), ("enc_feat", C.c_uint32),
-        ("n_graph_buckets", C.c_uint32), ("graph_buckets", C.c_uint32 * 16), ("pad2", C.c_uint32),
-        ("pos_dims", C.c_uint32), ("rows_dim", C.c_uint32), ("deepstack", C.c_uint32), ("pad3", C.c_uint32), ("host_bytes", C.c_uint64)]
-
-
-_HOST_END = Layout.host_bytes.offset + Layout.host_bytes.size
-
-
-class Work(C.Structure):
-    _fields_ = [("size", C.c_uint32), ("flags", C.c_uint32), ("sid", C.c_uint64), ("pos", C.c_uint32),
-                ("n_tokens", C.c_uint32), ("tokens", _P_I32), ("parents", _P_I32),
-                ("blocks", _P_U32), ("n_blocks", C.c_uint32), ("want", C.c_uint32),
-                ("temperature", C.c_float), ("top_p", C.c_float), ("top_k", C.c_uint32),
-                ("bitmask_words", C.c_uint32), ("seed", C.c_uint64), ("step_idx", C.c_uint64),
-                ("bitmask", _P_U32), ("min_p", C.c_float), ("repetition_penalty", C.c_float), ("presence_penalty", C.c_float),
-                ("frequency_penalty", C.c_float), ("n_counts", C.c_uint32), ("n_bias", C.c_uint32), ("count_tokens", _P_I32),
-                ("counts", _P_U32), ("bias_tokens", _P_I32), ("bias", _P_F32), ("logprobs", C.c_uint32), ("pad3", C.c_uint32),
-                ("n_rows", C.c_uint32), ("rope_delta", C.c_int32), ("row_at", _P_U32), ("rows", C.c_void_p), ("positions", _P_I32)]
-
-
-class BatchFlat(C.Structure):
-    _fields_ = [("size", C.c_uint32), ("n_seqs", C.c_uint32), ("total_tokens", C.c_uint32),
-                ("total_blocks", C.c_uint32), ("bitmask_words", C.c_uint32), ("pad0", C.c_uint32),
-                ("sids", _P_U64), ("flags", _P_U32), ("pos", _P_U32), ("want", _P_U32),
-                ("tok_offsets", _P_U32), ("tokens", _P_I32), ("parents", _P_I32),
-                ("blk_offsets", _P_U32), ("blocks", _P_U32),
-                ("temperature", _P_F32), ("top_p", _P_F32), ("top_k", _P_U32),
-                ("seed", _P_U64), ("step_idx", _P_U64), ("bitmasks", _P_U32)]
-
-
-class StepIn(C.Structure):
-    _fields_ = [("size", C.c_uint32), ("flags", C.c_uint32), ("work", P_(P_(Work))), ("n_work", C.c_uint32),
-                ("pad", C.c_uint32), ("pad_cols", C.c_uint32), ("pad1", C.c_uint32), ("flat", P_(BatchFlat))]
-
-
-class StepOut(C.Structure):
-    _fields_ = [("size", C.c_uint32), ("n_rows", C.c_uint32), ("tokens", _P_I32), ("tokens_cap", C.c_uint32),
-                ("pad0", C.c_uint32), ("counts", _P_U32), ("logits", C.c_void_p), ("logits_cap", C.c_uint64),
-                ("logits_dev", C.c_uint64), ("feats", C.c_void_p), ("feats_cap", C.c_uint64), ("logprobs", C.c_void_p),
-                ("logprob_tokens", C.c_void_p), ("logprobs_cap", C.c_uint64)]
-
-
-class MediaIn(C.Structure):
-    _fields_ = [("size", C.c_uint32), ("n_items", C.c_uint32), ("patch_dim", C.c_uint32), ("pad", C.c_uint32), ("grid", _P_U32),
-                ("patches", _P_F32)]
-
-
-class MediaOut(C.Structure):
-    _fields_ = [("size", C.c_uint32), ("n_rows", C.c_uint32), ("rows", C.c_void_p), ("rows_cap", C.c_uint64)]
-
-
-_P_WORK = P_(Work)
-_WORK_SZ, _FLAT_SZ, _STEP_IN_SZ, _STEP_OUT_SZ = C.sizeof(Work), C.sizeof(BatchFlat), C.sizeof(StepIn), C.sizeof(StepOut)
-
-
-class _StepBuf:
-    """Reusable ctypes/CSR input + output staging slot (2 slots enable ABI 1.3 async overlap)."""
-
-    def __init__(self):
-        self.ws_cap = self.cnt_cap = self.tok_cap = self.f_seq_cap = self.f_tok_cap = self.f_blk_cap = 0
-        self.ws = self.pw = self.counts = self.tok_out = None
-        self.wi, self.tok_in, self.par_in, self.has_par, self.bm_keep = [], [], [], [], []
-        self.flat = BatchFlat(size=_FLAT_SZ)
-        self.sin = StepIn(size=_STEP_IN_SZ)
-        self.out = StepOut(size=_STEP_OUT_SZ)
-        self.sin_ref, self.out_ref, self.flat_ref = C.byref(self.sin), C.byref(self.out), C.pointer(self.flat)
-        self.f_sids = self.f_flags = self.f_pos = self.f_want = None
-        self.f_tok_off = self.f_blk_off = self.f_tokens = self.f_parents = self.f_blocks = None
-        self.f_temp = self.f_top_p = self.f_top_k = self.f_seed = self.f_step_idx = None
-        self.bm_buf = self.lg = self.ft = None
-        self.blk_key = None
-        self.one_sid = self.one_bv = -1
-        self.one_ar = self.one_blks = None
-        self.in_flight = False
-        self.meta = None
-        self.lp_rows = []
-
-    def grow_counts(self, n):
-        cap = max(n, self.cnt_cap * 2, 8)
-        self.counts = (C.c_uint32 * cap)()
-        self.out.counts = self.counts
-        self.cnt_cap = cap
-
-    def grow_ws(self, n):
-        cap = max(n, self.ws_cap * 2, 8)
-        ws = (Work * cap)()
-        pw = (_P_WORK * cap)()
-        wi, tok_in, par_in = [], [], []
-        for i in range(cap):
-            w = ws[i]
-            w.size = _WORK_SZ
-            tb = (C.c_int32 * 4)()
-            w.tokens = tb
-            wi.append(w)
-            tok_in.append(tb)
-            par_in.append(None)
-            pw[i] = C.pointer(w)
-        self.ws, self.pw, self.ws_cap = ws, pw, cap
-        self.wi, self.tok_in, self.par_in, self.has_par = wi, tok_in, par_in, [False] * cap
-        self.sin.work = pw
-        if cap > self.cnt_cap:
-            self.grow_counts(cap)
-
-    def grow_flat_seqs(self, n):
-        cap = max(n, self.f_seq_cap * 2, 8)
-        self.f_seq_cap = cap
-        self.f_sids = (C.c_uint64 * cap)()
-        self.f_flags = (C.c_uint32 * cap)()
-        self.f_pos = (C.c_uint32 * cap)()
-        self.f_want = (C.c_uint32 * cap)()
-        self.f_tok_off = (C.c_uint32 * (cap + 1))()
-        self.f_blk_off = (C.c_uint32 * (cap + 1))()
-        self.f_temp = (C.c_float * cap)()
-        self.f_top_p = (C.c_float * cap)()
-        self.f_top_k = (C.c_uint32 * cap)()
-        self.f_seed = (C.c_uint64 * cap)()
-        self.f_step_idx = (C.c_uint64 * cap)()
-        fl = self.flat
-        fl.sids, fl.flags, fl.pos, fl.want = self.f_sids, self.f_flags, self.f_pos, self.f_want
-        fl.tok_offsets, fl.blk_offsets = self.f_tok_off, self.f_blk_off
-        if cap > self.cnt_cap:
-            self.grow_counts(cap)
-        self.blk_key = None
-
-    def grow_flat_toks(self, nt):
-        cap = max(nt, self.f_tok_cap * 2, 16)
-        self.f_tok_cap = cap
-        self.f_tokens = (C.c_int32 * cap)()
-        self.f_parents = (C.c_int32 * cap)()
-        self.flat.tokens = self.f_tokens
-
-    def grow_flat_blks(self, nb):
-        cap = max(nb, self.f_blk_cap * 2, 64)
-        self.f_blk_cap = cap
-        self.f_blocks = (C.c_uint32 * cap)()
-        self.flat.blocks = self.f_blocks
-        self.blk_key = None
-
-
-def bind(path):
-    """The library at path with its gc.h signatures; refuses a different ABI major or an older minor."""
-    L = C.CDLL(path)
-    sig = dict(gc_abi_version=(C.c_uint32, []), gc_open=(C.c_int, [P_(OpenParams), P_(C.c_void_p)]),
-               gc_layout_get=(C.c_int, [C.c_void_p, P_(Layout)]), gc_step=(C.c_int, [C.c_void_p, P_(StepIn), P_(StepOut)]),
-               gc_step_begin=(C.c_int, [C.c_void_p, P_(StepIn), P_(StepOut)]),
-               gc_step_wait=(C.c_int, [C.c_void_p, P_(StepOut)]),
-               gc_commit=(C.c_int, [C.c_void_p, C.c_uint64, C.c_uint32, _P_U32, C.c_uint32]),
-               gc_copy_blocks=(C.c_int, [C.c_void_p, _P_U32, _P_U32, C.c_uint32]),
-               gc_state_save=(C.c_int, [C.c_void_p, C.c_uint64, C.c_uint32]),
-               gc_state_restore=(C.c_int, [C.c_void_p, C.c_uint32, C.c_uint64]),
-               gc_encode_media=(C.c_int, [C.c_void_p, P_(MediaIn), P_(MediaOut)]),
-               gc_release=(C.c_int, [C.c_void_p, C.c_uint64]), gc_last_error=(C.c_char_p, [C.c_void_p]),
-               gc_close=(None, [C.c_void_p]))
-    for n, (res, args) in sig.items():
-        if (n.startswith(("gc_state_", "gc_step_")) or n == "gc_encode_media") and not hasattr(L, n):
-            continue
-        f = getattr(L, n)
-        f.restype, f.argtypes = res, args
-    v = L.gc_abi_version()
-    if v >> 16 != ABI_MAJOR or (v & 0xFFFF) < ABI_MINOR:
-        raise P.PackError(f"{path}: C ABI {v >> 16}.{v & 0xFFFF}, this engine needs {ABI_MAJOR}.{ABI_MINOR}+")
-    return L
-
-
-def arr(ctype, xs):
-    return (ctype * len(xs))(*xs)
+from ...core.spec import cell_rate, rounds_off
+from . import abi as GA
 
 
 def forced(m, dev, bid):
@@ -272,16 +28,16 @@ def forced(m, dev, bid):
     bucket beside the narrowest batch ladder of its sku, contract, role, maxctx and revision; refused when bid is not in this branch
     or does not run on the device."""
     by = {b["id"]: b for b in m["buckets"]}
-    P.need(bid in by, f"bucket {bid} is not in the branch these weights select ({sorted(by)})")
+    PM.need(bid in by, f"bucket {bid} is not in the branch these weights select ({sorted(by)})")
     b = by[bid]
     if dev is not None:
-        why = P.fits(dev, b["requires"], m)
-        P.need(not why, f"bucket {bid} does not run on {dev.get('name')}: {why}")
+        why = PS.fits(dev, b["requires"], m)
+        PM.need(not why, f"bucket {bid} does not run on {dev.get('name')}: {why}")
     if b.get("prefill"):
-        base = [x for x in m["buckets"] if x["batch"] and all(x[k] == b[k] for k in ("sku", "contract", "role", "maxctx")) and P.rev(x) == P.rev(b)]
-        P.need(base, f"prefill bucket {bid} has no batch ladder of its contract beside it")
-        return P.ladder(m, min(base, key=lambda x: x["ncol"])), b
-    return (P.ladder(m, b) if b["batch"] else [b]), None
+        base = [x for x in m["buckets"] if x["batch"] and all(x[k] == b[k] for k in ("sku", "contract", "role", "maxctx")) and PS.rev(x) == PS.rev(b)]
+        PM.need(base, f"prefill bucket {bid} has no batch ladder of its contract beside it")
+        return PS.ladder(m, min(base, key=lambda x: x["ncol"])), b
+    return (PS.ladder(m, b) if b["batch"] else [b]), None
 
 
 class GcBackend:
@@ -290,7 +46,7 @@ class GcBackend:
                  numerics=NK.DEFAULT, act="auto", kv="auto", store=None, plen=None, price=None, allow_broken=False, bucket=None,
                  seqs=None, index=None, cells=True, spec=None, rank=None, mesh_blob=None):
         """bucket: open exactly this manifest bucket id (verification: a batch bucket with its ladder, a stream bucket alone, a prefill
-        bucket beside the narrowest batch ladder of its contract; with drafter weights, the pair whose target it is) instead of selecting; spec: with drafter weights, open the spec entry of that name (pack check proves each). store: the pack 4 blob store (P.open_store). plen: the prompt length the handle serves (picks among priced prefill buckets). cache_bytes: one byte budget for the prefix cache of a page pack (no paged KV) or a bounded paged pack: its snapshot pages, each a slot of bytes, held with the KV blocks of the prefixes they end (None: P.STATE_PAGES pages; 0: none).
+        bucket beside the narrowest batch ladder of its contract; with drafter weights, the pair whose target it is) instead of selecting; spec: with drafter weights, open the spec entry of that name (pack check proves each). store: the pack 4 blob store (PV.open_store). plen: the prompt length the handle serves (picks among priced prefill buckets). cache_bytes: one byte budget for the prefix cache of a page pack (no paged KV) or a bounded paged pack: its snapshot pages, each a slot of bytes, held with the KV blocks of the prefixes they end (None: PF.STATE_PAGES pages; 0: none).
         seqs: the concurrency the caller pins (its max_num_seqs; None: the pair's lanes). pool_tokens: the KV pool pinned in tokens (serve
         --kv-pool-tokens) instead of the largest that fits; refused where it does not fit (pack.fit). index: a directory with a signed pack index
         (index.json, index.sig). A pair's spec cell (pack check's record beside the pack, else the index entry of this manifest and arch)
@@ -301,7 +57,7 @@ class GcBackend:
             B = 1 if drafter_weights is not None else 8
         self.h = self.stage = None
         self.note, self.launch_ws, self.pool_tokens, failed = None, 0, pool_tokens, []
-        self.stage = P.stage(pack, trusted=trusted, defer=True, store=store)
+        self.stage = PV.stage(pack, trusted=trusted, defer=True, store=store)
         self.cells = (pack, index, trusted) if cells else None
         try:
             while True:
@@ -314,7 +70,7 @@ class GcBackend:
                 top = self.ladder[-1]["ncol"]
                 try:
                     self._warm()
-                except P.OutOfMemory as e:
+                except OutOfMemory as e:
                     # the ladder's first launches need device memory the manifest's resident does not count (local memory, workspace):
                     # the next narrower ladder (never a forced bucket: a gate opens exactly one)
                     nar = [x["ncol"] for x in self.m["buckets"] if x["batch"] and x["role"] == "target" and x["sku"] == self.bucket["sku"] and x["ncol"] < top]
@@ -339,7 +95,7 @@ class GcBackend:
 
     def record(self, pack, arch=None):
         """pack check's passing record of arch (default this handle's) in PACK.check.json ({} when absent, failed or of another manifest)."""
-        rec = P.checks(pack[0] if isinstance(pack, (list, tuple)) else pack, self.stage.manifest_sha256).get(arch or self.bucket["requires"]["arch"])
+        rec = PV.checks(pack[0] if isinstance(pack, (list, tuple)) else pack, self.stage.manifest_sha256).get(arch or self.bucket["requires"]["arch"])
         return rec if isinstance(rec, dict) and not rec.get("failures") else {}
 
     def spec_cell(self, t):
@@ -350,85 +106,85 @@ class GcBackend:
         pack, index, trusted = self.cells
         c = (self.record(pack, t["requires"]["arch"]).get("spec") or {}).get(t["id"])
         if c is None and index:
-            ix, _ = I.verify(P.read_capped(os.path.join(index, "index.json")), P.read_capped(os.path.join(index, "index.sig"), sign.MAX_SIG),
+            ix, _ = I.verify(PV.read_capped(os.path.join(index, "index.json")), PV.read_capped(os.path.join(index, "index.sig"), sign.MAX_SIG),
                              trusted=trusted)
             c = next(((e.get("spec") or {}).get(t["id"]) for e in ix["entries"]
                       if e["manifest_sha256"] == self.stage.manifest_sha256 and e["arch"] == t["requires"]["arch"]), None)
         return c
 
     def _open(self, weights, B, ctx, contract, sku, pool_blocks, drafter_weights, policy, device, cache_bytes, req, plen=None, price=None, allow_broken=False, bucket=None, seqs=None, spec=None):
-        lim = P.ctx_limit(self.stage.manifest, ctx)       # a model limit refuses a longer context before anything loads
+        lim = PS.ctx_limit(self.stage.manifest, ctx)       # a model limit refuses a longer context before anything loads
         self.device = device
         self.spec = drafter_weights is not None
         self.spec_name, self.spec_note = None, None
         ws = [weights] if isinstance(weights, str) else list(weights)
         dws = None if drafter_weights is None else [drafter_weights] if isinstance(drafter_weights, str) else list(drafter_weights)
-        free, hf, got = P.device_free(device), P.host_free(), {}
+        free, hf, got = PF.device_free(device), PF.host_free(), {}
 
         def pick(m, dev):
             nonlocal B
-            want = P.wanted(*req, single=B == 1)
+            want = PS.wanted(*req, single=B == 1)
             if self.spec:
                 # the pack's strategies in preference order (narrowest fitting lanes, then the most tokens/s pack check measured at this
                 # many sequences; manifest order on ties)
                 why, cells = [], {}
-                pairs = [p for p in P.spec_pairs(m, sku=sku, dev=dev, contract=contract, ctx=ctx, want=want) if bucket in (None, p[0]["id"]) and spec in (None, p[3])]
+                pairs = [p for p in PS.spec_pairs(m, sku=sku, dev=dev, contract=contract, ctx=ctx, want=want) if bucket in (None, p[0]["id"]) and spec in (None, p[3])]
 
                 def rate(p):
                     try:
                         cells[p[0]["id"]] = self.spec_cell(p[0])
-                        return -cell_rate(cells[p[0]["id"]], min(B, P.lanes(p[0])))
-                    except (ValueError, KeyError, TypeError, AttributeError, OSError, P.PackError, I.IndexError_):
+                        return -cell_rate(cells[p[0]["id"]], min(B, PS.lanes(p[0])))
+                    except (ValueError, KeyError, TypeError, AttributeError, OSError, PM.PackError, I.IndexError_):
                         return 0
-                pairs.sort(key=lambda p: (P.lanes(p[0]), rate(p)))
+                pairs.sort(key=lambda p: (PS.lanes(p[0]), rate(p)))
                 for t, d, pol, name in pairs:
                     try:
-                        P.need(B <= P.lanes(t), f"the pair serves {P.lanes(t)} stream(s), {B} lanes asked")
-                        pb, res = P.fit([t, d], cache_bytes, free, pool_blocks, self.launch_ws + P.overhead(m, t["sku"]), t["id"], tokens=self.pool_tokens, host_free=hf)
-                    except P.PackError as e:
+                        PM.need(B <= PS.lanes(t), f"the pair serves {PS.lanes(t)} stream(s), {B} lanes asked")
+                        pb, res = PF.fit([t, d], cache_bytes, free, pool_blocks, self.launch_ws + PF.overhead(m, t["sku"]), t["id"], tokens=self.pool_tokens, host_free=hf)
+                    except PM.PackError as e:
                         why.append(f"{name}: {e}")
                         continue
-                    n = min(seqs or P.lanes(t), P.lanes(t))   # the concurrency served: the caller's pin, else the pair's lanes
+                    n = min(seqs or PS.lanes(t), PS.lanes(t))   # the concurrency served: the caller's pin, else the pair's lanes
                     try:
                         cell = cells[t["id"]] if t["id"] in cells else self.spec_cell(t)
                         alone = bucket is None and rounds_off(cell, n) == frozenset(range(1, n + 1))   # the pair slower at every count served
-                    except (ValueError, KeyError, TypeError, AttributeError, OSError, P.PackError, I.IndexError_) as e:
+                    except (ValueError, KeyError, TypeError, AttributeError, OSError, PM.PackError, I.IndexError_) as e:
                         self._say(f"the spec cell of {t['id']} is ignored: {e}")
                         cell, alone = None, False
                     if alone:   # its decode without rounds is proved equal to its target alone's, which then serves the n sequences
                         self.spec, self.spec_note = False, f"speculative pair {name} off: pack check measured it faster without rounds at every count up to {n} sequences; its target alone serves them"
-                        B, want = n, P.wanted(*req, single=n == 1)
+                        B, want = n, PS.wanted(*req, single=n == 1)
                         break
                     self.spec_name = name
                     got.update(ids=[t["id"], d["id"]], pol=pol, lad=[t], pf=None, fit=(pb, res), cell=cell, priced=[t, d])
                     return t, [t, d], t
                 else:
-                    P.need(bucket is None and spec is None, f"no pair {spec or f'of target {bucket}'} opens: " + ("; ".join(why) or "the pack has none for this device"))
+                    PM.need(bucket is None and spec is None, f"no pair {spec or f'of target {bucket}'} opens: " + ("; ".join(why) or "the pack has none for this device"))
                     self.spec, self.spec_note = False, "speculative decoding off: " + ("; ".join(why) or "the pack has no pair for this device")
             if bucket is not None:
                 lad, pf = forced(m, dev, bucket)
-                P.fit(lad + ([pf] if pf else []), cache_bytes, free, pool_blocks, self.launch_ws + P.overhead(m, lad[0]["sku"]), lad[0]["id"], tokens=self.pool_tokens, host_free=hf)
+                PF.fit(lad + ([pf] if pf else []), cache_bytes, free, pool_blocks, self.launch_ws + PF.overhead(m, lad[0]["sku"]), lad[0]["id"], tokens=self.pool_tokens, host_free=hf)
                 load = lad + ([pf] if pf else [])
                 got.update(ids=[x["id"] for x in load], pol=None, lad=lad, pf=pf)
                 return (pf or lad[-1]), load, lad[-1]
             # one sequence: the pack's single stream bucket when it has one (a token a launch, its own numerics contract);
             # else, and for B > 1, the smallest batch bucket
-            P.need_bucket(m, sku, want, f"numerics={req[0]} act={req[1]} kv={req[2]} for {B} sequence(s)")
+            PS.need_bucket(m, sku, want, f"numerics={req[0]} act={req[1]} kv={req[2]} for {B} sequence(s)")
 
             def at(cx, w):
-                b = (w == 1 and P.single_stream(m, sku=sku, dev=dev, contract=contract, ctx=cx, want=want)) or \
-                    P.select(m, sku=sku, dev=dev, contract=contract, B=max(w, 2), ctx=cx, want=want)
+                b = (w == 1 and PS.single_stream(m, sku=sku, dev=dev, contract=contract, ctx=cx, want=want)) or \
+                    PS.select(m, sku=sku, dev=dev, contract=contract, B=max(w, 2), ctx=cx, want=want)
                 if w == 1:
-                    b = P.with_prefill(m, b, sku=sku, dev=dev, contract=contract, ctx=cx, want=want)
-                return b, P.ladder(m, b), P.prefill(m, b, plen)   # prefill: a prompt chunk of W tokens a launch (ignored on a paged pack)
+                    b = PS.with_prefill(m, b, sku=sku, dev=dev, contract=contract, ctx=cx, want=want)
+                return b, PS.ladder(m, b), PS.prefill(m, b, plen)   # prefill: a prompt chunk of W tokens a launch (ignored on a paged pack)
             # the requested batch, then the narrower batch buckets: the widest whose weights, slots, pool, scratch and host rows fit is opened
             widths = [B] + sorted({x["ncol"] for x in m["buckets"] if x["batch"] and x["role"] == "target" and 1 < x["ncol"] < B}, reverse=True)
-            b, lad, pf = P.open_fit(at, m, ctx, lambda bl: P.fit(bl, cache_bytes, free, pool_blocks, self.launch_ws + P.overhead(m, bl[0]["sku"]), bl[0]["id"], tokens=self.pool_tokens, host_free=hf), widths)
+            b, lad, pf = PF.open_fit(at, m, ctx, lambda bl: PF.fit(bl, cache_bytes, free, pool_blocks, self.launch_ws + PF.overhead(m, bl[0]["sku"]), bl[0]["id"], tokens=self.pool_tokens, host_free=hf), widths)
             load = lad + ([pf] if pf else [])
             got.update(ids=[x["id"] for x in load], pol=None, lad=lad, pf=pf)
             return b, load, lad[-1]
 
-        br = P.open_branch(self.stage, ws, pick, drafter_files=dws, sku=sku, ordinal=device, price=price, allow_broken=allow_broken)
+        br = PB.open_branch(self.stage, ws, pick, drafter_files=dws, sku=sku, ordinal=device, price=price, allow_broken=allow_broken)
         m, b, lad, pf, ids, pol = br.m, br.bucket, got["lad"], got["pf"], got["ids"], got["pol"]
         self.m, self.bucket, self.ladder, self.pf = m, b, lad, pf
         if (b.get("spec_caps") or {}).get("checkpoints") == "none":
@@ -439,57 +195,57 @@ class GcBackend:
         if pol_s and "accept=" not in pol_s and (b.get("spec_caps") or {}).get("default_accept") == "rejection":
             pol_s += ",accept=rejection"   # a tolerance pair's own declaration: no env var or flag needed to turn it on
         priced = got.get("priced") or lad + ([pf] if pf else [])
-        state_pages = P.cache_pages(priced, cache_bytes)   # the byte budget as the pages the runtime opens; one slot of bytes each
+        state_pages = PF.cache_pages(priced, cache_bytes)   # the byte budget as the pages the runtime opens; one slot of bytes each
         if self.spec:
             pool_blocks, self.resident = got["fit"]
         else:   # weights, slots and the smallest pool must fit the device; no pool_blocks: the largest that fits
-            pool_blocks, self.resident = P.fit(lad + ([pf] if pf else []), cache_bytes, free, pool_blocks, self.launch_ws + P.overhead(m, b["sku"]), b["id"], tokens=self.pool_tokens, host_free=hf)
+            pool_blocks, self.resident = PF.fit(lad + ([pf] if pf else []), cache_bytes, free, pool_blocks, self.launch_ws + PF.overhead(m, b["sku"]), b["id"], tokens=self.pool_tokens, host_free=hf)
         self.loaded = [x for x in m["buckets"] if x["id"] in ids]
-        hb = P.host_fit(self.loaded, hf, b["id"])
+        hb = PF.host_fit(self.loaded, hf, b["id"])
         libpath = br.lib
-        self.L = bind(libpath)
+        self.L = GA.bind(libpath)
         paths = ws + ([None] + dws if self.spec and dws else [])     # groups: the target's files, a NULL, a drafter's (the runtime finds tensors by name)
-        keep = [arr(C.c_char_p, [None if w is None else os.fsencode(w) for w in paths]), arr(C.c_char_p, [i.encode() for i in ids])]
+        keep = [GA.arr(C.c_char_p, [None if w is None else os.fsencode(w) for w in paths]), GA.arr(C.c_char_p, [i.encode() for i in ids])]
         blob = C.create_string_buffer(self.mesh_blob, len(self.mesh_blob)) if self.mesh_blob else None
         if blob and self.L.gc_abi_version() & 0xFFFF < 9:   # 1.8 reads the blob but loads whole weights: a rank must hold its slice only
-            raise P.PackError("this runtime speaks gc.h < 1.9: it cannot slice a rank's weights by the pack's plan (gc_open_params.mesh), so it cannot open a mesh rank")
-        p = OpenParams(C.sizeof(OpenParams) if blob else OPEN_PARAMS_17, OPEN_NO_CHECK | (OPEN_SPEC if self.spec else 0), os.fsencode(self.stage.dir),
+            raise PM.PackError("this runtime speaks gc.h < 1.9: it cannot slice a rank's weights by the pack's plan (gc_open_params.mesh), so it cannot open a mesh rank")
+        p = GA.OpenParams(C.sizeof(GA.OpenParams) if blob else GA.OPEN_PARAMS_17, GA.OPEN_NO_CHECK | (GA.OPEN_SPEC if self.spec else 0), os.fsencode(self.stage.dir),
                        keep[0], len(paths), device, keep[1], len(ids), pool_blocks or 0,
                        pol_s.encode() if pol_s else None, None, state_pages,
                        C.cast(blob, C.c_void_p) if blob else None, len(self.mesh_blob) if blob else 0)
         h = C.c_void_p()
         rc = self.L.gc_open(C.byref(p), C.byref(h))
         if rc:
-            raise P.PackError(f"gc_open {rc}: {(self.L.gc_last_error(None) or b'').decode()}")
+            raise PM.PackError(f"gc_open {rc}: {(self.L.gc_last_error(None) or b'').decode()}")
         self.h = h.value
-        lo = Layout(size=C.sizeof(Layout))
+        lo = GA.Layout(size=C.sizeof(GA.Layout))
         self._ck(self.L.gc_layout_get(h, C.byref(lo)))
         self.layout = lo
-        self.paged = bool(lo.flags & L_PAGED)
-        self.cache_unit = P.cache_unit(priced)   # (slot bytes, block bytes): what the engine's one eviction ranking weighs
+        self.paged = bool(lo.flags & GA.L_PAGED)
+        self.cache_unit = PF.cache_unit(priced)   # (slot bytes, block bytes): what the engine's one eviction ranking weighs
         self.state_pages = lo.state_pages   # snapshot pages: ids num_blocks ..., only copy_blocks addresses them
-        self.bounded = bool(lo.flags & L_BOUNDED)   # window ring or recurrent state in the sequence's slot: a prefix is not shareable by block
-        declared(lo, self.loaded, self.paged, hb, P.semver(m["abi"])[1], self.L.gc_abi_version() & 0xFFFF)
+        self.bounded = bool(lo.flags & GA.L_BOUNDED)   # window ring or recurrent state in the sequence's slot: a prefix is not shareable by block
+        GA.declared(lo, self.loaded, self.paged, hb, PM.semver(m["abi"])[1], self.L.gc_abi_version() & 0xFFFF)
         self.host_bytes = lo.host_bytes
         restore = (b.get("spec_caps") or {}).get("state_restore") is True   # a pair whose pack declares snapshot restore keeps a prefix cache
         self.prefix_cache = (not self.spec or restore) and ((self.paged and not self.bounded) or self.state_pages > 0)
         self.vocab_size, self.max_seqs, self.max_len, self.feat_width = lo.vocab, lo.max_seqs, lo.max_ctx, lo.feat_width
         self.geometry = KVGeometry(lo.block_size, lo.num_blocks,   # past gc.h's enum: the attn row's format
-                                   KV_DTYPE.get(lo.kv_dtype) or next((g["format"] for b in self.loaded if b["role"] == "target"
-                                                                      for g in P.state_groups(b) if g.get("attn")), "f16"))
+                                   GA.KV_DTYPE.get(lo.kv_dtype) or next((g["format"] for b in self.loaded if b["role"] == "target"
+                                                                      for g in PM.state_groups(b) if g.get("attn")), "f16"))
         self.max_cols = lo.max_cols
-        self.device_argmax = bool(lo.flags & L_DEVICE_ARGMAX)
-        self.device_sample = bool(lo.flags & L_DEVICE_SAMPLE)
-        self.device_bitmask = bool(lo.flags & L_DEVICE_BITMASK)
-        self.device_params = frozenset(k for bit, ks in DEVICE_PARAMS if lo.flags & bit for k in ks)
-        self.media_image = bool(lo.flags & L_MEDIA_IMAGE) and hasattr(self.L, "gc_encode_media")
+        self.device_argmax = bool(lo.flags & GA.L_DEVICE_ARGMAX)
+        self.device_sample = bool(lo.flags & GA.L_DEVICE_SAMPLE)
+        self.device_bitmask = bool(lo.flags & GA.L_DEVICE_BITMASK)
+        self.device_params = frozenset(k for bit, ks in GA.DEVICE_PARAMS if lo.flags & bit for k in ks)
+        self.media_image = bool(lo.flags & GA.L_MEDIA_IMAGE) and hasattr(self.L, "gc_encode_media")
         self.logprobs_out = {}   # sid -> (log-probability, top [(token, log-probability)]) of its GC_W_LOGPROBS row in the last step unpacked
-        self.async_step = bool(lo.flags & L_ASYNC) and hasattr(self.L, "gc_step_begin") and hasattr(self.L, "gc_step_wait")
+        self.async_step = bool(lo.flags & GA.L_ASYNC) and hasattr(self.L, "gc_step_begin") and hasattr(self.L, "gc_step_wait")
         self.spec_prev_token = bool(self.async_step and self.spec and (b.get("spec_caps") or {}).get("prev_token"))
-        self.flat_batch = bool(lo.flags & L_FLAT)
+        self.flat_batch = bool(lo.flags & GA.L_FLAT)
         self.graph_buckets = tuple(int(lo.graph_buckets[i]) for i in range(min(int(lo.n_graph_buckets), 16)) if lo.graph_buckets[i])
         self.spec_width, self.host_rows = 0, False
-        if lo.flags & L_SPEC:
+        if lo.flags & GA.L_SPEC:
             self.spec_width = lo.spec_width
             self.host_rows = True   # gc.h: GC_S_HOST_LOGITS serves any plain item; rt.cu refuses only a round in such a step
             self.max_len = lo.max_ctx - 2 * lo.spec_width - 2
@@ -502,9 +258,9 @@ class GcBackend:
         pa = re.search(r"accept=(\w+)", pol_s or "")
         dflt = pa[1] if pa else sc.get("default_accept") or "exact"   # an open policy that fixes the rule outranks the pack's default
         self.accepts = (dflt,) + tuple(a for a in sc.get("accept") or () if per_item and a != dflt) if self.spec else None
-        self.reject_bit = W_REJECT if per_item else 0
+        self.reject_bit = GA.W_REJECT if per_item else 0
         self.numerics = numerics_of(m, b)
-        self.prefill_rows, self.prefill_invariant = pf and pf["prefill"], P.prefill_invariant(b)   # the scheduler's canonical prefill schedule
+        self.prefill_rows, self.prefill_invariant = pf and pf["prefill"], PM.prefill_invariant(b)   # the scheduler's canonical prefill schedule
         self.stats = dict(steps=0)
         self.spec_off = rounds_off(got.get("cell"), self.max_seqs) if self.spec else frozenset()   # validated by the pick above
         if self.spec_off:
@@ -526,13 +282,13 @@ class GcBackend:
         float32 patches [sum of t * h * w, patch_dim], in item order."""
         g, p = np.ascontiguousarray(grid, np.uint32), np.ascontiguousarray(patches, np.float32)
         rows = np.empty((len(p), self.layout.rows_dim * (1 + self.layout.deepstack)), np.float16)   # merge >= 1: at most a row a patch
-        i = MediaIn(C.sizeof(MediaIn), len(g), p.shape[1], 0, g.ctypes.data_as(_P_U32), p.ctypes.data_as(_P_F32))
-        o = MediaOut(C.sizeof(MediaOut), 0, rows.ctypes.data, len(rows))
+        i = GA.MediaIn(C.sizeof(GA.MediaIn), len(g), p.shape[1], 0, g.ctypes.data_as(GA._P_U32), p.ctypes.data_as(GA._P_F32))
+        o = GA.MediaOut(C.sizeof(GA.MediaOut), 0, rows.ctypes.data, len(rows))
         self._ck(self.L.gc_encode_media(self.h, C.byref(i), C.byref(o)))
         return rows[:o.n_rows]
 
     def _init_bufs(self):
-        self._slots = (_StepBuf(), _StepBuf())
+        self._slots = (GA._StepBuf(), GA._StepBuf())
         self._slot_i = 0
         self._blk_cache = {}
         self._bm_words = (self.vocab_size + 31) // 32
@@ -545,9 +301,9 @@ class GcBackend:
     def _ck(self, rc):
         if rc < 0:
             why = (self.L.gc_last_error(self.h) or b'').decode()
-            if rc == E_DEVICE and "out of memory" in why:
-                raise P.OutOfMemory(f"gc call failed ({rc}): {why}")
-            if rc == E_DEVICE:   # any other device failure (a CUDA fault) may be sticky: the handle is not trusted again
+            if rc == GA.E_DEVICE and "out of memory" in why:
+                raise OutOfMemory(f"gc call failed ({rc}): {why}")
+            if rc == GA.E_DEVICE:   # any other device failure (a CUDA fault) may be sticky: the handle is not trusted again
                 raise DeviceFault(f"gc call failed ({rc}): {why}")
             raise RuntimeError(f"gc call failed ({rc}): {why}")
 
@@ -560,7 +316,7 @@ class GcBackend:
         k; a 2-token prompt through a loaded prefill chain), so a launch that cannot get its device memory (local memory, workspace: not
         in the manifest's resident; a long-position step variant) fails at open, not on a request. warm_bytes: the memory they took.
         Only an out-of-memory refusal counts at the last positions (a runtime may refuse a fresh sequence there for other reasons)."""
-        f0, n, L = P.device_free(self.device), min(self.max_seqs, self.geometry.num_blocks), self.layout.max_ctx
+        f0, n, L = PF.device_free(self.device), min(self.max_seqs, self.geometry.num_blocks), self.layout.max_ctx
         bs, nb = self.geometry.block_size, self.geometry.num_blocks
         full = list(range(min(nb, -(-L // bs))))              # one context's block table, shared: the rows are scratch
         blocks = (lambda i: full) if self.paged else (lambda i: [i])
@@ -578,9 +334,9 @@ class GcBackend:
                     for w in ws:
                         try:
                             self.release(w.sid)
-                        except (RuntimeError, P.OutOfMemory):
+                        except (RuntimeError, OutOfMemory):
                             pass
-        f1 = P.device_free(self.device)
+        f1 = PF.device_free(self.device)
         self.warm_bytes = f0 - f1 if f0 is not None and f1 is not None else None
         self.stats["steps"] = 0
 
@@ -628,19 +384,19 @@ class GcBackend:
         return True if any_want else da
 
     def _item_flags(self, w, dev_tok):
-        fl = (W_SPEC if w.spec else 0) | (W_FEATS if w.feats else 0) | (W_PREV_TOKEN if w.prev_token else 0)
+        fl = (GA.W_SPEC if w.spec else 0) | (GA.W_FEATS if w.feats else 0) | (GA.W_PREV_TOKEN if w.prev_token else 0)
         if w.media is not None:
-            fl |= (W_ROWS if w.media[1] is not None else 0) | (W_POSITIONS if w.media[2] is not None else 0)
+            fl |= (GA.W_ROWS if w.media[1] is not None else 0) | (GA.W_POSITIONS if w.media[2] is not None else 0)
         if not dev_tok:
             return fl
         if not w.want or (w.greedy and w.bitmask is None):
-            return fl | W_GREEDY
-        fl |= W_SAMPLE | (self.reject_bit if w.reject else 0) if w.temperature > 0 else W_GREEDY
+            return fl | GA.W_GREEDY
+        fl |= GA.W_SAMPLE | (self.reject_bit if w.reject else 0) if w.temperature > 0 else GA.W_GREEDY
         if w.bitmask is not None:
-            fl |= W_BITMASK
+            fl |= GA.W_BITMASK
         e = w.edits
         if e is not None:
-            fl |= (W_EDITS if e[0] or e[1] != 1 or e[2] or e[3] or e[5] else 0) | (W_LOGPROBS if e[6] is not None else 0)
+            fl |= (GA.W_EDITS if e[0] or e[1] != 1 or e[2] or e[3] or e[5] else 0) | (GA.W_LOGPROBS if e[6] is not None else 0)
         return fl
 
     def _pack_flat(self, slot, work, dev_tok, pad_cols):
@@ -663,9 +419,9 @@ class GcBackend:
             total_toks += nt
             if w.parents is not None:
                 has_par = True
-            if fl & W_SAMPLE:
+            if fl & GA.W_SAMPLE:
                 has_samp = True
-            if fl & W_BITMASK:
+            if fl & GA.W_BITMASK:
                 has_bm = True
             rows += (spec_w if dev_tok and w.spec and spec_w > wi else wi)
             if w.feats:
@@ -688,7 +444,7 @@ class GcBackend:
                 elif nt <= 16:
                     f_toks[off:off + nt] = toks
                 else:
-                    ar = array.array(_I32, toks)
+                    ar = array.array(GA._I32, toks)
                     C.memmove(C.addressof(f_toks) + off * 4, ar.buffer_info()[0], nt * 4)
                 if has_par:
                     par = w.parents
@@ -717,7 +473,7 @@ class GcBackend:
                         if nb <= 16:
                             f_blks[boff:boff + nb] = blks
                         else:
-                            ar = array.array(_U32, blks)
+                            ar = array.array(GA._U32, blks)
                             C.memmove(C.addressof(f_blks) + boff * 4, ar.buffer_info()[0], nb * 4)
                         boff += nb
                 blk_off[n] = boff
@@ -749,13 +505,13 @@ class GcBackend:
                     bm_buf[r0:r0 + wi] = np.ascontiguousarray(w.bitmask, dtype=np.uint32)
                 r0 += wi
             fl.bitmask_words = bw
-            fl.bitmasks = bm_buf.ctypes.data_as(_P_U32)
+            fl.bitmasks = bm_buf.ctypes.data_as(GA._P_U32)
         else:
             fl.bitmask_words, fl.bitmasks = 0, None
         if dev_tok and self.spec and spec_w > rows:
             rows = spec_w
         sin = slot.sin
-        sin.flags = (0 if dev_tok else S_HOST_LOGITS) | S_FLAT
+        sin.flags = (0 if dev_tok else GA.S_HOST_LOGITS) | GA.S_FLAT
         sin.n_work = n
         sin.pad_cols = pad_cols
         sin.flat = slot.flat_ref
@@ -792,7 +548,7 @@ class GcBackend:
                 if nt <= 16:
                     tb[:nt] = toks
                 else:
-                    ar = array.array(_I32, toks)
+                    ar = array.array(GA._I32, toks)
                     C.memmove(tb, ar.buffer_info()[0], nt * 4)
             par = w.parents
             if par is None:
@@ -817,24 +573,24 @@ class GcBackend:
                 if ent is not None and ((bv >= 0 and ent[0] == bv) or (bv < 0 and type(blks) is list and ent[1] == blks)):
                     wi.blocks = ent[3]
                 else:
-                    ar = array.array(_U32, blks)
-                    ptr = C.cast(ar.buffer_info()[0], _P_U32)
+                    ar = array.array(GA._U32, blks)
+                    ptr = C.cast(ar.buffer_info()[0], GA._P_U32)
                     blk_cache[w.sid] = (bv, None if bv >= 0 else list(blks), ar, ptr)
                     wi.blocks = ptr
             else:
                 wi.blocks = None
             want = w.want
             wi.want = want
-            if fl & W_SAMPLE:
+            if fl & GA.W_SAMPLE:
                 wi.temperature, wi.top_p, wi.top_k = w.temperature, w.top_p, w.top_k
                 wi.seed, wi.step_idx = w.seed & 0xFFFFFFFFFFFFFFFF, w.step_idx & 0xFFFFFFFFFFFFFFFF
-            if fl & W_BITMASK:
+            if fl & GA.W_BITMASK:
                 bm = np.ascontiguousarray(w.bitmask, dtype=np.uint32)
                 slot.bm_keep.append(bm)
-                wi.bitmask_words, wi.bitmask = bw, bm.ctypes.data_as(_P_U32)
+                wi.bitmask_words, wi.bitmask = bw, bm.ctypes.data_as(GA._P_U32)
             else:
                 wi.bitmask_words, wi.bitmask = 0, None
-            if fl & W_EDITS:   # O(distinct tokens + biases) per item
+            if fl & GA.W_EDITS:   # O(distinct tokens + biases) per item
                 e = w.edits
                 wi.min_p, wi.repetition_penalty, wi.presence_penalty, wi.frequency_penalty = e[:4]
                 ct, b = e[4], e[5]
@@ -843,23 +599,23 @@ class GcBackend:
                 wi.n_counts, wi.n_bias = len(ct), len(b)
                 wi.count_tokens, wi.counts, wi.bias_tokens, wi.bias = keep
                 slot.bm_keep.append(keep)
-            if fl & W_LOGPROBS:
+            if fl & GA.W_LOGPROBS:
                 wi.logprobs = w.edits[6]
                 slot.lp_rows.append((w.sid, rows, w.edits[6]))
             md = w.media
             wi.rope_delta = md[3] if md else 0
-            if fl & (W_ROWS | W_POSITIONS):   # O(rows + positions) per item
+            if fl & (GA.W_ROWS | GA.W_POSITIONS):   # O(rows + positions) per item
                 at, rs, ps = (None if x is None else np.ascontiguousarray(x, t) for x, t in zip(md, (np.uint32, np.float16, np.int32)))
                 slot.bm_keep.append((at, rs, ps))
-                wi.n_rows, wi.row_at, wi.rows = (len(at), at.ctypes.data_as(_P_U32), rs.ctypes.data) if rs is not None else (0, None, None)
-                wi.positions = ps.ctypes.data_as(_P_I32) if ps is not None else None
+                wi.n_rows, wi.row_at, wi.rows = (len(at), at.ctypes.data_as(GA._P_U32), rs.ctypes.data) if rs is not None else (0, None, None)
+                wi.positions = ps.ctypes.data_as(GA._P_I32) if ps is not None else None
             rows += (spec_w if dev_tok and w.spec and spec_w > want else want)
             if w.feats:
                 nf += nt
         if dev_tok and self.spec and spec_w > rows:
             rows = spec_w   # a pair handle wants room for a whole round on every step, a prompt chunk included
         sin = slot.sin
-        sin.flags = 0 if dev_tok else S_HOST_LOGITS
+        sin.flags = 0 if dev_tok else GA.S_HOST_LOGITS
         sin.n_work = n
         sin.pad_cols = pad_cols
         sin.flat = None
@@ -893,7 +649,7 @@ class GcBackend:
             out.feats, out.feats_cap = None, 0
         lp = None
         if dev_tok and slot.lp_rows:
-            lp = np.empty((rows, 1 + LOGPROBS_MAX), np.float32), np.empty((rows, LOGPROBS_MAX), np.int32)
+            lp = np.empty((rows, 1 + GA.LOGPROBS_MAX), np.float32), np.empty((rows, GA.LOGPROBS_MAX), np.int32)
             out.logprobs, out.logprob_tokens, out.logprobs_cap = lp[0].ctypes.data, lp[1].ctypes.data, rows
         else:
             out.logprobs, out.logprob_tokens, out.logprobs_cap = None, None, 0
@@ -905,7 +661,7 @@ class GcBackend:
             slot.grow_ws(1)
         wi = slot.wi[0]
         wi.sid = w.sid
-        wi.flags = (W_SPEC if w.spec else 0) | (W_PREV_TOKEN if w.prev_token else 0) | W_GREEDY
+        wi.flags = (GA.W_SPEC if w.spec else 0) | (GA.W_PREV_TOKEN if w.prev_token else 0) | GA.W_GREEDY
         wi.pos = w.pos
         wi.n_tokens = 1
         slot.tok_in[0][0] = w.tokens[0]
@@ -920,8 +676,8 @@ class GcBackend:
             if bv >= 0 and slot.one_sid == w.sid and slot.one_bv == bv:
                 wi.blocks = slot.one_blks
             else:
-                ar = array.array(_U32, blks)
-                ptr = C.cast(ar.buffer_info()[0], _P_U32)
+                ar = array.array(GA._U32, blks)
+                ptr = C.cast(ar.buffer_info()[0], GA._P_U32)
                 slot.one_sid, slot.one_bv, slot.one_ar, slot.one_blks = w.sid, bv, ar, ptr
                 wi.blocks = ptr
         else:
@@ -1033,7 +789,7 @@ class GcBackend:
 
     def commit(self, sid, base, path):
         self._own()
-        self._ck(self.L.gc_commit(self.h, sid, base, arr(C.c_uint32, path), len(path)))
+        self._ck(self.L.gc_commit(self.h, sid, base, GA.arr(C.c_uint32, path), len(path)))
 
     def save_state(self, sid, snap):
         self._own()
@@ -1045,8 +801,8 @@ class GcBackend:
 
     def copy_blocks(self, pairs):
         self._own()
-        self._ck(self.L.gc_copy_blocks(self.h, arr(C.c_uint32, [s for s, _ in pairs]),
-                                       arr(C.c_uint32, [d for _, d in pairs]), len(pairs)))
+        self._ck(self.L.gc_copy_blocks(self.h, GA.arr(C.c_uint32, [s for s, _ in pairs]),
+                                       GA.arr(C.c_uint32, [d for _, d in pairs]), len(pairs)))
 
     def release(self, sid):
         if hasattr(self, "_blk_cache"):

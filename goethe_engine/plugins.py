@@ -24,41 +24,41 @@ import math
 import os
 from dataclasses import dataclass, field
 
-from . import pack as P
-from .mesh import unique_id
+from .pack import fit as PF, manifest as PM, select as PS, verify as PV
+from .backends.mesh import unique_id
 
 
 def _gc_c(pack, weights, *, mesh, model_type="decoder", **kw):
     if model_type == "embedding":
-        from .embed import GcEmbed
+        from .models.embed import GcEmbed
         return GcEmbed(pack, weights, device=mesh.devices[0], **kw)
     if model_type == "media":
-        from .media import GcMedia
+        from .models.media import GcMedia
         return GcMedia(pack, weights, device=mesh.devices[0], **kw)
     if model_type == "encoder-decoder":
-        from .seq2seq import GcSeq2Seq
+        from .models.seq2seq import GcSeq2Seq
         return GcSeq2Seq(pack, weights, device=mesh.devices[0], **kw)
-    from .gc_c import GcBackend
+    from .backends.gc.backend import GcBackend
     return GcBackend(pack, weights, device=mesh.devices[kw.get("rank", 0)], **kw)   # a rank handle: its own device of the group
 
 
 def _metal(pack, weights, *, mesh, model_type="decoder", **kw):
     """Spike: serves a ref.RefModel passed as weights (pack None) through the mlx executor; pack files are not served on metal yet."""
-    from .ref import RefModel
+    from .backends.ref import RefModel
     if model_type != "decoder" or not isinstance(weights, RefModel):
         raise NotImplementedError("platform metal: serves only decoder reference models (weights=RefModel, pack=None) so far")
-    from .mlx_exec import MlxBackend
+    from .backends.mlx_exec import MlxBackend
     return MlxBackend(weights, **kw)
 
 
 def _metal_device(i=None):
-    from .mlx_exec import device
+    from .backends.mlx_exec import device
     return device(i)
 
 
 def _metal_available():
     try:
-        from .mlx_exec import available
+        from .backends.mlx_exec import available
         return available()
     except ImportError:
         return False
@@ -83,37 +83,37 @@ class Platform:
 
 
 def _decoder(backend, cfg, **kw):
-    from .engine import Engine
+    from .core.engine import Engine
     return Engine(backend, cfg, **kw)
 
 
 def _embedding(backend, cfg):
-    from .embed import EmbedRunner
+    from .models.embed import EmbedRunner
     return EmbedRunner(backend, cfg)
 
 
 def _seq2seq(backend, cfg, **kw):
-    from .seq2seq import Seq2SeqRunner
+    from .models.seq2seq import Seq2SeqRunner
     return Seq2SeqRunner(backend, cfg, **kw)
 
 
 def _media(backend, cfg):
-    from .media import MediaRunner
+    from .models.media import MediaRunner
     return MediaRunner(backend, cfg)
 
 
 def _rl():
-    from .rl import RL
+    from .modes.rl import RL
     return RL()
 
 
 def _ngram(**kw):
-    from .drafters import NgramDrafter
+    from .core.drafters import NgramDrafter
     return NgramDrafter(**kw)
 
 
 def _tree(m, **kw):
-    from .drafters import TreeDrafter
+    from .core.drafters import TreeDrafter
     return TreeDrafter(m, **kw)
 
 
@@ -160,7 +160,7 @@ class Table(dict):
         return [self[k] for k in self]
 
 
-PLATFORMS = Table("goethe_engine.platforms", {"cuda": Platform(_gc_c, P.device, P.device_free, _cuda_available, axes=frozenset({"tp", "ep"}),
+PLATFORMS = Table("goethe_engine.platforms", {"cuda": Platform(_gc_c, PS.device, PF.device_free, _cuda_available, axes=frozenset({"tp", "ep"}),
                                                                mesh_id=lambda pack, mesh: unique_id()),
                                               "metal": Platform(_metal, _metal_device, lambda i: None, _metal_available)}, Platform)
 MODES = Table("goethe_engine.modes", {"rl": _rl})   # Engine(mode=) -> () -> its engine.Mode hooks (rl.py)
@@ -176,7 +176,7 @@ class Mesh:
     axes: dict = field(default_factory=dict)
 
     def __post_init__(self):
-        P.mesh_key(self.axes)
+        PM.mesh_key(self.axes)
         if math.prod(self.axes.values()) != len(self.devices):
             raise ValueError(f"mesh axes {self.axes} span {math.prod(self.axes.values())} devices, {len(self.devices)} given")
 
@@ -191,7 +191,7 @@ class Mesh:
     @property
     def key(self):
         """The manifest form (bucket "mesh"): {axis: size} of the axes above 1."""
-        return dict(P.mesh_key(self.axes))
+        return dict(PM.mesh_key(self.axes))
 
     def groups(self, rank):
         """The collective plan of rank (an index into devices): ranks lie row-major over the key's sorted axes (dp outermost, tp fastest),
@@ -213,15 +213,15 @@ def pack_type(pack):
     """model.type of a pack file's manifest (unverified: it only picks the backend class, which verifies the pack and refuses
     what is not one; an unreadable file reads as the default type so that refusal is the backend's)."""
     m = _manifest(pack)
-    return model_type(m) if isinstance(m, dict) else P.MODEL_TYPE
+    return model_type(m) if isinstance(m, dict) else PM.MODEL_TYPE
 
 
 def _manifest(pack):
     path = pack[0] if isinstance(pack, (list, tuple)) else pack
     try:
         with open(path, "rb") as f:
-            return json.loads(P.read_container(f, os.path.getsize(path))[2])
-    except (OSError, ValueError, P.PackError):
+            return json.loads(PV.read_container(f, os.path.getsize(path))[2])
+    except (OSError, ValueError, PM.PackError):
         return None
 
 
@@ -229,14 +229,14 @@ def platform_of(pack):
     """The platform to open pack on: the one registered platform its buckets name; among several, the one whose devices are visible;
     several visible (or an unreadable pack with several visible platforms) fail closed: pass platform= explicitly."""
     m = _manifest(pack)
-    named = sorted({P.axes(b)[0] for b in m["buckets"]}) if m and isinstance(m.get("buckets"), list) else []
+    named = sorted({PM.axes(b)[0] for b in m["buckets"]}) if m and isinstance(m.get("buckets"), list) else []
     have = [p for p in named if p in PLATFORMS]
     if len(have) == 1:
         return have[0]
     seen = [p for p in (have or [k for k in PLATFORMS if k != "metal"]) if PLATFORMS[p].available()]  # metal serves no pack: never a fallback guess
     if len(seen) == 1:
         return seen[0]
-    raise P.PackError(f"platform: the pack names {named or 'none readable'}, visible plugins {seen or 'none'}; pass platform= explicitly")
+    raise PM.PackError(f"platform: the pack names {named or 'none readable'}, visible plugins {seen or 'none'}; pass platform= explicitly")
 
 
 def open_backend(pack, weights, *, mesh=None, platform=None, model_type=None, **kw):
@@ -265,11 +265,11 @@ def _open_mesh(pack, weights, mesh, plat, platform, model_type, *, mesh_blob=Non
     rendezvous), under a MeshBackend. Refused unless the pack declares a bucket of this mesh. Each group of Mesh.groups gets its own
     communicator id, 256 hex digits, from plat.mesh_id (mesh_blob: the id of a mesh of one group); each rank opens with its own gcmesh
     blob, one line per axis. mesh_algo / mesh_proto: NCCL_ALGO / NCCL_PROTO the blob pins (the runtime needs them when the pack's all_reduce is nccl)."""
-    from .mesh import MeshBackend, rank_blob
+    from .backends.mesh import MeshBackend, rank_blob
     m = _manifest(pack)
     if m is None:
-        raise P.PackError(f"mesh {mesh.axes}: the pack's manifest is unreadable")
-    P.restrict(m, platform=platform, mesh=mesh.key)   # PackError unless the manifest declares this mesh
+        raise PM.PackError(f"mesh {mesh.axes}: the pack's manifest is unreadable")
+    PM.restrict(m, platform=platform, mesh=mesh.key)   # PackError unless the manifest declares this mesh
     t = model_type or pack_type(pack)
     if t != "decoder":
         raise NotImplementedError(f"mesh {mesh.axes}: only decoder packs run in lockstep, not {t}")
@@ -307,9 +307,9 @@ def open_replicas(pack, weights, mesh, **kw):
 
 def model_type(m):
     """The model type of a manifest (model.type, default decoder)."""
-    t = ((m or {}).get("model") or {}).get("type", P.MODEL_TYPE)
+    t = ((m or {}).get("model") or {}).get("type", PM.MODEL_TYPE)
     if t not in MODEL_TYPES:
-        raise P.PackError(f"model type {t!r}: this engine knows {sorted(MODEL_TYPES)}")
+        raise PM.PackError(f"model type {t!r}: this engine knows {sorted(MODEL_TYPES)}")
     return t
 
 

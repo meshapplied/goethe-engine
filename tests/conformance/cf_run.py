@@ -5,7 +5,7 @@ import numpy as np
 def run(m, kind):
     if kind == "generate":
         be = m.backend
-        from goethe_engine.backend import Work
+        from goethe_engine.core.backend import Work
         bl = list(range(-(-40 // be.geometry.block_size))) if be.paged else [0]
         r = np.asarray(be.step([Work(1, [5, 7, 11, 13], 0, bl, 1)]))
         be.release(1)

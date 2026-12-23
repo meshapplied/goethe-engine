@@ -6,7 +6,7 @@ import pytest
 
 from conftest import FakeBackend, FakeTokens, V, alone, run, toks
 from goethe_engine import Config, Engine, SamplingParams as P
-from goethe_engine.errors import RequestFault
+from goethe_engine.core.errors import RequestFault
 
 def prompt(n, base=1):
     return [(base + i) % 50 + 1 for i in range(n)]
@@ -189,7 +189,7 @@ def test_nan_rows_on_the_plain_sampler_stay_one_requests_error():
 def test_a_device_fault_on_the_queued_step_stops_the_engine_after_an_unattributed_failure():
     """The step before fails for no one request, so _fail drains the chained step behind it: that one's DeviceFault is the handle's."""
     from test_spec_chain import AsyncSpec, MML
-    from goethe_engine.errors import DeviceFault
+    from goethe_engine.core.errors import DeviceFault
 
     class B(AsyncSpec):
         n = 0
@@ -212,8 +212,8 @@ def test_a_device_fault_on_the_queued_step_stops_the_engine_after_an_unattribute
 def test_steps_that_keep_failing_for_no_one_request_stop_the_engine():
     """An error that names nobody fails its step; FAULT_STEPS of them in a row is a broken device or binding: the engine stops
     (serve: /health 503) instead of failing every request while it looks healthy. One step that runs resets the count."""
-    from goethe_engine.engine import FAULT_STEPS
-    from goethe_engine.errors import DeviceFault
+    from goethe_engine.core.engine import FAULT_STEPS
+    from goethe_engine.core.errors import DeviceFault
 
     be = FakeBackend(64, 4)
     e = Engine(be, Config(max_num_seqs=4))

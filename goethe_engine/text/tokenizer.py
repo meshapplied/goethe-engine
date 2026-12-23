@@ -6,7 +6,7 @@ import os
 import re
 import secrets
 
-from .errors import InvalidParameter
+from ..core.errors import InvalidParameter
 
 # Turn formats, one row per model family, each read from the family's own chat template (the turn-format fixture names repo and revision):
 # opening marker -> (part, closing marker; None: until the next marker), the call's arguments key, and where a call is not a JSON object

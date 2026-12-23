@@ -3,8 +3,11 @@ algorithms are the pack's round kinds, and no test-only drafter is left in the p
 import os
 import re
 
-from goethe_engine import Engine, errors, pack, ref, registry, spec
-from goethe_engine.ref import RefModel, TorchBackend
+from goethe_engine.pack import manifest as PM
+from goethe_engine import Engine, plugins as registry
+from goethe_engine.core import errors, spec
+from goethe_engine.backends import ref
+from goethe_engine.backends.ref import RefModel, TorchBackend
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 
@@ -13,7 +16,7 @@ def test_spec_algorithms_are_the_pack_s_round_kinds():
     assert not hasattr(spec, "ALGOS")
     e = Engine(TorchBackend(RefModel(), 16, 4))
     algos = e.spec_algorithms()
-    assert set(algos) == set(pack.POLICIES) and "mtp" in algos and all("device round" in r for r in algos.values())
+    assert set(algos) == set(PM.POLICIES) and "mtp" in algos and all("device round" in r for r in algos.values())
 
 
 def test_no_test_only_drafter_in_the_package():
@@ -41,10 +44,11 @@ def test_stability_lists_every_public_name_once():
     every = set().union(*named.values())
     import goethe_engine
     want = set(goethe_engine._LAZY) | set(PORTS) | {c.__name__ for c in vars(errors).values() if isinstance(c, type) and issubclass(c, errors.EngineError)}
-    want |= {f"goethe_engine.{f[:-3]}" for f in os.listdir(os.path.join(ROOT, "goethe_engine")) if f.endswith(".py") and not f.startswith("_")}
-    want |= {f"registry.{t}" for t in ("PLATFORMS", "MODES", "MODEL_TYPES", "DRAFTERS")} | {t.group for t in (registry.PLATFORMS, registry.MODES,
+    want |= {"goethe_engine." + os.path.relpath(os.path.join(d, f), os.path.join(ROOT, "goethe_engine"))[:-3].replace(os.sep, ".")
+             for d, _, fs in os.walk(os.path.join(ROOT, "goethe_engine")) for f in fs if f.endswith(".py") and not f.startswith("_")}
+    want |= {f"plugins.{t}" for t in ("PLATFORMS", "MODES", "MODEL_TYPES", "DRAFTERS")} | {t.group for t in (registry.PLATFORMS, registry.MODES,
                                                                                                          registry.MODEL_TYPES, registry.DRAFTERS)}
     assert not want - every, f"STABILITY.md does not name {sorted(want - every)}"
     dup = [n for n in every if sum(n in v for v in named.values()) > 1]
     assert not dup, f"named in two lists: {dup}"
-    assert {"Mode", "goethe_engine.rl", "goethe_engine.mesh", "goethe_engine.replicas", "receipt"} <= named["experimental"]
+    assert {"Mode", "goethe_engine.modes.rl", "goethe_engine.backends.mesh", "goethe_engine.backends.replicas", "receipt"} <= named["experimental"]

@@ -8,8 +8,8 @@ import math
 import mlx.core as mx
 import numpy as np
 
-from .backend import Caps, KVGeometry
-from .spec import depths, path
+from ..core.backend import Caps, KVGeometry
+from ..core.spec import depths, path
 
 
 def rms(x):

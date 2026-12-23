@@ -18,12 +18,14 @@ from http.server import ThreadingHTTPServer
 
 import pytest
 
-from goethe_engine import api, conformance as C, serve
-from goethe_engine.tokenizer import ByteTokenizer
+from goethe_engine.serve import handler as SH, server as SS
+from goethe_engine import api, conformance as C
+from goethe_engine.core import params
+from goethe_engine.text.tokenizer import ByteTokenizer
 
 REAL = os.environ.get("CONF_PACK")
 TRIALS = int(os.environ.get("CONF_TRIALS", "50"))
-ERRORS = json.load(open(os.path.join(os.path.dirname(serve.__file__), "spec", "errors.json")))["codes"]
+ERRORS = json.load(open(os.path.join(params.SPEC, "errors.json")))["codes"]
 
 
 class ModTok(ByteTokenizer):
@@ -59,7 +61,7 @@ def subject(request, tmp_path_factory, key, mocklib):
                      trusted=(keyid,) if keyid else None, device=int(os.environ.get("CONF_DEVICE", "0")))
         tok = None
         if os.environ.get("CONF_TOKENIZER"):
-            from goethe_engine.tokenizer import HFTokenizer
+            from goethe_engine.text.tokenizer import HFTokenizer
             tok = HFTokenizer(os.environ["CONF_TOKENIZER"])
         yield Subject("pack", m, tok, min(m.backend.max_len, 512))
         m.close()
@@ -86,7 +88,7 @@ def test_the_pack_s_backend_conforms(subject, prop):
 
 def test_the_reference_backend_conforms():
     """The same check on the CPU reference model: a second backend through the one suite."""
-    from goethe_engine.ref import RefModel, TorchBackend
+    from goethe_engine.backends.ref import RefModel, TorchBackend
     m = RefModel(seed=0)
     r = C.check(lambda: TorchBackend(m, 192, 4, max_seqs=8), ctx=96, lanes=4, trials=6)
     assert r == dict(batch="pass", speculation="skip: no speculative pair", chunks="pass", cache="pass", unique="pass", abort="pass",
@@ -95,7 +97,7 @@ def test_the_reference_backend_conforms():
 
 def test_a_nonconforming_backend_is_named():
     """A backend whose rows depend on the batch beside them fails the batch property, typed."""
-    from goethe_engine.ref import RefModel, TorchBackend
+    from goethe_engine.backends.ref import RefModel, TorchBackend
 
     class Leaky(TorchBackend):
         def step(self, work):
@@ -113,9 +115,9 @@ def test_a_nonconforming_backend_is_named():
 
 def serve_http(s):
     tok = s.tok
-    srv = serve.Server(s.runner(), tok, "conf", s.ctx, None)
+    srv = SS.Server(s.runner(), tok, "conf", s.ctx, None)
     srv.thread.start()
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), type("H", (serve.Handler,), {"srv": srv}))
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), type("H", (SH.Handler,), {"srv": srv}))
     httpd.daemon_threads = True
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     return f"http://127.0.0.1:{httpd.server_address[1]}", srv, httpd

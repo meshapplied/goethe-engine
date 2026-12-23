@@ -32,8 +32,10 @@ import re
 import sys
 from datetime import datetime, timezone
 
-from . import __version__, pack, sign, structure
-from .spec import rounds_off
+from . import manifest as PM, select as PS, verify as PV
+from .. import __version__
+from . import sign, structure
+from ..core.spec import rounds_off
 
 SCHEMA, VERSION = "gc-pack-index", 3
 HEX = re.compile(r"^[0-9a-f]{64}$")
@@ -152,16 +154,16 @@ def entries(path, tier="base", min_engine=__version__, trusted=None, left=None, 
     carries its variant's max_ctx and lanes (pack plan), so a client sizes the model before it downloads the pack, its widest cell
     of each kind (CELLS: ttft, decode, prefix) on that arch when pack check measured one, and the spec cell of each of its pairs there
     (a record of a check without cells has none: the entry is listed without them, named in left). A pack left with no entry is refused. O(variants x buckets)."""
-    f, _, _, size, raw, _, v = pack._open_signed(path, None, None, trusted)
+    f, _, _, size, raw, _, v = PV._open_signed(path, None, None, trusted)
     f.close()
     need(v == 3, f"{path}: pack {v}: this index lists pack 3")
-    m = pack.check_manifest(raw)
+    m = PV.check_manifest(raw)
     # an engine older than a required feature ignores requires: the entry never offers the pack to it
-    min_engine = max([min_engine] + [pack.FEATURES[f] for f in m.get("requires", [])], key=lambda s: vtuple(s, "--min-engine"))
-    sig = json.loads(pack.read_capped(path + ".sig", sign.MAX_SIG))
-    by, out, ok = {b["id"]: b for b in m["buckets"]}, [], pack.checks(path, hashlib.sha256(raw).hexdigest())
-    day_one = pack.semver(m["abi"])[1] >= 5
-    plan = {x["id"]: x for x in pack.plan(m)}
+    min_engine = max([min_engine] + [PM.FEATURES[f] for f in m.get("requires", [])], key=lambda s: vtuple(s, "--min-engine"))
+    sig = json.loads(PV.read_capped(path + ".sig", sign.MAX_SIG))
+    by, out, ok = {b["id"]: b for b in m["buckets"]}, [], PV.checks(path, hashlib.sha256(raw).hexdigest())
+    day_one = PM.semver(m["abi"])[1] >= 5
+    plan = {x["id"]: x for x in PS.plan(m)}
     left = [] if left is None else left
     for vid in sorted({b["variant"] for b in m["buckets"] if b["role"] == "target"}):
         drafters = sorted({by[s["drafter"]]["variant"] for s in m.get("spec", []) if s.get("target") in by and s.get("drafter") in by
@@ -219,8 +221,8 @@ def build(packs, serial, expires, key, out, tier="base", min_engine=__version__,
     sigb = sign.sign_digest(hashlib.sha256(raw).hexdigest(), key)
     verify(raw, sigb, now=now, trusted=(json.loads(sigb)["keyid"],))
     os.makedirs(out, exist_ok=True)
-    pack._atomic(os.path.join(out, "index.json"), [raw])
-    pack._atomic(os.path.join(out, "index.sig"), [sigb])
+    PV._atomic(os.path.join(out, "index.json"), [raw])
+    PV._atomic(os.path.join(out, "index.sig"), [sigb])
     return ix
 
 
@@ -254,10 +256,10 @@ def projector(path):
 def match_dir(ix, model_dir, arch, engine_version=__version__, tier=None):
     """The entries for this arch, ABI, runtime and engine version one of whose variant structures a file set of model_dir has
     (header-only), best first (see RT_PREF); each carries "variant": the matching variant id."""
-    ev, la = vtuple(engine_version, "engine version"), pack.semver(pack.ABI)[0]
+    ev, la = vtuple(engine_version, "engine version"), PM.semver(PM.ABI)[0]
     memo, sets, hit = {}, model_sets(model_dir), []
     for e in ix["entries"]:
-        if not (e["arch"] == arch and e["abi_major"] == la and e["runtime"]["version"] in pack.RUNTIMES.get(e["runtime"]["kind"], ())
+        if not (e["arch"] == arch and e["abi_major"] == la and e["runtime"]["version"] in PM.RUNTIMES.get(e["runtime"]["kind"], ())
                 and vtuple(e["min_engine"], "min_engine") <= ev and (tier is None or e["tier"] == tier)):
             continue
         found = None
@@ -317,14 +319,14 @@ def main(argv, trusted=None):
     try:
         if a.cmd == "build":
             need(a.pack and a.serial and a.expires and a.key and a.out, "build needs --pack, --serial, --expires, --key and --out")
-            base = (pack.read_capped(a.index), pack.read_capped(a.sig, sign.MAX_SIG)) if a.index else None
+            base = (PV.read_capped(a.index), PV.read_capped(a.sig, sign.MAX_SIG)) if a.index else None
             left = []
             ix = build(a.pack, a.serial, a.expires, a.key, a.out, a.tier or "base", a.min_engine, trusted=trusted, base=base, drop=a.drop, left=left, untested=a.untested)
             print(json.dumps(dict(serial=ix["serial"], expires=ix["expires"], entries=len(ix["entries"]), out=a.out,
                                   left_out=left)))
             return 0
         need(a.index and a.sig, f"{a.cmd} needs --index and --sig")
-        ix, kid = verify(pack.read_capped(a.index), pack.read_capped(a.sig, sign.MAX_SIG) if os.path.lexists(a.sig) else None,
+        ix, kid = verify(PV.read_capped(a.index), PV.read_capped(a.sig, sign.MAX_SIG) if os.path.lexists(a.sig) else None,
                          a.last_serial, when(a.now, "--now") if a.now else None, trusted)
         if a.cmd == "verify":
             print(json.dumps(dict(serial=ix["serial"], expires=ix["expires"], keyid=kid, entries=len(ix["entries"]))))
@@ -336,6 +338,6 @@ def main(argv, trusted=None):
             return 3
         print(json.dumps(hit[0], indent=1, sort_keys=True))
         return 0
-    except (IndexError_, pack.PackError, OSError) as e:
+    except (IndexError_, PM.PackError, OSError) as e:
         print(f"goethe-engine: index REFUSED: {e}", file=sys.stderr)
         return 1

@@ -1,7 +1,7 @@
 import heapq
 import random
 
-from goethe_engine.kv import BlockPool, RadixCache
+from goethe_engine.core.kv import BlockPool, RadixCache
 
 
 def build(n=32, bs=2):

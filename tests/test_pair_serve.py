@@ -8,17 +8,18 @@ import pytest
 pytest.importorskip("xgrammar")
 from pairfake import PairFake  # noqa: E402
 from test_serve import call  # noqa: E402
-from goethe_engine import Config, Engine, serve  # noqa: E402
-from goethe_engine.tokenizer import ByteTokenizer  # noqa: E402
+from goethe_engine.serve import handler as SH, server as SS  # noqa: E402
+from goethe_engine import Config, Engine
+from goethe_engine.text.tokenizer import ByteTokenizer  # noqa: E402
 
 
 @pytest.fixture(scope="module")
 def pair():
     tok = ByteTokenizer()
     be = PairFake(blocks=400, bs=4, vocab=tok.vocab_size, lanes=4)
-    s = serve.Server(Engine(be, Config(max_model_len=300), eos_ids=tok.eos_ids), tok, "pair", 300, None)
+    s = SS.Server(Engine(be, Config(max_model_len=300), eos_ids=tok.eos_ids), tok, "pair", 300, None)
     s.thread.start()
-    httpd = __import__("http.server").server.ThreadingHTTPServer(("127.0.0.1", 0), type("H", (serve.Handler,), {"srv": s}))
+    httpd = __import__("http.server").server.ThreadingHTTPServer(("127.0.0.1", 0), type("H", (SH.Handler,), {"srv": s}))
     httpd.daemon_threads = True
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{httpd.server_address[1]}", s, be

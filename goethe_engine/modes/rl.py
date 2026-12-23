@@ -8,10 +8,10 @@ import math
 import threading
 from dataclasses import replace
 
-from . import numerics_kw as NK
-from .engine import Mode
-from .sampling import SamplingParams
-from .errors import DeviceFault, EngineError, InvalidParameter, Refused, UnsupportedParameter
+from ..core import numerics as NK
+from ..core.engine import Mode
+from ..core.sampling import SamplingParams
+from ..core.errors import DeviceFault, EngineError, InvalidParameter, Refused, UnsupportedParameter
 
 # parameter -> the value that leaves the sampling distribution the model's own softmax, the one whose log the mode returns
 OWN = dict(temperature=1.0, top_p=1.0, top_k=0, min_p=0.0, repetition_penalty=1.0, presence_penalty=0.0, frequency_penalty=0.0, logit_bias=(),
@@ -162,7 +162,7 @@ class Update:
 
 def parser():
     import argparse
-    from . import numerics_kw
+    from ..core import numerics as numerics_kw
     ap = argparse.ArgumentParser(prog="goethe-engine rl check")
     ap.add_argument("--ref", action="store_true", help="the CPU reference model")
     ap.add_argument("--pack", metavar="FILE")
@@ -180,15 +180,15 @@ def main(argv):
     the open is refused."""
     import json
     import sys
-    from . import serve
-    from .errors import EngineError
+    from ..serve import cli as SC
+    from ..core.errors import EngineError
     a = parser().parse_args(argv)
-    sa = serve.parser().parse_args([])
+    sa = SC.parser().parse_args([])
     sa.mode = "rl"
     for k in ("ref", "pack", "weights", "numerics", "device"):
         setattr(sa, k, getattr(a, k))
     try:
-        r = check(serve.build(sa)[0], requests=a.requests, tokens=a.tokens, tol=a.tol)
+        r = check(SC.build(sa)[0], requests=a.requests, tokens=a.tokens, tol=a.tol)
     except (EngineError, RuntimeError, SystemExit) as x:
         print(f"goethe-engine: rl check: {x}", file=sys.stderr)
         return 1

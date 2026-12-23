@@ -7,10 +7,11 @@ import urllib.request
 import pytest
 import torch
 
-from goethe_engine import registry as R, serve
-from goethe_engine.sampling import SamplingParams
-from goethe_engine.scheduler import Config
-from goethe_engine.seq2seq import GcSeq2Seq, RefSeq2Seq, RefSeq2SeqBackend, Seq2SeqRunner
+from goethe_engine.serve import cli as SC
+from goethe_engine import plugins as R
+from goethe_engine.core.sampling import SamplingParams
+from goethe_engine.core.scheduler import Config
+from goethe_engine.models.seq2seq import GcSeq2Seq, RefSeq2Seq, RefSeq2SeqBackend, Seq2SeqRunner
 
 
 def frames(seed, T):
@@ -74,8 +75,8 @@ def test_gc_backend_refuses_a_library_without_seq2seq(toy, key):
 
 
 def test_v1_audio_transcriptions():
-    args = serve.parser().parse_args(["--ref", "--ref-type", "encoder-decoder", "--port", "0", "--context-length", "40"])
-    httpd, s = serve.make_server(args)
+    args = SC.parser().parse_args(["--ref", "--ref-type", "encoder-decoder", "--port", "0", "--context-length", "40"])
+    httpd, s = SC.make_server(args)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{httpd.server_address[1]}"
 
@@ -118,16 +119,17 @@ def test_a_transcription_samples_only_where_pack_check_proved_it(tmp_path, key, 
     its tokens are the host sampler's. Without a record, or with a failed one (a device sampler one step off), a temperature is
     refused naming it; greedy always answers."""
     import numpy as np
-    from goethe_engine import pack as P, sign
+    from goethe_engine.pack import cli as PC, select as PS
+    from goethe_engine.pack import sign
     from goethe_engine.api import Model
     for k, v in env.items():
         monkeypatch.setenv(k, v)
     pack, w = seq2seq_pack(tmp_path, key, mocklib, monkeypatch)
     monkeypatch.setattr(sign, "TRUSTED_KEY_IDS", (key.kid,))
-    monkeypatch.setattr(P, "device", lambda i=None: dict(platform="cuda", name="toy", cc="12.0", sms=170, smem_block=1, cuda="12.8", arch_ok=P.cuda_arch_ok))
+    monkeypatch.setattr(PS, "device", lambda i=None: dict(platform="cuda", name="toy", cc="12.0", sms=170, smem_block=1, cuda="12.8", arch_ok=PS.cuda_arch_ok))
     if record:
         with pytest.raises(SystemExit) as done:
-            P.main(["check", pack, "--weights", w, "--sku", "mock"])
+            PC.main(["check", pack, "--weights", w, "--sku", "mock"])
         r = json.load(open(pack + ".check.json"))["arches"]["sm_120a"]
         bid = r["targets"][0]
         assert done.value.code == (record == "fails") and r.get("sampled") == ([bid] if record == "passes" else None), r
@@ -138,8 +140,8 @@ def test_a_transcription_samples_only_where_pack_check_proved_it(tmp_path, key, 
         r = mo.with_config(None).runner
         r.add_request(0, [1, 2], SamplingParams(max_tokens=8, temperature=1.0, seed=3), frames=f)
         host = [t for _ in iter(r.has_work, False) for o in r.step() for t in o.token_ids]
-    args = serve.parser().parse_args(["--pack", pack, "--weights", w, "--port", "0", "--max-running-requests", "2"])
-    httpd, s = serve.make_server(args)
+    args = SC.parser().parse_args(["--pack", pack, "--weights", w, "--port", "0", "--max-running-requests", "2"])
+    httpd, s = SC.make_server(args)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     def call(body):
         req = urllib.request.Request(f"http://127.0.0.1:{httpd.server_address[1]}/v1/audio/transcriptions", data=json.dumps(body).encode())
@@ -164,7 +166,7 @@ def test_a_gc_transcription_encodes_its_audio_on_the_async_step_and_a_bad_one_fa
     """The mock runtime steps asynchronously (GC_L_ASYNC): each sequence's frames are still encoded before its first step, so other
     audio gives other tokens; an encode that fails is that request's error (RequestFault: the step ran nothing), the others run."""
     import numpy as np
-    from goethe_engine import sign
+    from goethe_engine.pack import sign
     from goethe_engine.api import Model
     monkeypatch.setattr(sign, "TRUSTED_KEY_IDS", (key.kid,))
     pack, w = seq2seq_pack(tmp_path, key, mocklib, monkeypatch)

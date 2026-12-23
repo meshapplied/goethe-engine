@@ -18,9 +18,9 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
-from .errors import DeviceFault, Refused
-from .pack import MESH_AXES
-from .spec import caps_of
+from ..core.errors import DeviceFault, Refused
+from ..pack.manifest import MESH_AXES
+from ..core.spec import caps_of
 
 
 class MeshDivergence(DeviceFault):

@@ -7,7 +7,10 @@ import shutil
 
 import pytest
 
-from goethe_engine import build as B, index as I, pack as P, sign
+from goethe_engine.pack import build as B
+from goethe_engine import check as CK
+from goethe_engine.pack import cli as PC, manifest as PM, select as PS, verify as PV
+from goethe_engine.pack import index as I, sign
 from test_build import spec_dir
 from test_pack import minor_fields
 from toypack import parts, toy_pack
@@ -56,7 +59,7 @@ def test_entries_per_arch_and_target_with_the_drafter_and_the_index_verifies_and
     vix, _ = I.verify(raw, sig, trusted=(key.kid,))
     hit = I.match_dir(vix, str(d), "sm_120a")
     assert hit and hit[0]["variant"] == "q4" and hit[0]["file"] == "toy.gcpack"
-    pl = {x["id"]: x for x in P.plan(P.check_manifest(P._open_signed(pack, None, None, (key.kid,))[4]))}["q4"]
+    pl = {x["id"]: x for x in PS.plan(PV.check_manifest(PV._open_signed(pack, None, None, (key.kid,))[4]))}["q4"]
     assert [(e["max_ctx"], e["lanes"]) for e in vix["entries"]] == [(pl["max_ctx"], pl["lanes"])] * 2, "each entry carries its variant's plan numbers"
     with pytest.raises(I.IndexError_, match="max_ctx and lanes"):
         I.validate_entry(dict(vix["entries"][0], lanes=0), 0)
@@ -82,7 +85,7 @@ def test_a_target_lists_only_the_drafters_paired_with_it(tmp_path, key, mocklib)
 def test_a_pack_without_sources_is_refused_and_nothing_is_written(tmp_path, key, mocklib):
     m, data = parts(toy_pack(str(tmp_path / "src"), key, mocklib, sign=False)[0])
     old = str(tmp_path / "old.gcpack")
-    P.write(old, m, data.values())
+    PV.write(old, m, data.values())
     key.sign_pack(old)
     with pytest.raises(I.IndexError_, match="no source"):
         I.build([old], 9, EXPIRES, key.priv, str(tmp_path / "site"), trusted=(key.kid,))
@@ -108,10 +111,10 @@ def test_index_build_cli_then_verify(tmp_path, key, mocklib, capsys):
 
 def test_a_pack_not_signed_by_a_trusted_key_is_refused(tmp_path, key, mocklib):
     pack, _ = spec_pack(tmp_path, key, mocklib)
-    with pytest.raises(P.PackError, match="key"):
+    with pytest.raises(PM.PackError, match="key"):
         I.entries(pack, trusted=("0" * 16,))
     open(pack + ".sig", "w").write("{}")
-    with pytest.raises(P.PackError):
+    with pytest.raises(PM.PackError):
         I.entries(pack, trusted=(key.kid,))
 
 
@@ -135,9 +138,9 @@ def test_a_current_index_keeps_its_other_entries_and_the_serial_must_go_up(tmp_p
 def test_pack_sign_writes_a_signature_that_verifies(tmp_path, key, mocklib, capsys):
     toy, _ = spec_pack(tmp_path, key, mocklib)
     os.remove(toy + ".sig")
-    P.main(["sign", toy, "--key", key.priv])
+    PC.main(["sign", toy, "--key", key.priv])
     assert json.loads(capsys.readouterr().out)["keyid"] == key.kid
-    P.verify(toy, trusted=(key.kid,))
+    PV.verify(toy, trusted=(key.kid,))
 
 
 
@@ -145,7 +148,7 @@ def attest(pack, failures=(), arches=None, engine=None):
     """A pack check record for each arch of the pack (or those given), as pack check writes it on each arch's device (engine: the
     goethe-engine that ran it; records from before 0.3.12 name none)."""
     import hashlib
-    raw = P.read_container_v(open(pack, "rb"), os.path.getsize(pack))[3]
+    raw = PV.read_container_v(open(pack, "rb"), os.path.getsize(pack))[3]
     m = json.loads(raw)
     rec = {b["requires"]["arch"]: dict(pairs=[s["target"] for s in m["spec"]], failures=list(failures), **({"engine": engine} if engine else {}))
            for b in m["buckets"] if arches is None or b["requires"]["arch"] in arches}
@@ -168,9 +171,9 @@ def test_a_spec_pack_is_listed_only_on_the_arches_its_check_passed(tmp_path, key
 
 
 def test_min_engine_is_raised_to_the_first_engine_with_every_required_feature(tmp_path, key, mocklib):
-    f = sorted(P.FEATURES)[0]
+    f = sorted(PM.FEATURES)[0]
     assert {e["min_engine"] for e in I.entries(spec_pack(tmp_path / "a", key, mocklib, requires=[f])[0], trusted=(key.kid,), min_engine="0.3.0")} \
-        == {P.FEATURES[f]}, "an engine before the feature ignores requires: never offered the pack"
+        == {PM.FEATURES[f]}, "an engine before the feature ignores requires: never offered the pack"
     assert {e["min_engine"] for e in I.entries(spec_pack(tmp_path / "b", key, mocklib, requires=[])[0], trusted=(key.kid,), min_engine="0.3.0")} \
         == {"0.3.0"}, "requires [] needs nothing"
 
@@ -188,9 +191,9 @@ def test_min_engine_is_never_below_the_engine_that_ran_the_pack_check(tmp_path, 
 def test_pack_check_records_the_engine_that_ran_it(tmp_path, key, mocklib, monkeypatch):
     from goethe_engine import __version__
     pack, w, dw = toy_pack(str(tmp_path), key, mocklib, spec=True)
-    monkeypatch.setattr(B, "check", lambda *a, **k: dict(arch="sm_120a", pairs=["t"], failures=[]))
+    monkeypatch.setattr(CK, "check", lambda *a, **k: dict(arch="sm_120a", pairs=["t"], failures=[]))
     with pytest.raises(SystemExit) as done:
-        P.main(["check", pack, "--weights", w, dw])
+        PC.main(["check", pack, "--weights", w, dw])
     assert done.value.code == 0
     assert json.load(open(pack + ".check.json"))["arches"]["sm_120a"] == dict(pairs=["t"], failures=[], engine=__version__)
 
@@ -223,7 +226,7 @@ def test_pack_check_passes_a_round_that_samples_and_fails_one_that_ignores_or_re
         monkeypatch.setenv("GCK_MOCK_SPEC", mode)
     alone = lambda m: m["buckets"].append(dict(m["buckets"][0], id="target.mock.K1.2.256", ncol=2, batch=True, io=None))
     p, w, dw = toy_pack(str(tmp_path), key, mocklib, spec=True, mutate=alone)
-    r = B.check(p, w, dw, trusted=(key.kid,), sku="mock")
+    r = CK.check(p, w, dw, trusted=(key.kid,), sku="mock")
     assert r["pairs"] and (not r["failures"]) == ok, r
 
 
@@ -243,13 +246,13 @@ def test_pack_check_proves_a_chunked_prefill_and_a_declared_restore(tmp_path, ke
         if declare:
             m["buckets"][0]["spec_caps"] = dict(m["buckets"][0]["spec_caps"], state_restore=True)
     p, w, dw = toy_pack(str(tmp_path), key, mocklib, spec=True, mutate=mutate)
-    f = B.check(p, w, dw, trusted=(key.kid,), sku="mock")["failures"]
+    f = CK.check(p, w, dw, trusted=(key.kid,), sku="mock")["failures"]
     assert (not f) if fails is None else any(fails in x for x in f), f
 
 
 def test_a_refused_decode_class_costs_only_its_class(tmp_path, key, mocklib, monkeypatch):
     """A decode class whose requests the engine refuses (ValueError) is a named failure; the other classes are still recorded."""
-    from goethe_engine.engine import Engine
+    from goethe_engine.core.engine import Engine
     add = Engine.add_request
 
     def refuse(self, rid, prompt, params, *a, **kw):
@@ -261,7 +264,7 @@ def test_a_refused_decode_class_costs_only_its_class(tmp_path, key, mocklib, mon
     B.build(sp, pack, key.priv, cuda="12.8")
     monkeypatch.setattr(sign, "TRUSTED_KEY_IDS", (key.kid,))
     with pytest.raises(SystemExit):
-        P.main(["check", pack, "--weights", str(tmp_path / "s" / "w.gguf"), "--sku", "mock", "--cells"])
+        PC.main(["check", pack, "--weights", str(tmp_path / "s" / "w.gguf"), "--sku", "mock", "--cells"])
     r = json.load(open(pack + ".check.json"))["arches"]["sm_120a"]
     assert any("temperature 0.7" in f and "refused" in f for f in r["failures"]), r["failures"]
     assert all([c["temperature"] for c in x["by"]] == [1.0, 0.0] for x in r["decode"].values()), r["decode"]
@@ -289,7 +292,7 @@ def test_pack_check_proves_a_pack_without_pairs_and_index_build_lists_it_only_wh
     assert I.entries(pack, trusted=(key.kid,)), "a pack without pairs and without a record is listed, as before pack check covered it"
     monkeypatch.setattr(sign, "TRUSTED_KEY_IDS", (key.kid,))
     with pytest.raises(SystemExit) as done:
-        P.main(["check", pack, "--weights", str(tmp_path / "s" / "w.gguf"), "--sku", "mock", "--cells" if cells else "--no-cells"])
+        PC.main(["check", pack, "--weights", str(tmp_path / "s" / "w.gguf"), "--sku", "mock", "--cells" if cells else "--no-cells"])
     r = json.load(open(pack + ".check.json"))["arches"]["sm_120a"]
     assert done.value.code == int(bool(fails)) and r["pairs"] == [] and r["targets"] == ["target.mock.K1.2.256", "target.mock.K1.8.256"], r
     assert (not r["failures"]) if fails is None else any(fails in f for f in r["failures"]), r
@@ -337,7 +340,7 @@ def test_pack_check_proves_a_pack_without_pairs_and_index_build_lists_it_only_wh
                                      ({1: 0.9}, {}, math.inf)])
 def test_tol_kl_is_the_kl_of_the_tokens_both_list_and_the_rest(a, b, kl):
     lg = lambda d: {k: math.log(v) for k, v in d.items()}
-    assert B.tol_kl(lg(a), lg(b)) == pytest.approx(kl, abs=1e-12)
+    assert CK.tol_kl(lg(a), lg(b)) == pytest.approx(kl, abs=1e-12)
 
 
 @pytest.mark.parametrize("env,fails", [({}, False), ({"GCK_MOCK_BATCH_NOISE": "1"}, False), ({"GCK_MOCK_ROW0": "1"}, True)])
@@ -351,16 +354,16 @@ def test_pack_check_proves_each_lane_of_a_tolerance_batch_reads_its_own_state(tm
     json.dump(spec, open(sp, "w"))
     pack = str(tmp_path / "toy.gcpack")
     B.build(sp, pack, key.priv, cuda="12.8")
-    r = B.check(pack, str(tmp_path / "s" / "w.gguf"), trusted=(key.kid,), sku="mock")
+    r = CK.check(pack, str(tmp_path / "s" / "w.gguf"), trusted=(key.kid,), sku="mock")
     assert r["targets"] == ["target.mock.K1.2.256", "target.mock.K1.8.256"] and sorted(r["tol"]) == r["targets"], r
     assert bool(r["failures"]) == fails and all("a lane computes on state that is not its own" in f for f in r["failures"]), r
-    assert all((x > B.TOL_KL) == fails for x in r["tol"].values()) and (fails or "GCK_MOCK_BATCH_NOISE" not in env or max(r["tol"].values()) > 0), r
+    assert all((x > CK.TOL_KL) == fails for x in r["tol"].values()) and (fails or "GCK_MOCK_BATCH_NOISE" not in env or max(r["tol"].values()) > 0), r
 
 
 def test_pack_check_of_a_paired_pack_needs_its_drafter(tmp_path, key, mocklib):
     pack, w, _ = toy_pack(str(tmp_path), key, mocklib, spec=True)
     with pytest.raises(SystemExit, match="TARGET DRAFTER for a pack with speculative pairs"):
-        P.main(["check", pack, "--weights", w])
+        PC.main(["check", pack, "--weights", w])
 
 
 def day_one_pack(tmp_path, key, mocklib, spec=False, **caps):
@@ -373,7 +376,7 @@ def day_one_pack(tmp_path, key, mocklib, spec=False, **caps):
         for b in m["buckets"]:
             if b["role"] == "target" and (not spec or b["id"] == m["spec"][0]["target"]):
                 b["spec_caps"].update(caps)
-                b["invariant_over"] = P.invariant_over(b)
+                b["invariant_over"] = PM.invariant_over(b)
     return toy_pack(str(tmp_path), key, mocklib, abi="3.5.0", spec=spec, mutate=mutate)
 
 
@@ -392,7 +395,7 @@ def test_pack_check_proves_what_each_minor_5_target_declares(tmp_path, key, mock
     for k, v in env.items():
         monkeypatch.setenv(k, v)
     pack, w, _ = day_one_pack(tmp_path, key, mocklib, **caps)
-    r = B.check(pack, w, trusted=(key.kid,), sku="mock")
+    r = CK.check(pack, w, trusted=(key.kid,), sku="mock")
     assert all(any(f in x for x in r["failures"]) for f in fails) and bool(r["failures"]) == bool(fails), r
     assert proved is None or r["proved"] == proved, r
 
@@ -410,7 +413,7 @@ def test_pack_check_proves_what_a_minor_5_pair_declares(tmp_path, key, mocklib, 
     for k, v in dict({"GCK_MOCK_SPEC": "sample"}, **env).items():
         monkeypatch.setenv(k, v)
     pack, w, dw = day_one_pack(tmp_path, key, mocklib, spec=True, **caps)
-    r = B.check(pack, w, dw, trusted=(key.kid,), sku="mock")
+    r = CK.check(pack, w, dw, trusted=(key.kid,), sku="mock")
     assert all(any(f in x for x in r["failures"]) for f in fails) and bool(r["failures"]) == bool(fails), r
     assert proved is None or r["proved"]["target.mock.K1.4v.256"] == proved, r
 
@@ -434,7 +437,7 @@ def test_pack_check_opens_the_pack_once_per_drafter_numerics_and_lanes(tmp_path,
     for k, v in env.items():
         monkeypatch.setenv(k, v)
     pack, w, dw = day_one_pack(tmp_path, key, mocklib, spec=spec, **caps)
-    r = B.check(pack, w, dw if spec else None, trusted=(key.kid,), sku="mock")
+    r = CK.check(pack, w, dw if spec else None, trusted=(key.kid,), sku="mock")
     assert not r["failures"] and len(seen) == len(set(seen)) and {x[1] for x in seen} == {"invariant"} and f"opened the pack {len(seen)} times" in capsys.readouterr().err, seen
 
 
@@ -451,7 +454,7 @@ def test_pack_check_reopens_a_handle_a_proof_left_with_a_request_in_flight(monke
         with_config = lambda self, config: self
         __exit__ = lambda self, *a: None
     monkeypatch.setattr(api, "Model", Handle)
-    with B.handles("p", "w", None, None) as model:
+    with CK.handles("p", "w", None, None) as model:
         with model(None, "invariant") as mo:
             mo.busy = True   # a failed proof's requests stay queued on this handle's runner
         for _ in range(2):
@@ -468,7 +471,7 @@ def test_pack_check_splits_a_prompt_before_its_last_token_and_at_its_last_block_
     for k, v in env.items():
         monkeypatch.setenv(k, v)
     pack, w, _ = day_one_pack(tmp_path, key, mocklib)
-    r = B.check(pack, w, trusted=(key.kid,), sku="mock")
+    r = CK.check(pack, w, trusted=(key.kid,), sku="mock")
     split = [f"{t}: a prompt continues differently whole and {split} (invariant numerics)" for t in r["targets"]]
     assert set(split) <= set(r["failures"]) and not any("16-token chunks" in f for f in r["failures"]), r
 
@@ -483,7 +486,7 @@ def test_pack_check_runs_every_pair_of_the_arch_and_a_broken_second_pair_fails(t
     monkeypatch.setattr(sign, "TRUSTED_KEY_IDS", (key.kid,))
     pack, d = spec_pack(tmp_path, key, mocklib, attested=False, alone=True, second_pair=second)
     with pytest.raises(SystemExit) as done:
-        P.main(["check", pack, "--weights", str(d / "w.gguf"), str(d / "d.gguf"), "--sku", "mock"])
+        PC.main(["check", pack, "--weights", str(d / "w.gguf"), str(d / "d.gguf"), "--sku", "mock"])
     r = json.load(open(pack + ".check.json"))["arches"]["sm_120a"]
     assert r["pairs"] == ["target.mock.K1.8v.256"] + ["target.mock.K1.8w.256"] * second, r
     assert done.value.code == bad and bool(r["failures"]) == bad and all(f.startswith("target.mock.K1.8w.256: ") for f in r["failures"]), r
@@ -507,7 +510,7 @@ def test_a_pair_opens_by_its_target_bucket_and_a_bucket_that_is_no_target_is_ref
     alone = next(b["id"] for b in m["buckets"] if b["role"] == "target" and b["id"] not in {s["target"] for s in m["spec"]})
     with Model(pack, w, drafter=dw, sku="mock", trusted=(key.kid,), bucket="target.mock.K1.8w.256") as mo:
         assert mo.backend.spec and mo.backend.bucket["id"] == "target.mock.K1.8w.256"
-    with pytest.raises(P.PackError, match=f"no pair of target {alone} opens"):
+    with pytest.raises(PM.PackError, match=f"no pair of target {alone} opens"):
         Model(pack, w, drafter=dw, sku="mock", trusted=(key.kid,), bucket=alone)
 
 
@@ -516,7 +519,7 @@ def test_pack_check_proves_a_prefix_hit_continues_as_cold(tmp_path, key, mocklib
     target, at B=1 and at B = min(8, lanes), with the first differing run named."""
     monkeypatch.setenv("GCK_MOCK_HIT_SKEW", "1")
     pack, w, _ = day_one_pack(tmp_path, key, mocklib)
-    r = B.check(pack, w, trusted=(key.kid,), sku="mock")
+    r = CK.check(pack, w, trusted=(key.kid,), sku="mock")
     hit = {f"target.mock.K1.{n}.256: a request that hits a cached prefix continues unlike it cold (B={b}, greedy)" for n in (2, 8) for b in (1, n)}
     assert hit <= set(r["failures"]) and not any("16-token chunks" in f or "split" in f for f in r["failures"]), r
 
@@ -527,7 +530,7 @@ def test_a_turn_resumed_from_a_checkpoint_on_a_toy_pack_continues_as_cold(tmp_pa
     another conversation runs on the slot, turn 2 (turn 1 up to there, a new last message) resumes there and samples, greedy and seeded,
     what a cold run samples; a runtime that restores the state wrong differs."""
     from goethe_engine import Config, Engine, SamplingParams as SP
-    from goethe_engine.gc_c import GcBackend
+    from goethe_engine.backends.gc.backend import GcBackend
     for k, v in dict(env, GCK_MOCK_SPEC="sample", GCK_MOCK_SPEC_STATE="1").items():
         monkeypatch.setenv(k, v)
     p, w, dw = toy_pack(str(tmp_path), key, mocklib, spec=True, mutate=lambda m: m["buckets"][0]["spec_caps"].update(state_restore=True))

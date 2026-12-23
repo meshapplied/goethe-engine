@@ -13,9 +13,10 @@ import threading
 
 import numpy as np
 
-from . import numerics_kw as NK, pack as P
-from .errors import DeviceFault
-from .gc_c import OPEN_NO_CHECK, OpenParams, StepIn, Work, arr
+from ..pack import branch as PB, manifest as PM, select as PS, verify as PV
+from ..core import numerics as NK
+from ..core.errors import DeviceFault
+from ..backends.gc.abi import OPEN_NO_CHECK, OpenParams, StepIn, Work, arr
 
 L_EMBED = 1 << 4
 S_HOST_LOGITS, S_NORMALIZE = 1, 2
@@ -51,7 +52,7 @@ def normalize(x):
 
 def encode_buckets(m):
     """The encode buckets of a manifest (kind "encode")."""
-    return [b for b in m["buckets"] if P.axes(b)[1] == "encode"]
+    return [b for b in m["buckets"] if PM.axes(b)[1] == "encode"]
 
 
 class GcEmbed:
@@ -59,7 +60,7 @@ class GcEmbed:
 
     def __init__(self, pack, weights, *, device=-1, contract=None, sku=None, trusted=None, store=None, numerics=NK.DEFAULT, price=None, allow_broken=False, **_):
         self.h = self.stage = None
-        self.stage = P.stage(pack, trusted=trusted, defer=True, store=store)
+        self.stage = PV.stage(pack, trusted=trusted, defer=True, store=store)
         try:
             self._open(weights, device, contract, sku, numerics, price, allow_broken)
         except BaseException:
@@ -68,12 +69,12 @@ class GcEmbed:
 
     def _open(self, weights, device, contract, sku, numerics, price=None, allow_broken=False):
         ws = [weights] if isinstance(weights, str) else list(weights)
-        want = P.wanted(numerics, single=True)
+        want = PS.wanted(numerics, single=True)
 
         def pick(m, dev):
-            b = P.select(m, sku=sku, dev=dev, contract=contract, want=want, kind="encode")
+            b = PS.select(m, sku=sku, dev=dev, contract=contract, want=want, kind="encode")
             return b, [b], b
-        br = P.open_branch(self.stage, ws, pick, sku=sku, ordinal=device, price=price, allow_broken=allow_broken)
+        br = PB.open_branch(self.stage, ws, pick, sku=sku, ordinal=device, price=price, allow_broken=allow_broken)
         self.m = dict(br.m, buckets=encode_buckets(br.m))
         b = self.bucket = br.bucket
         lib = br.lib
@@ -86,21 +87,21 @@ class GcEmbed:
             f = getattr(L, n)
             f.restype, f.argtypes = res, args
         v = L.gc_abi_version()
-        P.need(v >> 16 == 1 and (v & 0xFFFF) >= 2, f"{lib}: C ABI {v >> 16}.{v & 0xFFFF}, gc_embed needs 1.2+")
+        PM.need(v >> 16 == 1 and (v & 0xFFFF) >= 2, f"{lib}: C ABI {v >> 16}.{v & 0xFFFF}, gc_embed needs 1.2+")
         keep = [arr(C.c_char_p, [os.fsencode(w) for w in ws]), arr(C.c_char_p, [b["id"].encode()])]
         p = OpenParams(C.sizeof(OpenParams), OPEN_NO_CHECK, os.fsencode(self.stage.dir), keep[0], len(ws), device, keep[1], 1, 0,
                        None, None, 0)
         h = C.c_void_p()
         rc = L.gc_open(C.byref(p), C.byref(h))
         if rc:
-            raise P.PackError(f"gc_open {rc}: {(L.gc_last_error(None) or b'').decode()}")
+            raise PM.PackError(f"gc_open {rc}: {(L.gc_last_error(None) or b'').decode()}")
         self.h = h.value
         lo = Layout12(size=C.sizeof(Layout12))
         self._ck(L.gc_layout_get(self.h, C.byref(lo)))
-        P.need(lo.flags & L_EMBED, f"bucket {b['id']}: the library does not report GC_L_EMBED")
+        PM.need(lo.flags & L_EMBED, f"bucket {b['id']}: the library does not report GC_L_EMBED")
         self.layout, self.dim, self.pool = lo, lo.embd_dim, POOLS.get(lo.embd_pool, "none")
         self.max_cols, self.max_seqs, self.max_len = lo.max_cols, lo.max_seqs, lo.max_ctx
-        lim = P.ctx_limit(self.m)
+        lim = PS.ctx_limit(self.m)
         self.max_len = min(self.max_len, lim[0]) if lim else self.max_len
         self.numerics = dict(contract=b["contract"], determinism=b.get("determinism"))
 
@@ -140,14 +141,14 @@ class RefEmbed:
     norm, pooled; one sequence at a time, so a row never depends on the batch."""
 
     def __init__(self, model=None, pool="mean", max_cols=64, max_seqs=8, max_len=64):
-        from .ref import RefModel                  # the reference models are torch (the optional extra)
+        from ..backends.ref import RefModel  # the reference models are torch (the optional extra)
         self.M, self.pool = model or RefModel(), pool
         self.dim, self.max_cols, self.max_seqs, self.max_len = self.M.d, max_cols, max_seqs, max_len
         self.numerics = dict(contract="ref", determinism="exact")
 
     def rows(self, t):
         import torch
-        from .ref import rms
+        from ..backends.ref import rms
         M, T = self.M, len(t)
         x = M.emb[torch.tensor(t)]
         for w in M.layers:
@@ -186,7 +187,7 @@ class EmbedRunner:
         self.thread.start()
 
     def check(self, tokens):
-        P.need(1 <= len(tokens) <= self.be.max_len and len(tokens) <= self.be.max_cols,
+        PM.need(1 <= len(tokens) <= self.be.max_len and len(tokens) <= self.be.max_cols,
                f"input of {len(tokens)} tokens: this model embeds 1 .. {min(self.be.max_len, self.be.max_cols)}")
 
     def batches(self, items):

@@ -4,7 +4,7 @@ import importlib.util
 import os
 
 from goethe_engine import Config, Engine, SamplingParams
-from goethe_engine.gc_c import GcBackend
+from goethe_engine.backends.gc.backend import GcBackend
 from toypack import toy_pack
 
 spec = importlib.util.spec_from_file_location("timeline", os.path.join(os.path.dirname(__file__), "..", "bench", "timeline.py"))

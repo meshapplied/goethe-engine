@@ -4,9 +4,9 @@ import threading
 import pytest
 
 from conftest import FakeBackend, toks
-from goethe_engine import Config, Engine, SamplingParams as P, registry as R
-from goethe_engine.gc_c import GcBackend
-from goethe_engine.replicas import ReplicaSet
+from goethe_engine import Config, Engine, SamplingParams as P, plugins as R
+from goethe_engine.backends.gc.backend import GcBackend
+from goethe_engine.backends.replicas import ReplicaSet
 
 
 class Gated(FakeBackend):
@@ -130,7 +130,7 @@ def test_registry_dp_only():
 
 
 def test_a_replica_set_forwards_only_reads_and_refuses_a_weight_update_typed():
-    from goethe_engine.errors import Refused
+    from goethe_engine.core.errors import Refused
     r = rs(2)
     try:
         assert r.backend is r.engines[0].backend and r.cfg is r.engines[0].cfg and r.mode is None

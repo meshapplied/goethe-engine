@@ -167,7 +167,7 @@ def check(caps, needs, spec_k=0):
 def compatible(caps):
     """{round kind: None if this backend runs it, else the reason} for every device round a pack's spec policy names (pack.POLICIES); a
     host drafter states its own needs (check)."""
-    from .pack import POLICIES
+    from ..pack.manifest import POLICIES
     out = {}
     for k in POLICIES:
         r = check(caps, dict(round=k))

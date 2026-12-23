@@ -1,7 +1,7 @@
 import torch
 
-from goethe_engine.sampling import SamplingParams as P
-from goethe_engine.sampling import sample, uniform
+from goethe_engine.core.sampling import SamplingParams as P
+from goethe_engine.core.sampling import sample, uniform
 
 
 def lg(r=6, v=40, seed=0):
@@ -72,7 +72,7 @@ def test_validate():
 
 def test_large_vocab_fast_path_matches_full_sort():
     import numpy as np
-    from goethe_engine.sampling import _sample_full
+    from goethe_engine.core.sampling import _sample_full
 
     rng = np.random.default_rng(123)
     # Peaked logits, tied boundary, top-p head, top-p flat fallback, pure top-k, top_k=1, and sparse mask
@@ -159,7 +159,7 @@ def test_min_p_keeps_what_the_reference_keeps_and_samples_its_distribution():
     same uniform, on the full-sort path (small vocabulary) and on the head path (2048), alone and with top-k / top-p."""
     import numpy as np
     from transformers import MinPLogitsWarper
-    from goethe_engine.sampling import dist
+    from goethe_engine.core.sampling import dist
     rng = np.random.default_rng(7)
     for v in (40, 2048):
         x = (rng.standard_normal((4, v)) * 3).astype(np.float32)
@@ -180,7 +180,7 @@ def test_penalties_and_logit_bias_edit_rows_as_the_reference_does():
     """The edited row equals the reference bit for bit (float32), and a request samples the edited row: its seeded draw and its greedy
     pick equal those of plain parameters over the reference's row."""
     import numpy as np
-    from goethe_engine.sampling import dist, processed
+    from goethe_engine.core.sampling import dist, processed
     rng = np.random.default_rng(3)
     x = (rng.standard_normal((3, 64)) * 2).astype(np.float32)
     x[:, 5] = 0.0
@@ -202,7 +202,7 @@ def test_penalties_and_logit_bias_edit_rows_as_the_reference_does():
 
 def test_logprobs_are_the_raw_rows_log_softmax_and_its_top_n():
     import numpy as np
-    from goethe_engine.sampling import logprobs
+    from goethe_engine.core.sampling import logprobs
     x = torch.randn(3000, generator=torch.Generator().manual_seed(2)) * 4
     ref = torch.log_softmax(x.double(), 0)
     for n in (0, 1, 5, 20):
@@ -214,7 +214,7 @@ def test_logprobs_are_the_raw_rows_log_softmax_and_its_top_n():
 
 def test_host_parameters_validate():
     import pytest
-    from goethe_engine.sampling import from_request
+    from goethe_engine.core.sampling import from_request
     for bad in (P(min_p=1.5), P(repetition_penalty=0), P(presence_penalty=2.5), P(frequency_penalty=-3), P(logit_bias=((1, 101.0),)),
                 P(logit_bias=((-1, 1.0),)), P(logprobs=21), P(min_tokens=-1)):
         with pytest.raises(ValueError):

@@ -17,15 +17,15 @@ sys.path.insert(0, ROOT)
 import atheris  # noqa: E402
 
 with atheris.instrument_imports():
-    from goethe_engine import pack as P  # noqa: E402
-    from goethe_engine.errors import Refused  # noqa: E402
+    from goethe_engine.pack import verify as PV  # noqa: E402
+    from goethe_engine.core.errors import Refused  # noqa: E402
 
 
 def try_variants(data):
     f = io.BytesIO(data)
     total = len(data)
     try:
-        major, blobs, base, raw, end = P.read_container_v(f, total)
+        major, blobs, base, raw, end = PV.read_container_v(f, total)
     except Refused:
         return
     except (ValueError, TypeError, KeyError, UnicodeDecodeError):
@@ -35,8 +35,8 @@ def try_variants(data):
     # codec) triple once checked, or refused -- never raise anything else.
     for name, entry in (blobs.items() if isinstance(blobs, dict) else []):
         try:
-            off, ln, codec = P.blob_entry(entry, name)
-            P._section(off, ln, total - base, name)
+            off, ln, codec = PV.blob_entry(entry, name)
+            PV._section(off, ln, total - base, name)
         except Refused:
             pass
         except (TypeError, ValueError):
@@ -44,7 +44,7 @@ def try_variants(data):
 
     # The manifest bytes themselves, run through the next real check in the chain.
     try:
-        P.check_manifest(raw)
+        PV.check_manifest(raw)
     except Refused:
         pass
     except (ValueError, TypeError, KeyError):

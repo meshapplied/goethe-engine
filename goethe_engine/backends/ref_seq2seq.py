@@ -5,7 +5,7 @@ from dataclasses import replace
 
 import torch
 
-from .backend import KVGeometry
+from ..core.backend import KVGeometry
 from .ref import RefModel, TorchBackend, rms
 
 

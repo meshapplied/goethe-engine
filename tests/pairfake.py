@@ -5,7 +5,7 @@ from dataclasses import replace
 import torch
 
 from conftest import FakeBackend, V
-from goethe_engine.backend import Caps
+from goethe_engine.core.backend import Caps
 from rtrules import refuse
 
 
@@ -13,7 +13,7 @@ class PairFake(FakeBackend):
 
     @property
     def bucket(self):   # a pack that declares structured (io.params), as brazer's builder will for a pair
-        from goethe_engine.params import schema
+        from goethe_engine.core.params import schema
         return {"io": {"params": schema("generate")["default_declared"] + ["structured"]}}
 
     def __init__(self, blocks=64, bs=4, vocab=V, width=3, lanes=4, bitmask=True):

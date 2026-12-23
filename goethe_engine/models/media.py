@@ -13,8 +13,9 @@ import struct
 
 import numpy as np
 
-from . import numerics_kw as NK, pack as P
-from .errors import DeviceFault
+from ..pack import branch as PB, manifest as PM, select as PS, verify as PV
+from ..core import numerics as NK
+from ..core.errors import DeviceFault
 
 CHUNK_TEXT, CHUNK_AUDIO = 0, 1
 E_CAPACITY = -7
@@ -28,7 +29,7 @@ class Chunk(C.Structure):
 
 def media_buckets(m):
     """The encode buckets of a manifest that declare a media kind (io.media)."""
-    return [b for b in m["buckets"] if P.axes(b)[1] == "encode" and (b.get("io") or {}).get("media")]
+    return [b for b in m["buckets"] if PM.axes(b)[1] == "encode" and (b.get("io") or {}).get("media")]
 
 
 def check_provenance(b, bound):
@@ -40,10 +41,10 @@ def check_provenance(b, bound):
     ver = lambda x: x.get("version") if isinstance(x, dict) else x      # {"version": "M.m.p", ...} or "M.m.p"
     pv, bound = {k: ver(pv.get(k)) for k in PINNED_REF}, {k: ver(bound.get(k)) for k in PINNED_REF}
     miss = [k for k in PINNED_REF if not pv.get(k)]
-    P.need(not miss, f"bucket {b['id']}: a pinned body's provenance lacks {miss}; refused")
-    P.need(pv["pdl"] == "off", f"bucket {b['id']}: provenance pdl {pv['pdl']!r}, a pinned body needs pdl off; refused")
+    PM.need(not miss, f"bucket {b['id']}: a pinned body's provenance lacks {miss}; refused")
+    PM.need(pv["pdl"] == "off", f"bucket {b['id']}: provenance pdl {pv['pdl']!r}, a pinned body needs pdl off; refused")
     bad = {k: (pv[k], bound[k]) for k in PINNED_REF if pv[k] != bound.get(k)}
-    P.need(not bad, f"bucket {b['id']}: body pinned to {', '.join(f'{k} {a}' for k, (a, _) in bad.items())}, this process bound "
+    PM.need(not bad, f"bucket {b['id']}: body pinned to {', '.join(f'{k} {a}' for k, (a, _) in bad.items())}, this process bound "
                     f"{', '.join(f'{k} {c}' for k, (_, c) in bad.items())}; refused (bind the provenance versions first)")
 
 
@@ -70,7 +71,7 @@ class GcMedia:
 
     def __init__(self, pack, weights, *, device=-1, sku=None, trusted=None, store=None, numerics=NK.DEFAULT, price=None, allow_broken=False, **_):
         self.h = self.stage = None
-        self.stage = P.stage(pack, trusted=trusted, defer=True, store=store)
+        self.stage = PV.stage(pack, trusted=trusted, defer=True, store=store)
         try:
             self._open([weights] if isinstance(weights, str) else list(weights), device, sku, numerics, price, allow_broken)
         except BaseException:
@@ -78,24 +79,24 @@ class GcMedia:
             raise
 
     def _open(self, ws, device, sku, numerics, price=None, allow_broken=False):
-        want = P.wanted(numerics, single=True)
+        want = PS.wanted(numerics, single=True)
 
         def pick(m, dev):
-            b = P.select(m, sku=sku, dev=dev, want=lambda x: want(x) and bool((x.get("io") or {}).get("media")), kind="encode")
+            b = PS.select(m, sku=sku, dev=dev, want=lambda x: want(x) and bool((x.get("io") or {}).get("media")), kind="encode")
             return b, [b], b
-        br = P.open_branch(self.stage, ws, pick, sku=sku, ordinal=device, price=price, allow_broken=allow_broken)
+        br = PB.open_branch(self.stage, ws, pick, sku=sku, ordinal=device, price=price, allow_broken=allow_broken)
         self.m, b = dict(br.m, buckets=media_buckets(br.m)), br.bucket
         self.bucket, io = b, b["io"]
         self.io = io
         need = [br.m["model"]["weights"][i]["file"] for i in br.m["variants"][b["variant"]]["weights"]]
-        P.need(len(ws) == len(need) == 2, f"bucket {b['id']}: gcm_open takes the variant's files in model.weights order {need} "
+        PM.need(len(ws) == len(need) == 2, f"bucket {b['id']}: gcm_open takes the variant's files in model.weights order {need} "
                                           f"(projector, text model); {len(ws)} given")
         L = self.L = bind(br.lib)
         v = L.gcm_abi_version()
-        P.need(v >> 16 == 1, f"{b['lib']}: media ABI {v >> 16}.{v & 0xFFFF}, this engine speaks 1.x")
+        PM.need(v >> 16 == 1, f"{b['lib']}: media ABI {v >> 16}.{v & 0xFFFF}, this engine speaks 1.x")
         h = C.c_void_p()
         rc = L.gcm_open(os.fsencode(ws[0]), os.fsencode(ws[1]), max(device, 0), C.byref(h))   # -1 (current device): ordinal 0
-        P.need(rc == 0, f"gcm_open {rc}: {(L.gcm_last_error(None) or b'').decode()}")
+        PM.need(rc == 0, f"gcm_open {rc}: {(L.gcm_last_error(None) or b'').decode()}")
         self.h = h.value
         buf = C.create_string_buffer(4096)
         self._ck(L.gcm_provenance(self.h, buf, len(buf)))
@@ -104,7 +105,7 @@ class GcMedia:
         self.files = ws
         self.n_embd = L.gcm_n_embd(self.h)
         want = (io.get("out") or {}).get("n_embd")
-        P.need(want in (None, self.n_embd), f"bucket {b['id']}: io.out.n_embd {want}, the library reports {self.n_embd}")
+        PM.need(want in (None, self.n_embd), f"bucket {b['id']}: io.out.n_embd {want}, the library reports {self.n_embd}")
         self.media, self.rate = io["media"], (io.get("in") or {}).get("rate")
         self.marker = L.gcm_marker(self.h).decode()
         self.can_decode = bool(io.get("decode")) and hasattr(L, "gcm_decode")
@@ -144,7 +145,7 @@ class GcMedia:
 
     def decode(self, chunks, max_new, greedy=True):
         """Generated ids after the chunks [(kind, ids | rows)], in the library (io.decode)."""
-        P.need(self.can_decode, f"bucket {self.bucket['id']}: no in-library decode (io.decode); the compiled backbone's supplied-rows "
+        PM.need(self.can_decode, f"bucket {self.bucket['id']}: no in-library decode (io.decode); the compiled backbone's supplied-rows "
                                 "prefill is not in this pack")
         keep, cs = [], (Chunk * len(chunks))()
         for c, (k, x) in zip(cs, chunks):
@@ -177,7 +178,7 @@ def read_wav(path, rate=None):
     else:
         with open(path, "rb") as f:
             raw = f.read()
-    P.need(raw[:4] == b"RIFF" and raw[8:12] == b"WAVE", f"{path}: not a RIFF WAVE file")
+    PM.need(raw[:4] == b"RIFF" and raw[8:12] == b"WAVE", f"{path}: not a RIFF WAVE file")
     i, fmt, data = 12, None, None
     while i + 8 <= len(raw):
         tag, n = raw[i:i + 4], struct.unpack("<I", raw[i + 4:i + 8])[0]
@@ -186,11 +187,11 @@ def read_wav(path, rate=None):
         elif tag == b"data":
             data = raw[i + 8:i + 8 + n]
         i += 8 + n + (n & 1)
-    P.need(fmt and data is not None, f"{path}: no fmt or data chunk")
+    PM.need(fmt and data is not None, f"{path}: no fmt or data chunk")
     code, ch, sr, _, _, bits = fmt
-    P.need(rate is None or sr == rate, f"{path}: {sr} Hz, the bucket takes {rate} Hz (resample first)")
+    PM.need(rate is None or sr == rate, f"{path}: {sr} Hz, the bucket takes {rate} Hz (resample first)")
     dt = {(1, 16): ("<i2", 32768.0), (1, 32): ("<i4", 2147483648.0), (3, 32): ("<f4", 1.0)}.get((code, bits))
-    P.need(dt, f"{path}: WAV format {code} with {bits} bits is not read here")
+    PM.need(dt, f"{path}: WAV format {code} with {bits} bits is not read here")
     x = np.frombuffer(data[:len(data) // (bits // 8) * (bits // 8)], dt[0]).astype(np.float32) / dt[1]
     return x.reshape(-1, ch).mean(1) if ch > 1 else x
 
@@ -201,7 +202,7 @@ class TextModel:
     (tokenizer.ggml.tokens; control tokens skipped) and the piece encoding (tokenizer.ggml.model: gpt2 byte-level, else sentencepiece)."""
 
     def __init__(self, path):
-        from . import structure
+        from ..pack import structure
         kv, _ = structure.gguf_header(path)
         self.template, self.kind = kv.get("tokenizer.chat_template"), kv.get("tokenizer.ggml.model")
         self.pieces, self.types = kv.get("tokenizer.ggml.tokens") or [], kv.get("tokenizer.ggml.token_type") or []
@@ -210,7 +211,7 @@ class TextModel:
 
     def render(self, content):
         import jinja2
-        P.need(self.template, "the text model has no tokenizer.chat_template: pass a templated prompt")
+        PM.need(self.template, "the text model has no tokenizer.chat_template: pass a templated prompt")
         t = jinja2.Environment(loader=jinja2.BaseLoader(), keep_trailing_newline=True).from_string(self.template)
         return t.render(messages=[dict(role="user", content=content)], add_generation_prompt=True, enable_thinking=False,
                         bos_token=self.bos)
@@ -253,13 +254,13 @@ class MediaRunner:
             if kind == CHUNK_TEXT:
                 chunks.append((kind, ids))
                 continue
-            P.need(k < len(media), f"the prompt has more media markers than the {len(media)} item(s) given")
+            PM.need(k < len(media), f"the prompt has more media markers than the {len(media)} item(s) given")
             chunks.append((kind, self.be.encode_audio(media[k])))
             k += 1
-        P.need(k == len(media), f"{len(media)} media item(s), the prompt has {k} marker(s) ({self.be.marker!r})")
+        PM.need(k == len(media), f"{len(media)} media item(s), the prompt has {k} marker(s) ({self.be.marker!r})")
         n = sum(len(x) for _, x in chunks)
         lim = self.be.bucket["maxctx"]
-        P.need(not self.be.can_decode or n + max_tokens <= lim, f"prompt and media take {n} positions, with max_new_tokens {max_tokens} more than the context {lim} "
+        PM.need(not self.be.can_decode or n + max_tokens <= lim, f"prompt and media take {n} positions, with max_new_tokens {max_tokens} more than the context {lim} "
                                      "(shorter audio or fewer new tokens)")
         self.last_input = n                    # prompt + media positions of the last request (usage metering)
         return self.be.decode(chunks, max_tokens)

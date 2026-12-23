@@ -6,9 +6,9 @@ import math
 
 import torch
 
-from .backend import Caps, KVGeometry
-from .errors import Refused
-from .spec import depths, path
+from ..core.backend import Caps, KVGeometry
+from ..core.errors import Refused
+from ..core.spec import depths, path
 
 KV_DT = {"f16": torch.float16, "fp8": torch.float8_e4m3fn}
 
@@ -96,7 +96,7 @@ class TorchBackend:
     @property
     def bucket(self):
         """Its request parameters as a pack declares them (io.params): the default names, and a grammar over the logits it returns."""
-        from .params import schema
+        from ..core.params import schema
         return {"io": {"params": schema("generate")["default_declared"] + ["structured"]}}
 
     def update_weights(self, weights):

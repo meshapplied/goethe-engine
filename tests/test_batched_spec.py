@@ -7,9 +7,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from goethe_engine import Config, Engine, KVGeometry, SamplingParams, build as B, pack as P
-from goethe_engine.backend import Caps, Work
-from goethe_engine.gc_c import GcBackend, W_SPEC
+from goethe_engine.pack import build as B
+from goethe_engine import check as CK
+from goethe_engine.pack import cli as PC, fit as PF, manifest as PM, select as PS, verify as PV
+from goethe_engine import Config, Engine, KVGeometry, SamplingParams
+from goethe_engine.core.backend import Caps, Work
+from goethe_engine.backends.gc.backend import GcBackend
+from goethe_engine.backends.gc.abi import W_SPEC
 from rtrules import refuse
 from toypack import DRAFT, TARGET, gguf
 
@@ -166,7 +170,7 @@ def test_pair_selection_fit_and_flat_pack_for_batched_spec(tmp_path, key, mockli
     json.dump(spec, open(sp, "w"))
     out = str(tmp_path / "toy.gcpack")
     m = json.loads(B.build(sp, out, key.priv, cuda="12.8"))
-    assert {x["id"]: x for x in P.plan(m)}["q4"]["lanes"] == 4
+    assert {x["id"]: x for x in PS.plan(m)}["q4"]["lanes"] == 4
 
     w_path, d_path = os.path.join(d, "w.gguf"), os.path.join(d, "d.gguf")
     be1 = GcBackend(out, w_path, drafter_weights=d_path, sku="mock", trusted=(key.kid,), B=1)
@@ -175,7 +179,7 @@ def test_pair_selection_fit_and_flat_pack_for_batched_spec(tmp_path, key, mockli
     bn = GcBackend(out, w_path, drafter_weights=d_path, sku="mock", trusted=(key.kid,), B=1, spec="batched")   # a named entry, as pack check opens it
     assert (bn.spec_name, bn.bucket["id"]) == ("batched", "target.mock.K1.4b4v.256")
     bn.close()
-    with pytest.raises(P.PackError, match="no pair nope opens"):
+    with pytest.raises(PM.PackError, match="no pair nope opens"):
         GcBackend(out, w_path, drafter_weights=d_path, sku="mock", trusted=(key.kid,), B=1, spec="nope")
 
     be4 = GcBackend(out, w_path, drafter_weights=d_path, sku="mock", trusted=(key.kid,), B=4)
@@ -211,7 +215,7 @@ def test_pack_check_verifies_batched_spec_pass_and_fail(monkeypatch):
         class FakeModel:
             def __init__(self, pack, weights, *, drafter=None, B=1, numerics="invariant", bucket=None, **kw):
                 if numerics == "tolerance":
-                    raise P.PackError("no tolerance")
+                    raise PM.PackError("no tolerance")
                 is_spec = drafter is not None
                 b = b4 if is_spec and bucket == b4["id"] else b1   # the loader picks the single pair; pack check opens the other by its target
                 be = FakeBatchedSpecBackend(max_seqs=seqs if b is b4 else 1,
@@ -243,26 +247,26 @@ def test_pack_check_verifies_batched_spec_pass_and_fail(monkeypatch):
 
     import goethe_engine.api as api_mod
     monkeypatch.setattr(api_mod, "Model", make_fake_model(corrupt_batch=False))
-    res_ok = B.check("toy.gcpack", "w", "d", n=8, cells=True)
+    res_ok = CK.check("toy.gcpack", "w", "d", n=8, cells=True)
     assert res_ok["failures"] == []
     assert set(res_ok["pairs"]) == {"target.mock.K1.4v.256", "target.mock.K1.4b4v.256"}
     assert [(k, x["lanes"]) for k, x in res_ok["decode"].items()] == [("target.mock.K1.4b4v.256", 4)], "a batched pair's decode cell"
 
     monkeypatch.setattr(api_mod, "Model", make_fake_model(corrupt_batch=True))
-    res_bad = B.check("toy.gcpack", "w", "d", n=8)
+    res_bad = CK.check("toy.gcpack", "w", "d", n=8)
     assert any("batched sample differs" in f for f in res_bad["failures"])
 
     # typed lanes (minor 4): the check reads the field, never ncol or batch
     monkeypatch.setattr(api_mod, "Model", make_fake_model(corrupt_batch=False, batch=False, lanes=4))
-    res_typed = B.check("toy.gcpack", "w", "d", n=8)
+    res_typed = CK.check("toy.gcpack", "w", "d", n=8)
     assert res_typed["failures"] == [] and "target.mock.K1.4b4v.256" in res_typed["pairs"], res_typed
     monkeypatch.setattr(api_mod, "Model", make_fake_model(corrupt_batch=False, seqs=2))
-    res_seqs = B.check("toy.gcpack", "w", "d", n=8)
+    res_seqs = CK.check("toy.gcpack", "w", "d", n=8)
     assert any("lanes is 4, the runtime serves max_seqs=2" in f for f in res_seqs["failures"]), res_seqs
     # greedy rounds are checked too (sampled seeds alone once passed a greedy-only failure): one sequence, and a batch
     for at, want in ((1, "target.mock.K1.4v.256: greedy (T=0) output differs"), (2, "target.mock.K1.4b4v.256: batched greedy (T=0) differs")):
         monkeypatch.setattr(api_mod, "Model", make_fake_model(corrupt_batch=False, corrupt_greedy=at))
-        r = B.check("toy.gcpack", "w", "d", n=8)
+        r = CK.check("toy.gcpack", "w", "d", n=8)
         assert any(want in f for f in r["failures"]) and not any("seeded sample differs" in f or "batched sample" in f for f in r["failures"]), r
 
 
@@ -278,7 +282,7 @@ def test_pack_check_proves_every_spec_entry_of_a_target(monkeypatch):
     class FakeModel:
         def __init__(self, pack, weights, *, drafter=None, B=1, numerics="invariant", spec=None, **kw):
             if numerics == "tolerance":
-                raise P.PackError("no tolerance")
+                raise PM.PackError("no tolerance")
             name = (spec or "ar:3") if drafter else None
             opened.append(name)
             be = FakeBatchedSpecBackend(max_seqs=1, spec_width=4 if drafter else 0, corrupt_greedy=1 if name == "ar:5" else 0)
@@ -299,7 +303,7 @@ def test_pack_check_proves_every_spec_entry_of_a_target(monkeypatch):
 
     import goethe_engine.api as api_mod
     monkeypatch.setattr(api_mod, "Model", FakeModel)
-    r = B.check("toy.gcpack", "w", "d", n=8)
+    r = CK.check("toy.gcpack", "w", "d", n=8)
     assert "ar:5" in opened and r["pairs"] == [t["id"]], (opened, r)
     assert any(f.startswith(f"{t['id']} (ar:5): greedy (T=0) output differs") for f in r["failures"]), r
     assert not any("(ar:3)" in f for f in r["failures"]), r
@@ -312,16 +316,16 @@ def test_pack_fit_batched_spec_counts_target_slots_and_combined_kv():
         wset="d", weights=300, fixed=20, scratch=10, slot=40, slots=1, block=16, block_rows=16))
     # base = (1000+300) + (100+50+20+10) + (200+40)*(8+2) = 1300 + 180 + 2400 = 3880
     # full pool = 8 * (256//16) = 128 blocks * (64+16) = 10240 -> total = 14120
-    pb, res = P.fit([t, d], cache_bytes=480, free=20000, margin=0, what="pair")
+    pb, res = PF.fit([t, d], cache_bytes=480, free=20000, margin=0, what="pair")
     assert pb is None
     assert res == 3880 + 128 * 80
     # tighter budget fits 20 blocks (1600 bytes) -> returns pool_blocks=20
-    pb2, res2 = P.fit([t, d], cache_bytes=480, free=3880 + 20 * 80, margin=0, what="pair")
+    pb2, res2 = PF.fit([t, d], cache_bytes=480, free=3880 + 20 * 80, margin=0, what="pair")
     assert pb2 == 20
     assert res2 == 3880 + 20 * 80
     # below one full context (16 blocks = 1280 bytes) refuses loudly
-    with pytest.raises(P.PackError):
-        P.fit([t, d], cache_bytes=480, free=3880 + 15 * 80, margin=0, what="pair")
+    with pytest.raises(PM.PackError):
+        PF.fit([t, d], cache_bytes=480, free=3880 + 15 * 80, margin=0, what="pair")
 
 
 def test_default_accept_rejection_contract_fail_closed(tmp_path, key, mocklib):
@@ -337,25 +341,25 @@ def test_default_accept_rejection_contract_fail_closed(tmp_path, key, mocklib):
     # Fail closed on batch_invariant
     pack_inv, _, _ = toy_pack(str(tmp_path / "inv"), key, mocklib, spec=True,
                               mutate=mut_with("batch_invariant", ["exact", "rejection"], "rejection"))
-    with pytest.raises(P.PackError, match="tolerance"):
-        P.verify(pack_inv, trusted=(key.kid,))
+    with pytest.raises(PM.PackError, match="tolerance"):
+        PV.verify(pack_inv, trusted=(key.kid,))
 
     # Fail closed when 'rejection' is not in spec_caps.accept
     pack_noacc, _, _ = toy_pack(str(tmp_path / "noacc"), key, mocklib, spec=True,
                                 mutate=mut_with("tolerance", ["exact"], "rejection"))
-    with pytest.raises(P.PackError, match="spec_caps.accept"):
-        P.verify(pack_noacc, trusted=(key.kid,))
+    with pytest.raises(PM.PackError, match="spec_caps.accept"):
+        PV.verify(pack_noacc, trusted=(key.kid,))
 
     # Fail closed on unknown default_accept value
     pack_bad, _, _ = toy_pack(str(tmp_path / "bad"), key, mocklib, spec=True,
                               mutate=mut_with("tolerance", ["exact", "rejection"], "bogus"))
-    with pytest.raises(P.PackError, match="default_accept"):
-        P.verify(pack_bad, trusted=(key.kid,))
+    with pytest.raises(PM.PackError, match="default_accept"):
+        PV.verify(pack_bad, trusted=(key.kid,))
 
     # Allowed on tolerance with 'rejection' in spec_caps.accept
     pack_ok, _, _ = toy_pack(str(tmp_path / "ok"), key, mocklib, spec=True,
                              mutate=mut_with("tolerance", ["exact", "rejection"], "rejection"))
-    m = P.verify(pack_ok, trusted=(key.kid,))
+    m = PV.verify(pack_ok, trusted=(key.kid,))
     t = next(b for b in m["buckets"] if b["role"] == "target")
     assert t["spec_caps"]["default_accept"] == "rejection"
 
@@ -382,7 +386,7 @@ def test_pack_check_tolerance_rejection_verifies_greedy_and_sampling(monkeypatch
         class FakeModel:
             def __init__(self, pack, weights, drafter=None, B=1, numerics="invariant", **kw):
                 if numerics == "invariant":
-                    raise P.PackError("no invariant")
+                    raise PM.PackError("no invariant")
                 self.spec = drafter is not None
                 self.backend = FakeBackend(self.spec)
 
@@ -426,29 +430,29 @@ def test_pack_check_tolerance_rejection_verifies_greedy_and_sampling(monkeypatch
 
     import goethe_engine.api as api_mod
     monkeypatch.setattr(api_mod, "Model", make_fake())
-    ok = B.check("toy.gcpack", "w", "d", n=16)
+    ok = CK.check("toy.gcpack", "w", "d", n=16)
     assert ok["failures"] == [] and ok["pairs"] == [t_rej["id"]]
 
     monkeypatch.setattr(api_mod, "Model", make_fake(bad_greedy=True))
-    bad_g = B.check("toy.gcpack", "w", "d", n=16)
+    bad_g = CK.check("toy.gcpack", "w", "d", n=16)
     assert any("greedy (T=0) output differs" in f for f in bad_g["failures"])
 
     monkeypatch.setattr(api_mod, "Model", make_fake(ignore_sampling=True))
-    bad_s = B.check("toy.gcpack", "w", "d", n=16)
+    bad_s = CK.check("toy.gcpack", "w", "d", n=16)
     assert any("ignores sampling" in f for f in bad_s["failures"])
 
 
 
 def test_default_accept_rejection_reaches_the_runtime_policy(tmp_path, key, mocklib, monkeypatch):
     """A tolerance pair that declares default_accept 'rejection' opens with accept=rejection in its policy; an exact pair without."""
-    from goethe_engine import gc_c
+    from goethe_engine.backends.gc import abi as GA
     from toypack import toy_pack
     seen = []
-    class Spy(gc_c.OpenParams):
+    class Spy(GA.OpenParams):
         def __init__(self, *a):
             seen.append(a[9])
             super().__init__(*a)
-    monkeypatch.setattr(gc_c, "OpenParams", Spy)
+    monkeypatch.setattr(GA, "OpenParams", Spy)
     def rej(m):
         for b in m["buckets"]:
             b["determinism"] = "tolerance"
@@ -513,18 +517,18 @@ def test_a_request_picks_its_acceptance_where_the_runtime_reads_it_per_item(tmp_
     """On a gc ABI 1.4 runtime a pair serves every rule its pack declares, per request: unset takes default_accept (GC_W_REJECT set),
     exact clears the flag and samples what the target alone samples. A 1.3 runtime keeps the open policy's rule: exact is refused and
     the flag is never sent."""
-    from goethe_engine import gc_c
+    from goethe_engine.backends.gc import abi as GA
     from goethe_engine.api import Model
-    from goethe_engine.errors import UnsupportedParameter
+    from goethe_engine.core.errors import UnsupportedParameter
     monkeypatch.setenv("GCK_MOCK_SPEC", "sample")
     if not per_item:   # a runtime before 1.4 rejection samples by its open policy alone
         monkeypatch.setenv("GCK_MOCK_ACCEPT_POLICY", "1")
-        bind = gc_c.bind
+        bind = GA.bind
         def bind13(path):
             L = bind(path)
             L.gc_abi_version = lambda: 1 << 16 | 3
             return L
-        monkeypatch.setattr(gc_c, "bind", bind13)
+        monkeypatch.setattr(GA, "bind", bind13)
     flags, item_flags = [], GcBackend._item_flags
     monkeypatch.setattr(GcBackend, "_item_flags", lambda self, w, dev_tok: flags.append(item_flags(self, w, dev_tok)) or flags[-1])
     p, w, dw = rejection_pack(tmp_path, key, mocklib)
@@ -534,10 +538,10 @@ def test_a_request_picks_its_acceptance_where_the_runtime_reads_it_per_item(tmp_
     with Model(p, w, drafter=dw, numerics="tolerance", sku="mock", trusted=(key.kid,)) as mo:
         assert mo.backend.accepts == (("rejection", "exact") if per_item else ("rejection",))
         flags.clear()
-        assert request(mo, prompt, kw) != ref and any(f & gc_c.W_REJECT for f in flags) == per_item
+        assert request(mo, prompt, kw) != ref and any(f & GA.W_REJECT for f in flags) == per_item
         if per_item:
             flags.clear()
-            assert request(mo, prompt, kw, "exact") == ref and not any(f & gc_c.W_REJECT for f in flags)
+            assert request(mo, prompt, kw, "exact") == ref and not any(f & GA.W_REJECT for f in flags)
         else:
             with pytest.raises(UnsupportedParameter, match="accept 'exact' refused: this pair's device rounds accept rejection"):
                 request(mo, prompt, kw, "exact")
@@ -553,18 +557,18 @@ def test_pack_check_refuses_a_rejection_sampler_that_changes_the_distribution(tm
     if policy:
         monkeypatch.setenv("GCK_MOCK_ACCEPT_POLICY", "1")
     p, w, dw = rejection_pack(tmp_path, key, mocklib)
-    r = B.check(p, w, dw, trusted=(key.kid,), sku="mock")
-    assert r["pairs"] == ["target.mock.K1.4v.256"] and r["chi2"]["target.mock.K1.4v.256"]["n"] == B.DRAWS, r
+    r = CK.check(p, w, dw, trusted=(key.kid,), sku="mock")
+    assert r["pairs"] == ["target.mock.K1.4v.256"] and r["chi2"]["target.mock.K1.4v.256"]["n"] == CK.DRAWS, r
     assert (not r["failures"]) if fails is None else any(fails in f for f in r["failures"]), r
 
 
 def test_chi2_matches_known_quantiles_and_merges_rare_paths():
     for x, k in ((6.635, 1), (9.210, 2), (11.345, 3), (23.209, 10), (135.807, 100)):
-        assert abs(B.chi2_sf(x, k) - 0.01) < 2e-4, (x, k)
+        assert abs(CK.chi2_sf(x, k) - 0.01) < 2e-4, (x, k)
     same = [(i % 7, i % 3) for i in range(3000)]
-    assert B.chi2_two_sample(same, same) == 1.0
-    assert B.chi2_two_sample(same, [(i % 6, i % 3) for i in range(3000)]) < 1e-6
-    assert B.chi2_two_sample([(1, i) for i in range(500)], [(1, i + 500) for i in range(500)]) == 1.0, "rare paths merge to their first token"
+    assert CK.chi2_two_sample(same, same) == 1.0
+    assert CK.chi2_two_sample(same, [(i % 6, i % 3) for i in range(3000)]) < 1e-6
+    assert CK.chi2_two_sample([(1, i) for i in range(500)], [(1, i + 500) for i in range(500)]) == 1.0, "rare paths merge to their first token"
 
 
 CELL = dict(b=[1, 2, 4], on_tok_s=[300.0, 500.0, 600.0], off_tok_s=[200.0, 400.0, 700.0])   # rounds slower only at 4 sequences
@@ -582,7 +586,7 @@ CELL = dict(b=[1, 2, 4], on_tok_s=[300.0, 500.0, 600.0], off_tok_s=[200.0, 400.0
     (dict(CELL, b=[0, 2, 4]), 4, ValueError),
 ])
 def test_rounds_off_follows_the_measured_spec_cell(cell, n, off):
-    from goethe_engine.spec import rounds_off
+    from goethe_engine.core.spec import rounds_off
     if off is ValueError:
         with pytest.raises(ValueError, match="spec cell"):
             rounds_off(cell, n)
@@ -606,7 +610,7 @@ def lane_pair(tmp_path, key, mocklib, monkeypatch, sub="p", n=4, entries=1):
 def record(pack, arch_rec):
     """PACK.check.json of this manifest holding arch_rec for sm_120a."""
     with open(pack, "rb") as f:
-        raw = P.read_container_v(f, os.path.getsize(pack))[3]
+        raw = PV.read_container_v(f, os.path.getsize(pack))[3]
     import hashlib
     json.dump(dict(manifest_sha256=hashlib.sha256(raw).hexdigest(), arches={"sm_120a": arch_rec}), open(pack + ".check.json", "w"))
 
@@ -630,7 +634,7 @@ def test_a_pair_decodes_without_rounds_where_its_spec_cell_measured_them_slower(
     failures; the scheduler then runs no round in a step whose active batch size the cell measured faster without them. The outputs equal
     those with rounds at every size, without them at every size and of the target alone (greedy and seeded)."""
     from goethe_engine.api import Model
-    from goethe_engine.scheduler import Scheduler
+    from goethe_engine.core.scheduler import Scheduler
     pack, w, dw = lane_pair(tmp_path, key, mocklib, monkeypatch)
     if rec is not None:
         record(pack, rec)
@@ -673,7 +677,7 @@ def test_pack_check_records_a_pairs_spec_cell_and_proves_its_decode_without_roun
     seed). The mock's round costs 5 ms and a decode without one nothing, so the cell measures rounds slower at every size and a pair
     opened beside the record runs none; a decode without rounds that differs fails the check, and its record steers nothing, as does
     a record without cells."""
-    from goethe_engine import sign
+    from goethe_engine.pack import sign
     from goethe_engine.api import Model
     monkeypatch.setenv("GCK_MOCK_DECODE_US", "5000")
     for k, v in env.items():
@@ -681,7 +685,7 @@ def test_pack_check_records_a_pairs_spec_cell_and_proves_its_decode_without_roun
     pack, w, dw = lane_pair(tmp_path, key, mocklib, monkeypatch)
     monkeypatch.setattr(sign, "TRUSTED_KEY_IDS", (key.kid,))
     with pytest.raises(SystemExit) as done:
-        P.main(["check", pack, "--weights", w, dw, "--sku", "mock"] + ["--cells"] * cells)
+        PC.main(["check", pack, "--weights", w, dw, "--sku", "mock"] + ["--cells"] * cells)
     r = json.load(open(pack + ".check.json"))["arches"]["sm_120a"]
     assert done.value.code == int(bool(fails)) and ((not r["failures"]) if fails is None else any(fails in f for f in r["failures"])), r
     if not cells:
@@ -705,7 +709,7 @@ def test_pack_check_records_a_pairs_spec_cell_and_proves_its_decode_without_roun
         monkeypatch.setattr(Engine, "__init__", spy)
         monkeypatch.setenv("GCK_MOCK_PLAIN_BAD", "1")
         with pytest.raises(SystemExit) as again:
-            P.main(["check", pack, "--weights", w, dw, "--sku", "mock", "--cells"])
+            PC.main(["check", pack, "--weights", w, dw, "--sku", "mock", "--cells"])
         r2 = json.load(open(pack + ".check.json"))["arches"]["sm_120a"]
         assert again.value.code == 0 and offs.count(frozenset({1, 2, 3, 4})) == 1 and set(offs) == {frozenset(), frozenset({1, 2, 3, 4})}, offs
         assert {k: r2[k] for k in ("pairs", "targets", "proved", "failures")} == {k: r[k] for k in ("pairs", "targets", "proved", "failures")}, r2
@@ -717,34 +721,34 @@ def test_pack_check_cells_keep_each_finished_cell_and_run_the_buckets_asked(tmp_
     """--cells beside a passing record writes the record after each handle's cells, so a check stopped after the pair's keeps its spec
     cell; --cell-buckets runs only those target buckets' cells (no pair cell: its target is not asked) and keeps the cells the record
     has; without --cells it is refused; a target's second spec entry opens no handle for cells its first ran."""
-    from goethe_engine import sign
+    from goethe_engine.pack import sign
     monkeypatch.setenv("GCK_MOCK_DECODE_US", "5000")
     pack, w, dw = lane_pair(tmp_path, key, mocklib, monkeypatch, entries=2)
     monkeypatch.setattr(sign, "TRUSTED_KEY_IDS", (key.kid,))
     with pytest.raises(SystemExit):
-        P.main(["check", pack, "--weights", w, dw, "--sku", "mock"])
+        PC.main(["check", pack, "--weights", w, dw, "--sku", "mock"])
     with pytest.raises(SystemExit) as no:
-        P.main(["check", pack, "--weights", w, dw, "--sku", "mock", "--cell-buckets", PAIR])
+        PC.main(["check", pack, "--weights", w, dw, "--sku", "mock", "--cell-buckets", PAIR])
     assert "--cell-buckets" in str(no.value.code), no.value.code
-    put = P._atomic
+    put = PV._atomic
     def stop(path, parts):   # the job's cap, reached once the pair's cells are written
         put(path, parts)
         if "spec" in json.load(open(path))["arches"]["sm_120a"]:
             raise KeyboardInterrupt
-    monkeypatch.setattr(P, "_atomic", stop)
+    monkeypatch.setattr(PV, "_atomic", stop)
     with pytest.raises(KeyboardInterrupt):
-        P.main(["check", pack, "--weights", w, dw, "--sku", "mock", "--cells"])
+        PC.main(["check", pack, "--weights", w, dw, "--sku", "mock", "--cells"])
     r = json.load(open(pack + ".check.json"))["arches"]["sm_120a"]
     assert r["cells"] is True and PAIR in r["spec"] and "ttft" not in r and not r["failures"], r
-    monkeypatch.setattr(P, "_atomic", put)
+    monkeypatch.setattr(PV, "_atomic", put)
     capfd.readouterr()
     with pytest.raises(SystemExit) as done:
-        P.main(["check", pack, "--weights", w, dw, "--sku", "mock", "--cells", "--cell-buckets", "target.mock.K1.4.256"])
+        PC.main(["check", pack, "--weights", w, dw, "--sku", "mock", "--cells", "--cell-buckets", "target.mock.K1.4.256"])
     r2 = json.load(open(pack + ".check.json"))["arches"]["sm_120a"]
     assert done.value.code == 0 and r2["spec"] == r["spec"] and set(r2["ttft"]) == {"target.mock.K1.4.256"}, r2
     assert "stage spec cell" not in capfd.readouterr().err
     with pytest.raises(SystemExit):
-        P.main(["check", pack, "--weights", w, dw, "--sku", "mock", "--cells"])
+        PC.main(["check", pack, "--weights", w, dw, "--sku", "mock", "--cells"])
     e = capfd.readouterr().err   # the pair once, then its target alone's two widths
     assert "opened the pack 3 times" in e and e.count("stage spec cell") == 1, e
 
@@ -752,22 +756,22 @@ def test_pack_check_cells_keep_each_finished_cell_and_run_the_buckets_asked(tmp_
 def test_pack_check_cells_refuse_a_failing_record_and_a_pair_without_its_drafter(tmp_path, key, mocklib, monkeypatch):
     """--cells beside this engine's failing record of the pack is refused (a failing pack gets no cells), and a pair pack checked with
     the target's weights alone is refused unless that folder holds the files the pack's drafter names (drafter_in)."""
-    from goethe_engine import sign
+    from goethe_engine.pack import sign
     pack, w, dw = lane_pair(tmp_path, key, mocklib, monkeypatch)
     monkeypatch.setattr(sign, "TRUSTED_KEY_IDS", (key.kid,))
     monkeypatch.setenv("GCK_MOCK_PLAIN_BAD", "1")
     with pytest.raises(SystemExit) as done:
-        P.main(["check", pack, "--weights", w, dw, "--sku", "mock"])
+        PC.main(["check", pack, "--weights", w, dw, "--sku", "mock"])
     assert done.value.code == 1
     with pytest.raises(SystemExit) as done:
-        P.main(["check", pack, "--weights", w, dw, "--sku", "mock", "--cells"])
+        PC.main(["check", pack, "--weights", w, dw, "--sku", "mock", "--cells"])
     assert "REFUSED" in str(done.value.code) and "a failing pack gets no cells" in str(done.value.code), done.value.code
     with pytest.raises(SystemExit) as done:
-        P.main(["check", pack, "--weights", w, "--sku", "mock"])
+        PC.main(["check", pack, "--weights", w, "--sku", "mock"])
     assert "REFUSED" in str(done.value.code) and "--weights TARGET DRAFTER" in str(done.value.code), done.value.code
     with open(pack, "rb") as f:
-        m = json.loads(P.read_container_v(f, os.path.getsize(pack))[3])
-    assert (P.drafter_in(m, os.path.dirname(w)), P.drafter_in(m, w), P.drafter_in(m, str(tmp_path))) == ([dw], None, None)
+        m = json.loads(PV.read_container_v(f, os.path.getsize(pack))[3])
+    assert (PS.drafter_in(m, os.path.dirname(w)), PS.drafter_in(m, w), PS.drafter_in(m, str(tmp_path))) == ([dw], None, None)
 
 
 WIDE = dict(b=[1, 2, 4, 8], on_tok_s=[300.0, 500.0, 600.0, 640.0], off_tok_s=[150.0, 290.0, 560.0, 670.0])   # the pair wins to 4, not at 8
@@ -777,9 +781,9 @@ SLOW = dict(WIDE, on_tok_s=[100.0] * 4)                                         
 def signed_index(d, key, pack, cell, expires="2099-01-01T00:00:00Z"):
     """Directory d with index.json and index.sig: one entry of this pack's manifest on sm_120a carrying cell as its pair's spec cell."""
     import hashlib
-    from goethe_engine import sign
+    from goethe_engine.pack import sign
     with open(pack, "rb") as f:
-        raw = P.read_container_v(f, os.path.getsize(pack))[3]
+        raw = PV.read_container_v(f, os.path.getsize(pack))[3]
     e = dict(model=dict(format="gguf", structure=[dict(variant="q4", sha256="a" * 64, keys=[])]), arch="sm_120a", abi_major=3,
              runtime=dict(kind="gc-c", version=1), tier="base", file="toy.gcpack", manifest_sha256=hashlib.sha256(raw).hexdigest(),
              sig=dict(schema=sign.SCHEMA), size=1, min_engine="0.0.0", spec={PAIR: cell})
@@ -843,17 +847,17 @@ def test_an_explicit_open_policy_accept_is_the_handles_default(tmp_path, key, mo
     """The pack declares default_accept rejection but the caller opens with policy accept=exact. A pre-1.4 runtime runs the policy's
     rule whatever the engine asks, so the handle must advertise it (else it says rejection while exact runs, and refuses exact);
     a 1.4 runtime reads GC_W_REJECT per item, so an unset request must follow the policy too."""
-    from goethe_engine import gc_c
+    from goethe_engine.backends.gc import abi as GA
     from goethe_engine.api import Model
     monkeypatch.setenv("GCK_MOCK_SPEC", "sample")
     if not per_item:
         monkeypatch.setenv("GCK_MOCK_ACCEPT_POLICY", "1")
-        bind = gc_c.bind
+        bind = GA.bind
         def bind13(path):
             L = bind(path)
             L.gc_abi_version = lambda: 1 << 16 | 3
             return L
-        monkeypatch.setattr(gc_c, "bind", bind13)
+        monkeypatch.setattr(GA, "bind", bind13)
     flags, item_flags = [], GcBackend._item_flags
     monkeypatch.setattr(GcBackend, "_item_flags", lambda self, w, dev_tok: flags.append(item_flags(self, w, dev_tok)) or flags[-1])
     p, w, dw = rejection_pack(tmp_path, key, mocklib)
@@ -863,4 +867,4 @@ def test_an_explicit_open_policy_accept_is_the_handles_default(tmp_path, key, mo
     with Model(p, w, drafter=dw, numerics="tolerance", sku="mock", trusted=(key.kid,), policy="ar:3,accept=exact") as mo:
         assert mo.backend.accepts == (("exact", "rejection") if per_item else ("exact",))
         flags.clear()
-        assert request(mo, prompt, kw) == ref and not any(f & gc_c.W_REJECT for f in flags)
+        assert request(mo, prompt, kw) == ref and not any(f & GA.W_REJECT for f in flags)

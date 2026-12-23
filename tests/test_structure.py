@@ -3,7 +3,7 @@ import struct
 
 import pytest
 
-from goethe_engine import structure as S
+from goethe_engine.pack import structure as S
 from toypack import safetensors
 
 

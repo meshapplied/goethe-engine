@@ -225,7 +225,7 @@ def test_prompt_logprobs_score_every_prompt_token_and_allowed_ids_bound_the_samp
         eng.add_request("r", p[:k], P(max_tokens=1, logprobs=2, logit_bias=((p[k], 100.0),)))
         want.append(next(o.logprobs[0] for o in run(eng) if o.logprobs))
     assert all(scored(b) == want for b in (2048, 3, 1)) and scored(2048, False) == want
-    from goethe_engine import scheduler
+    from goethe_engine.core import scheduler
     eng, be = make(blocks=64, bs=4)
     widest, step = [], be.step
     be.step = lambda work, *a, **k: (widest.append(max(len(w.tokens) for w in work)), step(work, *a, **k))[1]
@@ -316,7 +316,7 @@ def test_concurrent_adds_and_forks_get_unique_sids():
     """serve's handler threads call add_request while the loop thread forks n>1 children: every sequence gets its own sid (one state slot)."""
     import sys
     import threading
-    from goethe_engine import scheduler
+    from goethe_engine.core import scheduler
     eng, _ = make(blocks=4096, bs=4, max_num_seqs=64)
     seen, init = [], scheduler.Sequence.__init__
 

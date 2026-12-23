@@ -11,19 +11,20 @@ import ctypes as C
 
 import numpy as np
 
-from .backend import KVGeometry
-from .engine import Engine
-from .errors import DeviceFault, RequestFault, UnsupportedParameter
+from ..core.backend import KVGeometry
+from ..core.engine import Engine
+from ..core.errors import DeviceFault, RequestFault, UnsupportedParameter
 from .embed import Layout12
-from .gc_c import GcBackend, Layout
-from .scheduler import Config
+from ..backends.gc.backend import GcBackend
+from ..backends.gc.abi import Layout
+from ..core.scheduler import Config
 
 L_SEQ2SEQ = 1 << 5
 
 
 def __getattr__(name):   # the torch reference model loads only when asked for
     if name in ("RefSeq2Seq", "RefSeq2SeqBackend"):
-        from . import ref_seq2seq
+        from ..backends import ref_seq2seq
         return getattr(ref_seq2seq, name)
     raise AttributeError(name)
 

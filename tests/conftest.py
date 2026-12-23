@@ -4,8 +4,8 @@ import pytest
 import torch
 
 from goethe_engine import Config, Engine, KVGeometry
-from goethe_engine.backend import Caps
-from goethe_engine.spec import depths, path
+from goethe_engine.core.backend import Caps
+from goethe_engine.core.spec import depths, path
 from rtrules import refuse
 
 V = 53

@@ -1,4 +1,4 @@
-"""The metal platform spike: the mlx executor (goethe_engine/mlx_exec.py) against ref.py on the fixture models. mlx is not
+"""The metal platform spike: the mlx executor (goethe_engine/backends/mlx_exec.py) against ref.py on the fixture models. mlx is not
 batch-invariant, so parity is a float32 tolerance tier (TOL_*), not bitwise; skipped where mlx is absent."""
 import numpy as np
 import pytest
@@ -7,11 +7,11 @@ import torch
 mx = pytest.importorskip("mlx.core")
 
 from conftest import run, toks
-from goethe_engine import Config, Engine, SamplingParams as P, registry as R
-from goethe_engine.backend import Work
-from goethe_engine.mlx_exec import MlxBackend, attend, rms, rope
-from goethe_engine.drafters import NgramDrafter, TreeDrafter
-from goethe_engine.ref import DraftLM, RefModel, TorchBackend, rms as ref_rms
+from goethe_engine import Config, Engine, SamplingParams as P, plugins as R
+from goethe_engine.core.backend import Work
+from goethe_engine.backends.mlx_exec import MlxBackend, attend, rms, rope
+from goethe_engine.core.drafters import NgramDrafter, TreeDrafter
+from goethe_engine.backends.ref import DraftLM, RefModel, TorchBackend, rms as ref_rms
 
 # Absolute tolerances by tier. cpu: mlx's CPU stream, float32 summation order only. gpu: Metal; mlx's float32 matmul on this
 # hardware (Apple M5, mlx 0.33) is reduced precision (~2.5e-3 relative per matmul), so the whole-model tier is far looser.

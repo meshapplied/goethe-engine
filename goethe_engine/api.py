@@ -12,15 +12,17 @@ import json
 import os
 import sys
 
-from . import numerics_kw as NK, pack as P, params as P_, registry as R
-from .errors import Refused, UnsupportedParameter
+from .pack import manifest as PM, verify as PV
+from .core import numerics as NK, params as P_
+from . import plugins as R
+from .core.errors import Refused, UnsupportedParameter
 
 KIND = {"decoder": "generate", "embedding": "embed", "encoder-decoder": "transcribe", "media": "transcribe"}
 
 
 def manifest(pack):
     with io.open(pack, "rb") as f:     # io.open: this module defines open()
-        return json.loads(P.read_container(f, os.path.getsize(pack))[2])
+        return json.loads(PV.read_container(f, os.path.getsize(pack))[2])
 
 
 def capabilities(pack):
@@ -29,7 +31,7 @@ def capabilities(pack):
     m = manifest(pack[0] if isinstance(pack, (list, tuple)) else pack)
     t = R.model_type(m)
     bs = m["buckets"]
-    return dict(type=t, kind=KIND[t], kinds=sorted({P.axes(b)[1] for b in bs}),
+    return dict(type=t, kind=KIND[t], kinds=sorted({PM.axes(b)[1] for b in bs}),
                 media=sorted({(b.get("io") or {}).get("media") for b in bs} - {None}), contracts=m["contracts"],
                 ladder=sorted({b["ncol"] for b in bs if b.get("batch")}),
                 prefill={b["prefill"]: b.get("form", "chain") for b in bs if b.get("prefill")},
@@ -61,13 +63,13 @@ class Model:
                  sku=None, mesh=None, trusted=None, store=None, config=None, eos_ids=(), pool_tokens=None, mode=None, **kw):
         self.type = R.pack_type(pack)
         self.kind = KIND[self.type]
-        P.need(mode is None or self.type == "decoder", f"mode {mode}: a decoder model's, this is a {self.type} model")
+        PM.need(mode is None or self.type == "decoder", f"mode {mode}: a decoder model's, this is a {self.type} model")
         if self.type in ("decoder", "encoder-decoder"):
             kw.update(B=B, ctx=ctx, plen=plen, act=act, kv=kv, drafter_weights=drafter and files(drafter), seqs=(config or {}).get("max_num_seqs"),
                       pool_tokens=pool_tokens)
         else:
-            P.need(pool_tokens is None, f"this {self.type} model keeps no KV pool to size")
-        P.need(mesh is None or device == -1, "pass mesh or device, not both: the mesh names its devices")
+            PM.need(pool_tokens is None, f"this {self.type} model keeps no KV pool to size")
+        PM.need(mesh is None or device == -1, "pass mesh or device, not both: the mesh names its devices")
         self.backend = R.open_backend(pack, files(weights), mesh=mesh or R.Mesh.single(device), sku=sku, trusted=trusted, store=store,
                                       numerics=numerics, **kw)
         self._kv, self._eos_ids, self._mode = kv, eos_ids, mode
@@ -77,10 +79,10 @@ class Model:
         self.cfg, kv = None, self._kv
         if self.type in ("decoder", "encoder-decoder"):    # the media path stays torch free: a pinned body binds its own cuBLAS,
             from dataclasses import replace                 # and torch preloads the wheels' copies
-            from .scheduler import Config
+            from .core.scheduler import Config
             be, c = self.backend, dict(config or {})
             c["max_num_seqs"] = min(c.get("max_num_seqs") or be.max_seqs, be.max_seqs)
-            from .spec import caps_of
+            from .core.spec import caps_of
             lim = caps_of(be).max_len
             if lim and (c.get("max_model_len") or 0) > lim:   # e.g. a stream bucket keeps room for its own rows: the handle's limit, said once
                 print(f"goethe-engine: max_model_len {c['max_model_len']} is above this handle's {lim}; using {lim}",
@@ -99,7 +101,7 @@ class Model:
 
     def _need(self, kind):
         w = {"generate": "a text", "embed": "an embedding", "transcribe": "a speech"}       # the words customers see
-        P.need(self.kind == kind, f"this model is {w[self.kind]} model, not {w[kind]} model")
+        PM.need(self.kind == kind, f"this model is {w[self.kind]} model, not {w[kind]} model")
 
     def check(self, **req):
         """The request parameters validated against the task schema and this pack's io.params (params.check)."""
@@ -107,7 +109,7 @@ class Model:
 
     def sampling(self, **req):
         """SamplingParams of a generate request (checked)."""
-        from .sampling import from_request
+        from .core.sampling import from_request
         r = self.check(**req)
         if "logprobs" in r:
             raise UnsupportedParameter("'logprobs': generate returns token ids only (the engine's RequestOutput.logprobs and serve carry them)",
@@ -148,7 +150,7 @@ class Model:
             items = [list(t)[:min(self.backend.max_len, self.backend.max_cols)] for t in items]
         if "dimensions" not in r:
             return self.runner.embed(items, r["normalize"])
-        from .embed import normalize as l2
+        from .models.embed import normalize as l2
         x = self.runner.embed(items, False)[:, :r["dimensions"]]
         return l2(x) if r["normalize"] else x
 
@@ -162,7 +164,7 @@ class Model:
             raise UnsupportedParameter(f"{extra}: declared by the pack, not implemented by this engine's {self.type} runner")
         if self.type == "media":
             return self.runner.transcribe(media, prompt, r["max_new_tokens"])
-        from .sampling import SamplingParams
+        from .core.sampling import SamplingParams
         self.runner.add_request(0, prompt, SamplingParams(max_tokens=r["max_new_tokens"]), frames=media)
         return [t for o in self._outputs([0]) for t in o.token_ids]
 

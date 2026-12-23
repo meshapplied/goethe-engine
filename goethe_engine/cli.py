@@ -24,7 +24,7 @@ def turn_parser():
 
 def turn(d):
     """{"reasoning", "tools"}: the parts of the turn format the engine reads this tokenizer's output by (tokenizer.TURNS); false without one."""
-    from .tokenizer import HFTokenizer, kinds
+    from .text.tokenizer import HFTokenizer, kinds
     k = kinds(HFTokenizer(d).turn)
     return dict(reasoning="reasoning" in k, tools="tool" in k)
 
@@ -39,10 +39,10 @@ def main(argv=None):
         print(__version__)
         return 0
     if a[:1] == ["serve"]:
-        from . import serve
-        return serve.main(a[1:]) or 0
+        from .serve import cli as SC
+        return SC.main(a[1:]) or 0
     if a[:2] == ["rl", "check"]:
-        from . import rl
+        from .modes import rl
         return rl.main(a[2:])
     if a[:1] == ["turn"]:
         import json
@@ -53,11 +53,11 @@ def main(argv=None):
             return 1
         return 0
     if a[:2] in (["index", "verify"], ["index", "build"]) or a[:2] == ["pack", "match"]:
-        from . import index
+        from .pack import index
         return index.main(a[1:])
     if a[:1] == ["pack"] and a[1:2] in (["verify"], ["show"], ["need"], ["runs"], ["plan"], ["build"], ["sign"], ["check"], ["-h"], ["--help"]):
-        from . import pack
-        pack.main(a[1:])
+        from .pack import cli as PC
+        PC.main(a[1:])
         return 0
     print(USAGE, file=sys.stderr)
     return 2

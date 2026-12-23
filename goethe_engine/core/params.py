@@ -1,6 +1,6 @@
 """Request parameters of a task, one mechanism for the API, the HTTP front door and the CLI.
 
-spec/params/<task>.schema.json defines every parameter the engine knows for generate | embed | transcribe (JSON Schema subset);
+pack/schema/params/<task>.schema.json defines every parameter the engine knows for generate | embed | transcribe (JSON Schema subset);
 a pack declares in its bucket io.params the names it supports (absent: the schema's default_declared); the schema's host names are the
 engine's own (its host sampler over the request's logits: the engine refuses them where a backend returns device tokens only). check()
 refuses an unknown or undeclared name (unsupported_parameter) and a value outside its schema (invalid_parameter), and returns the
@@ -11,7 +11,7 @@ import re
 
 from .errors import InvalidParameter, UnsupportedParameter
 
-SPEC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "spec")
+SPEC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "pack", "schema")
 _CACHE = {}
 
 

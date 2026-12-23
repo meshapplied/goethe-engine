@@ -2,7 +2,7 @@
 from dataclasses import replace
 from types import SimpleNamespace as N
 
-from goethe_engine import numerics_kw as NK
+from goethe_engine.core import numerics as NK
 
 
 def test_a_backend_tier_is_its_bucket_s_contract_and_a_packless_one_is_reference():
@@ -14,7 +14,7 @@ def test_a_backend_tier_is_its_bucket_s_contract_and_a_packless_one_is_reference
 import pytest
 
 from goethe_engine import Config, Engine, SamplingParams as SP
-from goethe_engine.ref import RefModel, TorchBackend
+from goethe_engine.backends.ref import RefModel, TorchBackend
 
 
 def ref_engine(be=TorchBackend, seed=0, mode=None, **kw):
@@ -51,7 +51,7 @@ def test_a_score_needs_prompt_logprobs_and_two_tokens(sp, prompt):
         ref_engine().add_request("x", prompt, SP(**sp))
 
 
-from goethe_engine.errors import InvalidParameter, Refused, UnsupportedParameter
+from goethe_engine.core.errors import InvalidParameter, Refused, UnsupportedParameter
 
 
 class Tier(TorchBackend):
@@ -184,11 +184,12 @@ def test_a_weight_update_needs_the_mode_and_a_backend_that_has_one():
 
 def test_gc_c_refuses_a_weight_update_typed_until_the_runtime_ships_gc_update_weights():
     """No runtime exports gc.h's proposed gc_update_weights yet: a gc-c handle's caps never claim an update, so the engine refuses it typed."""
-    from goethe_engine.gc_c import GcBackend
+    from goethe_engine.backends.gc.backend import GcBackend
     assert not hasattr(GcBackend, "update_weights")
 
 
-from goethe_engine import cli, rl
+from goethe_engine import cli
+from goethe_engine.modes import rl
 
 
 class Leaky(TorchBackend):
@@ -236,11 +237,11 @@ def test_the_cli_checks_the_reference_model(capsys):
 
 
 def test_serve_refuses_the_mode_where_it_runs_no_single_decoder_engine():
-    from goethe_engine import serve
+    from goethe_engine.serve import cli as SC
     for flags in (["--ref", "--mode", "rl", "--ref-type", "embedding"], ["--ref", "--mode", "rl", "--dp", "2"]):
         with pytest.raises(InvalidParameter, match="--mode rl"):
-            serve.build(serve.parser().parse_args(flags))
-    assert serve.build(serve.parser().parse_args(["--ref", "--mode", "rl"]))[0].mode == "rl"
+            SC.build(SC.parser().parse_args(flags))
+    assert SC.build(SC.parser().parse_args(["--ref", "--mode", "rl"]))[0].mode == "rl"
 
 
 import threading
@@ -255,10 +256,10 @@ def wdir(tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def rl_srv(wdir):
-    from goethe_engine import serve
-    args = serve.parser().parse_args(["--ref", "--mode", "rl", "--port", "0", "--served-model-name", "ref", "--api-key", "k",
+    from goethe_engine.serve import cli as SC
+    args = SC.parser().parse_args(["--ref", "--mode", "rl", "--port", "0", "--served-model-name", "ref", "--api-key", "k",
                                       "--max-running-requests", "4", "--context-length", "128", "--rl-weights-dir", str(wdir)])
-    httpd, s = serve.make_server(args)
+    httpd, s = SC.make_server(args)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{httpd.server_address[1]}", s
     httpd.shutdown()
@@ -303,8 +304,8 @@ def test_http_weight_update_swaps_the_policy_and_every_receipt_stays_served(rl_s
 
 
 def test_http_without_the_mode_has_no_weight_route_and_no_unasked_logprobs():
-    from goethe_engine import serve
-    httpd, s = serve.make_server(serve.parser().parse_args(["--ref", "--port", "0", "--context-length", "128"]))
+    from goethe_engine.serve import cli as SC
+    httpd, s = SC.make_server(SC.parser().parse_args(["--ref", "--port", "0", "--context-length", "128"]))
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{httpd.server_address[1]}"
     try:
@@ -318,8 +319,8 @@ def test_http_without_the_mode_has_no_weight_route_and_no_unasked_logprobs():
 
 def test_rl_mode_with_a_host_drafter_keeps_every_logprob_and_exact_acceptance():
     """Speculation in rl mode: drafts verified by tree rows, accepted exactly; the check passes bit for bit and the drafter did work."""
-    from goethe_engine.ref import DraftLM
-    from goethe_engine.drafters import TreeDrafter
+    from goethe_engine.backends.ref import DraftLM
+    from goethe_engine.core.drafters import TreeDrafter
     m = RefModel()
     e = Engine(TorchBackend(m, 64, 4), Config(max_model_len=64, spec_k=4, prefix_cache=False), drafter=TreeDrafter(DraftLM(m), "chain"), mode="rl")
     r = rl.check(e, tokens=8)
@@ -332,7 +333,7 @@ def test_rl_mode_with_a_host_drafter_keeps_every_logprob_and_exact_acceptance():
         e.add_request("y", [1, 2, 3], SP(temperature=1.0, accept="rejection"))
 
 
-from goethe_engine.errors import DeviceFault
+from goethe_engine.core.errors import DeviceFault
 
 
 def test_an_abort_queued_behind_a_weight_update_is_honoured_at_once():
@@ -370,8 +371,8 @@ def test_a_score_refuses_n_above_one_typed():
 
 
 def test_serve_bounds_every_request_by_default():
-    from goethe_engine import serve
-    assert 0 < serve.parser().parse_args(["--ref"]).request_timeout < float("inf")
+    from goethe_engine.serve import cli as SC
+    assert 0 < SC.parser().parse_args(["--ref"]).request_timeout < float("inf")
 
 
 def test_http_a_score_with_n_two_answers_400_at_once(rl_srv):
@@ -423,22 +424,22 @@ def test_http_rl_mode_refuses_logit_bias_400(rl_srv):
 def test_parallel_updates_leave_the_newest_policy_s_receipt_served_and_keep_a_bounded_few():
     """critic 1.6: updates answered in any wake-up order swapped the receipt in that order, so the served one could be a policy behind;
     and every replaced receipt was kept forever."""
-    from goethe_engine import serve
+    from goethe_engine.serve import server as SS
     def job(v):
         j = rl.Update(None, None)
         j.policy = dict(version=v, sha256=str(v))
         j.done.set()
         return j
     jobs = []
-    s = serve.Server(N(mode="rl", update_weights=lambda w: jobs.pop(0)), None, "m", 64)
-    s.receipt = serve.make_receipt(None, None, dict(version=0, sha256=None))
+    s = SS.Server(N(mode="rl", update_weights=lambda w: jobs.pop(0)), None, "m", 64)
+    s.receipt = SS.make_receipt(None, None, dict(version=0, sha256=None))
     jobs += [job(2), job(1)]          # version 2 ran last on the engine, but its waiter woke first
     s.update(["a"]), s.update(["b"])
     assert s.receipt["policy"]["version"] == 2 and {r["policy"]["version"] for r in s.old} == {0, 1}
     jobs += [job(v) for v in range(3, 400)]
     for _ in range(3, 400):
         s.update(["c"])
-    assert s.receipt["policy"]["version"] == 399 and len(s.old) == serve.OLD_RECEIPTS and s.old[-1]["policy"]["version"] == 398
+    assert s.receipt["policy"]["version"] == 399 and len(s.old) == SS.OLD_RECEIPTS and s.old[-1]["policy"]["version"] == 398
 
 
 def test_http_a_completion_s_receipt_names_the_policy_it_ran_on_not_the_server_s_latest(rl_srv):
@@ -457,8 +458,8 @@ def test_http_a_completion_s_receipt_names_the_policy_it_ran_on_not_the_server_s
 
 
 def serve_receipt_id(r):
-    from goethe_engine import serve
-    return serve.receipt_id(r)
+    from goethe_engine.serve import server as SS
+    return SS.receipt_id(r)
 
 
 @pytest.mark.parametrize("f", ["list.pt", "floats.pt", "tensor.pt"])
@@ -479,8 +480,8 @@ def test_http_weights_come_only_from_the_configured_directory(rl_srv, wdir, tmp_
         st, e = call(base, "/v1/rl/weights", dict(weights=p))
         assert st == 400 and e["error"]["code"] == "refused" and "passwd" not in e["error"]["message"].replace(p, ""), e
         assert "Weights only load" not in e["error"]["message"]
-    from goethe_engine import serve
-    httpd, s2 = serve.make_server(serve.parser().parse_args(["--ref", "--mode", "rl", "--port", "0", "--context-length", "128"]))
+    from goethe_engine.serve import cli as SC
+    httpd, s2 = SC.make_server(SC.parser().parse_args(["--ref", "--mode", "rl", "--port", "0", "--context-length", "128"]))
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     try:   # no directory configured: no file is read
         st, e = call(f"http://127.0.0.1:{httpd.server_address[1]}", "/v1/rl/weights", dict(weights=str(tmp_path / "w.pt")), key=None)
@@ -522,8 +523,8 @@ def test_a_mode_is_a_declared_hook_object_and_writes_no_engine_private(monkeypat
     """critic-3 R11: rl changes the engine only through the Mode hooks; a mode plugin is a Mode subclass the engine calls, nothing more."""
     import os
     import re
-    from goethe_engine import registry
-    from goethe_engine.engine import Mode
+    from goethe_engine import plugins as registry
+    from goethe_engine.core.engine import Mode
     src = open(os.path.join(os.path.dirname(rl.__file__), "rl.py")).read()
     assert not re.search(r"\be\._", src) and not re.search(r"\be\.(admit|policy|cfg|kv\.cache|kv\.snaps)\s*=", src)
 

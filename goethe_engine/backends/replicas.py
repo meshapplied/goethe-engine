@@ -6,7 +6,7 @@ running+waiting; abort goes to the replica that holds the request. step() hands 
 import queue
 import threading
 
-from .errors import Refused
+from ..core.errors import Refused
 
 
 MEANS = ("spec_acceptance", "step_seconds")   # Engine.metrics keys that are levels of one replica, not counts

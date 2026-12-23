@@ -233,7 +233,7 @@ batch bucket's `lanes` (its `max_seqs`) and, at invariant numerics, a concurrent
 sequence samples alone; at tolerance numerics, each bucket's `lanes` distinct prompts run together greedy for 8 tokens with their
 top-20 log-probabilities, and a lane fails when its mean KL from the same prompt alone, per step up to and including the first token
 that differs (over the tokens both lists hold plus one bin for the rest, infinite when either side's top token is missing from the
-other's list), is above `TOL_KL` (goethe_engine/build.py), recorded as `tol` per bucket (the worst lane's mean). Then it runs every speculative pair of the device's SKU (per numerics tier; the one the loader picks, then each other one opened by its target bucket) at temperature 1 with seeds 1, 2
+other's list), is above `TOL_KL` (goethe_engine/check.py), recorded as `tol` per bucket (the worst lane's mean). Then it runs every speculative pair of the device's SKU (per numerics tier; the one the loader picks, then each other one opened by its target bucket) at temperature 1 with seeds 1, 2
 and 3, and greedy: a pair passes when its runtime serves exactly the target bucket's `lanes` (its `max_seqs`), greedy equals its target
 alone (one sequence and, for `lanes` > 1, a batch), each seed samples what its target alone
 samples and the seeds differ, each with every acceptance rule the handle serves per request (a rejection rule: sampling stays in the vocabulary and live, and its sampled tokens 2-3 over 4096 seeds are distributed as the target alone's by a
@@ -319,9 +319,9 @@ computes for it. It is the engine's own primitives, switched on together; off, t
 
 ## Docs
 
-- `goethe_engine/spec/`: the pack manifest schema, request parameters and error codes
+- `goethe_engine/pack/schema/`: the pack manifest schema, request parameters and error codes
 - `abi/gc.h`: the C interface a pack's runtime implements
-- `goethe_engine.pack.write`: the one way to make a pack: it validates the manifest, takes exactly the blobs its buckets name, pins their sizes and frames pack 3 or 4 (sign with `pack.sign_pack`)
+- `goethe_engine.pack.verify.write`: the one way to make a pack: it validates the manifest, takes exactly the blobs its buckets name, pins their sizes and frames pack 3 or 4 (sign with `verify.sign_pack`)
 - `SPEC.md`: how speculative decoding works
 - `docs/STABILITY.md`: which names are stable, experimental or internal
 - `goethe_engine.conformance`: what any backend owes the engine, run on a backend factory: `python -m goethe_engine.conformance pkg.module:factory`

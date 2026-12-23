@@ -1,8 +1,8 @@
 import pytest
 
-from goethe_engine.kv import BlockPool, KVManager, StateCache
-from goethe_engine.scheduler import Sequence
-from goethe_engine.sampling import SamplingParams
+from goethe_engine.core.kv import BlockPool, KVManager, StateCache
+from goethe_engine.core.scheduler import Sequence
+from goethe_engine.core.sampling import SamplingParams
 
 
 def seq(tokens, sid=1):

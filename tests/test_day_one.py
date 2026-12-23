@@ -3,9 +3,12 @@ kv_groups), refused when absent or inconsistent, honoured by params.check and ch
 image input, declared whole or refused."""
 import pytest
 
-from goethe_engine import build as B, gc_c, pack as P, params
-from goethe_engine.errors import InvalidParameter
-from goethe_engine.gc_c import GcBackend
+from goethe_engine import check as CK
+from goethe_engine.backends.gc import abi as GA
+from goethe_engine.pack import fit as PF, manifest as PM, select as PS, verify as PV
+from goethe_engine.core import params
+from goethe_engine.core.errors import InvalidParameter
+from goethe_engine.backends.gc.backend import GcBackend
 from test_pack import minor_fields
 from toypack import INDEX1, toy_pack
 
@@ -63,10 +66,10 @@ def test_minor_5_refuses_a_bucket_without_its_day_one_fields(tmp_path, key, mock
         edit(m["buckets"][0])
     pack, _, _ = toy_pack(str(tmp_path), key, mocklib, abi="3.5.0", mutate=fields)
     if refused is None:
-        P.verify(pack, trusted=(key.kid,))
+        PV.verify(pack, trusted=(key.kid,))
     else:
-        with pytest.raises(P.PackError, match=refused):
-            P.verify(pack, trusted=(key.kid,))
+        with pytest.raises(PM.PackError, match=refused):
+            PV.verify(pack, trusted=(key.kid,))
 
 
 def test_a_minor_5_drafter_writes_platform_and_mesh_only_and_an_older_minor_needs_none(tmp_path, key, mocklib):
@@ -74,10 +77,10 @@ def test_a_minor_5_drafter_writes_platform_and_mesh_only_and_an_older_minor_need
         minor_fields(m)
         m["buckets"][1].pop("platform")
     pack, _, _ = toy_pack(str(tmp_path / "a"), key, mocklib, abi="3.5.0", spec=True, mutate=fields)
-    with pytest.raises(P.PackError, match="drafter.mock.K1.1.256: from pack abi minor 5"):
-        P.verify(pack, trusted=(key.kid,))
+    with pytest.raises(PM.PackError, match="drafter.mock.K1.1.256: from pack abi minor 5"):
+        PV.verify(pack, trusted=(key.kid,))
     pack, _, _ = toy_pack(str(tmp_path / "b"), key, mocklib, abi="3.5.0", spec=True, mutate=minor_fields)
-    assert P.verify(pack, trusted=(key.kid,))["buckets"][1].get("spec_caps") is not None
+    assert PV.verify(pack, trusted=(key.kid,))["buckets"][1].get("spec_caps") is not None
 
 
 def test_a_bucket_whose_checkpoints_value_this_engine_does_not_know_is_skipped(tmp_path, key, mocklib):
@@ -85,10 +88,10 @@ def test_a_bucket_whose_checkpoints_value_this_engine_does_not_know_is_skipped(t
         minor_fields(m)
         m["buckets"][1]["spec_caps"]["checkpoints"] = "a_later_minor"
     pack, _, _ = toy_pack(str(tmp_path), key, mocklib, abi="3.5.0", mutate=fields)
-    m = P.verify(pack, trusted=(key.kid,))
-    assert P.usable(m, m["buckets"][1]) == "checkpoints a_later_minor" and P.select(m, sku="mock", B=2)["ncol"] == 2
-    with pytest.raises(P.PackError, match="checkpoints a_later_minor"):
-        P.select(m, sku="mock", B=8)
+    m = PV.verify(pack, trusted=(key.kid,))
+    assert PS.usable(m, m["buckets"][1]) == "checkpoints a_later_minor" and PS.select(m, sku="mock", B=2)["ncol"] == 2
+    with pytest.raises(PM.PackError, match="checkpoints a_later_minor"):
+        PS.select(m, sku="mock", B=8)
 
 
 @pytest.mark.parametrize("req,bad", [
@@ -127,7 +130,7 @@ def test_the_runtime_layout_must_match_what_the_buckets_declare(tmp_path, key, m
     if refused is None:
         GcBackend(pack, w, sku="mock", trusted=(key.kid,), **kw).close()
     else:
-        with pytest.raises(P.PackError, match=refused):
+        with pytest.raises(PM.PackError, match=refused):
             GcBackend(pack, w, sku="mock", trusted=(key.kid,), **kw)
 
 
@@ -144,13 +147,13 @@ def test_a_minor_5_runtime_reports_fp4_kv_by_its_enum_value(tmp_path, key, mockl
         assert be.geometry.dtype == "fp4_e4m3_b16"
         be.close()
     else:
-        with pytest.raises(P.PackError, match=refused):
+        with pytest.raises(PM.PackError, match=refused):
             GcBackend(pack, w, sku="mock", trusted=(key.kid,), B=2)
 
 
 def test_a_kv_dtype_this_engine_does_not_know_is_refused_never_read_as_another(toy, key, monkeypatch):
-    monkeypatch.setattr(gc_c, "KV_DTYPE", {1: "fp8"})     # the mock reports GC_KV_F16 (0): unknown to this table
-    with pytest.raises(P.PackError, match="KV dtype 0 is not one this engine knows"):
+    monkeypatch.setattr(GA, "KV_DTYPE", {1: "fp8"})     # the mock reports GC_KV_F16 (0): unknown to this table
+    with pytest.raises(PM.PackError, match="KV dtype 0 is not one this engine knows"):
         GcBackend(toy[0], toy[1], sku="mock", trusted=(key.kid,), B=2)
 
 
@@ -160,7 +163,7 @@ def test_a_bucket_without_checkpoints_gets_no_snapshot_pages(tmp_path, key, mock
         minor_fields(m)
         for b in m["buckets"]:
             b["spec_caps"]["checkpoints"] = checkpoints
-            b["invariant_over"] = P.invariant_over(b)
+            b["invariant_over"] = PM.invariant_over(b)
     pack, w, _ = toy_pack(str(tmp_path), key, mocklib, abi="3.5.0", mutate=fields)
     be = GcBackend(pack, w, sku="mock", trusted=(key.kid,), B=2)
     assert be.L.gck_mock_last_state_pages() == pages
@@ -204,20 +207,20 @@ def enc(**kw):
 def test_minor_6_image_input_is_declared_whole_or_refused(tmp_path, key, mocklib, monkeypatch, abi, edit, refused):
     """Minor 6: a pack's image input (the target's io.image and io.positions, its SKU's encode bucket with io.media image, io.in, io.out
     and max_patches) is declared whole and requires image, else refused naming the field."""
-    monkeypatch.setitem(P.FEATURES, "image", "0.3.21")
+    monkeypatch.setitem(PM.FEATURES, "image", "0.3.21")
     pack, _, _ = toy_pack(str(tmp_path), key, mocklib, abi=abi, mutate=lambda m: (image_fields(m), edit(m)))
     if refused is None:
-        P.verify(pack, trusted=(key.kid,))
+        PV.verify(pack, trusted=(key.kid,))
     else:
-        with pytest.raises(P.PackError, match=refused):
-            P.verify(pack, trusted=(key.kid,))
+        with pytest.raises(PM.PackError, match=refused):
+            PV.verify(pack, trusted=(key.kid,))
 
 
 def test_this_engine_refuses_a_pack_that_requires_image(tmp_path, key, mocklib):
     """No image input is served yet: a pack that requires image is refused by name (fail closed), never loaded as text only."""
     pack, _, _ = toy_pack(str(tmp_path), key, mocklib, abi="3.6.0", mutate=image_fields)
-    with pytest.raises(P.PackError, match=r"requires \['image'\], which goethe-engine"):
-        P.verify(pack, trusted=(key.kid,))
+    with pytest.raises(PM.PackError, match=r"requires \['image'\], which goethe-engine"):
+        PV.verify(pack, trusted=(key.kid,))
 
 
 
@@ -264,40 +267,40 @@ def test_minor_6_declares_every_state_as_a_row(tmp_path, key, mocklib, edit, ref
     paged row's ratio, a ring's rows); the attn rows are K + V, each attention layer once; an unknown addressing or residency is refused."""
     pack, _, _ = toy_pack(str(tmp_path), key, mocklib, abi="3.6.0", mutate=minor6(edit))
     if refused is None:
-        P.verify(pack, trusted=(key.kid,))
+        PV.verify(pack, trusted=(key.kid,))
     else:
-        with pytest.raises(P.PackError, match=refused):
-            P.verify(pack, trusted=(key.kid,))
+        with pytest.raises(PM.PackError, match=refused):
+            PV.verify(pack, trusted=(key.kid,))
 
 
 def test_a_minor_5_kv_group_reads_as_a_state_row():
     """kv_groups (minor 5) read as state rows: K + V paged on the device (ratio 1), or a ring of its ring_rows; attn carries its geometry."""
     from toypack import KV1
     g = dict(KV1[0], window=8, ring_rows=8, layers=[1])
-    assert P.state_groups(dict(kv_groups=KV1 + [g])) == [
+    assert PM.state_groups(dict(kv_groups=KV1 + [g])) == [
         dict(name="kv0", addressing="paged", residency="device", format="f16", layers=[0], bytes=4, ratio=1,
              attn=dict(kv_heads=1, head_dim=1, window=0, scale="none")),
         dict(name="kv1", addressing="ring", residency="device", format="f16", layers=[1], bytes=4, rows=8,
              attn=dict(kv_heads=1, head_dim=1, window=8, scale="none"))]
-    assert P.state_bytes(dict(kv_groups=KV1 + [g]), "device") == dict(per_token=4, per_request=32, fixed=0)
+    assert PM.state_bytes(dict(kv_groups=KV1 + [g]), "device") == dict(per_token=4, per_request=32, fixed=0)
 
 
 def test_host_state_is_planned_checked_at_open_and_never_exceeded(tmp_path, key, mocklib, monkeypatch):
     """pack plan reports each variant's device and host state bytes; an open refuses when the host has less available than its host rows
     need (a global row once, request rows per lane), and a runtime that holds more host bytes than they price is refused."""
     pack, w, _ = toy_pack(str(tmp_path), key, mocklib, abi="3.6.0", mutate=minor6(rows(TABLE, dict(GDN, residency="host"))))
-    m = P.verify(pack, trusted=(key.kid,))
-    st = {v["id"]: v["state"] for v in P.plan(m)}["q4"]
+    m = PV.verify(pack, trusted=(key.kid,))
+    st = {v["id"]: v["state"] for v in PS.plan(m)}["q4"]
     assert st == dict(device=dict(per_token=4, per_request=0, fixed=0), host=dict(per_token=0, per_request=64, fixed=4096)), st
-    need = P.host_need([b for b in m["buckets"] if b["role"] == "target"])
-    assert need == 4096 + 64 * max(P.lanes(b) for b in m["buckets"] if b["role"] == "target"), need
+    need = PF.host_need([b for b in m["buckets"] if b["role"] == "target"])
+    assert need == 4096 + 64 * max(PS.lanes(b) for b in m["buckets"] if b["role"] == "target"), need
     GcBackend(pack, w, sku="mock", trusted=(key.kid,)).close()
-    monkeypatch.setattr(P, "host_free", lambda: 4095)
-    with pytest.raises(P.PackError, match="of host memory .* available \\(refused\\)"):
+    monkeypatch.setattr(PF, "host_free", lambda: 4095)
+    with pytest.raises(PM.PackError, match="of host memory .* available \\(refused\\)"):
         GcBackend(pack, w, sku="mock", trusted=(key.kid,))
-    monkeypatch.setattr(P, "host_free", lambda: None)   # a platform that does not say: no check
+    monkeypatch.setattr(PF, "host_free", lambda: None)   # a platform that does not say: no check
     monkeypatch.setenv("GCK_MOCK_HOST_BYTES", str(1 << 20))
-    with pytest.raises(P.PackError, match=f"the runtime holds {1 << 20} host bytes, its buckets declare"):
+    with pytest.raises(PM.PackError, match=f"the runtime holds {1 << 20} host bytes, its buckets declare"):
         GcBackend(pack, w, sku="mock", trusted=(key.kid,))
 
 
@@ -329,7 +332,7 @@ def test_a_minor_6_runtime_is_checked_against_its_rows_not_the_kv_dtype(tmp_path
         finally:
             be.close()
     else:
-        with pytest.raises(P.PackError, match=refused):
+        with pytest.raises(PM.PackError, match=refused):
             GcBackend(pack, w, sku="mock", trusted=(key.kid,), B=2)
 
 
@@ -338,8 +341,8 @@ def test_the_pool_price_takes_a_variants_largest_bucket_and_sums_its_roles():
     from toypack import STATE1
     t = dict(variant="v", role="target", state_groups=STATE1)
     d = dict(variant="v", role="drafter", state_groups=[dict(INDEX1, ratio=1)])
-    assert P.pool_price([t, dict(t, state_groups=[dict(STATE1[0], bytes=8)]), d]) == (9, 0)
-    assert P.pool_price([t, dict(d, state_groups=[INDEX1])]) == (5, 1)   # a compressed row may round
+    assert PM.pool_price([t, dict(t, state_groups=[dict(STATE1[0], bytes=8)]), d]) == (9, 0)
+    assert PM.pool_price([t, dict(d, state_groups=[INDEX1])]) == (5, 1)   # a compressed row may round
 
 
 def fp4(kv="fp4_e4m3_b16", fmt="fp4_e4m3_b16"):
@@ -358,10 +361,10 @@ def test_minor_7_labels_a_buckets_kv_by_its_rows_format(tmp_path, key, mocklib, 
     """Minor 7: the KV axis gains fp4_e4m3_b16, and a bucket's kv is its attn rows' format; older minors are unchanged."""
     pack, _, _ = toy_pack(str(tmp_path), key, mocklib, abi=abi, mutate=minor6(edit))
     if refused is None:
-        P.verify(pack, trusted=(key.kid,))
+        PV.verify(pack, trusted=(key.kid,))
     else:
-        with pytest.raises(P.PackError, match=refused):
-            P.verify(pack, trusted=(key.kid,))
+        with pytest.raises(PM.PackError, match=refused):
+            PV.verify(pack, trusted=(key.kid,))
 
 
 @pytest.mark.parametrize("kv,refused", [
@@ -376,7 +379,7 @@ def test_an_fp4_kv_pack_opens_under_auto_and_refuses_another_pinned_kv(tmp_path,
     monkeypatch.setenv("GCK_MOCK_KV_DTYPE", {"f16": "0"}.get(rt, rt))
     pack, w, _ = toy_pack(str(tmp_path), key, mocklib, abi="3.7.0", mutate=minor6(fp4()))
     if refused:
-        with pytest.raises(P.PackError, match=refused):
+        with pytest.raises(PM.PackError, match=refused):
             Model(pack, w, kv=kv, trusted=(key.kid,), sku="mock")
         return
     with Model(pack, w, kv=kv, trusted=(key.kid,), sku="mock") as mo:
@@ -385,7 +388,7 @@ def test_an_fp4_kv_pack_opens_under_auto_and_refuses_another_pinned_kv(tmp_path,
 
 def test_auto_prefers_f16_over_fp4_kv():
     m = dict(buckets=[dict(kv="fp4_e4m3_b16"), dict(kv="f16")])
-    assert P.auto_kv(m["buckets"], "auto") == [dict(kv="f16")] and P.auto_kv(m["buckets"][:1], "auto") == m["buckets"][:1]
+    assert PS.auto_kv(m["buckets"], "auto") == [dict(kv="f16")] and PS.auto_kv(m["buckets"][:1], "auto") == m["buckets"][:1]
 
 
 @pytest.mark.parametrize("draft,refused", [
@@ -404,11 +407,11 @@ def test_a_minor_6_pair_prices_its_drafters_paged_rows(tmp_path, key, mocklib, m
     monkeypatch.setenv("GCK_MOCK_SPEC", "sample")
     pack, w, dw = toy_pack(str(tmp_path), key, mocklib, abi="3.6.0", spec=True, mutate=m6)
     if refused:
-        with pytest.raises(P.PackError, match=refused):
+        with pytest.raises(PM.PackError, match=refused):
             GcBackend(pack, w, sku="mock", trusted=(key.kid,), drafter_weights=dw, B=1)
         return
     GcBackend(pack, w, sku="mock", trusted=(key.kid,), drafter_weights=dw, B=1).close()
-    r = B.check(pack, w, dw, trusted=(key.kid,), sku="mock")
+    r = CK.check(pack, w, dw, trusted=(key.kid,), sku="mock")
     assert r["pairs"] and not r["failures"], r
 
 
@@ -432,5 +435,5 @@ def test_pack_check_proves_each_state_row(tmp_path, key, mocklib, monkeypatch, e
     for k, v in env.items():
         monkeypatch.setenv(k, v)
     pack, w, _ = toy_pack(str(tmp_path), key, mocklib, abi="3.6.0", mutate=minor6(edit))
-    fs = B.check(pack, w, trusted=(key.kid,), sku="mock")["failures"]
+    fs = CK.check(pack, w, trusted=(key.kid,), sku="mock")["failures"]
     assert (not fs) if failure is None else any(failure in f for f in fs), fs

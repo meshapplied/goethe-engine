@@ -129,7 +129,7 @@ class Engine:
         self._faults = 0             # backend calls in a row that failed naming no request (FAULT_STEPS stops the engine)
         self.mode, self.hooks = mode, None   # the mode's name and its Mode hooks (registry.MODES); off, None
         if mode:
-            from .registry import MODES
+            from ..plugins import MODES
             if mode not in MODES:
                 raise InvalidParameter(f"mode {mode!r}: one of {', '.join(MODES)}", "mode")
             hooks = MODES[mode]()

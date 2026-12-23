@@ -1,6 +1,6 @@
 __version__ = "0.4.0"
-_LAZY = {"Backend": "backend", "Caps": "backend", "KVGeometry": "backend", "Work": "backend", "Engine": "engine",
-         "RequestOutput": "engine", "SamplingParams": "sampling", "Config": "scheduler"}
+_LAZY = {"Backend": "core.backend", "Caps": "core.backend", "KVGeometry": "core.backend", "Work": "core.backend", "Engine": "core.engine",
+         "RequestOutput": "core.engine", "SamplingParams": "core.sampling", "Config": "core.scheduler"}
 
 
 def __getattr__(name):   # lazy: the index and pack CLIs must not import torch

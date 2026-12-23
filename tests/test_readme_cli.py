@@ -4,7 +4,12 @@ import re
 
 import pytest
 
-from goethe_engine import cli, index, numerics_kw, pack, rl, serve
+from goethe_engine.pack import cli as PC
+from goethe_engine.serve import cli as SC
+from goethe_engine import cli
+from goethe_engine.pack import index
+from goethe_engine.core import numerics as numerics_kw
+from goethe_engine.modes import rl
 
 README = open(os.path.join(os.path.dirname(__file__), "..", "README.md"), encoding="utf-8").read()
 FLAG = re.compile(r"(?<![\w-])(--[a-z][a-z-]*)")
@@ -18,10 +23,10 @@ def choices(ap, dest):
     return next(a.choices for a in ap._actions if a.dest == dest)
 
 
-IDX, PK = index.parser(), pack.parser()
+IDX, PK = index.parser(), PC.parser()
 # command -> (flag group, parser): the commands of one parser share its flag set
 GROUPS = {
-    "serve": ("serve", serve.parser()),
+    "serve": ("serve", SC.parser()),
     "rl check": ("rl", rl.parser()),
     "turn": ("turn", cli.turn_parser()),
     "index verify": ("index", IDX),
@@ -73,13 +78,13 @@ def test_every_numerics_tier_is_documented_and_each_flag_value_is_real():
     for name in numerics_kw.CHOICES:
         assert f"`{name}`" in tiers, name
     assert numerics_kw.DEFAULT == "tolerance" and "default `tolerance`" in tiers
-    assert set(choices(serve.parser(), "numerics")) == set(numerics_kw.CHOICES)
+    assert set(choices(SC.parser(), "numerics")) == set(numerics_kw.CHOICES)
     for dest, vals in (("act", "auto|a8|a16"), ("kv", "auto|f16|fp8|fp4_e4m3_b16"), ("ref_type", "decoder|embedding|encoder-decoder")):
-        assert "|".join(choices(serve.parser(), dest)) == vals and vals in sections()["serve"], dest
+        assert "|".join(choices(SC.parser(), dest)) == vals and vals in sections()["serve"], dest
 
 
 def test_defaults_documented_match_the_parsers():
-    ap = serve.parser()
+    ap = SC.parser()
     assert f"{ap.get_default('host')}:{ap.get_default('port')}" in sections()["serve"]
 
 
