@@ -63,7 +63,7 @@ Exit 1: pack or flag refused, or `--pack`/`--weights` missing without `--ref`.
 
 - `--pack FILE`, `--weights PATH...` (target, then a drafter; a media model: projector, then text model), `--overlay FILE` (repeatable), `--store DIR`
   (pack 4 blob store, default `$GOETHE_BLOB_STORE`), `--index DIR` (the signed pack index, `index.json` and `index.sig`: its entry's
-  spec cell stands in where the pack has no pack check record), `--tokenizer DIR`, `--instruction TEXT` (media models), `--device N`, `--dp N` (data parallel: N replicas on devices 0 .. N-1, routed by cached prefix then load)
+  spec cell stands in where the pack has no pack check record), `--tokenizer DIR`, `--instruction TEXT` (media models), `--device N`, `--dp N` (data parallel: N replicas on devices 0 .. N-1, routed by cached prefix, up to a bound on load, then to the least loaded)
 - `--host H`, `--port P`, `--api-key K`, `--served-model-name S`, `--context-length N`, `--max-running-requests N`,
   `--max-waiting-requests N` (reject excess waiting requests with HTTP 429; default 4 x running),
   `--request-timeout S` (per-request wall timeout in seconds before cancelling and returning HTTP 504; default unbounded),

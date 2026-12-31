@@ -1317,7 +1317,7 @@ def parser():
     ap.add_argument("--index", metavar="DIR", help="the signed pack index (index.json, index.sig) whose entry's spec cell chooses a pair or "
                                                    "its target alone where the pack has no pack check record")
     ap.add_argument("--dp", type=positive, default=1, metavar="N", help="data parallel: N replicas of the pack on devices 0 .. N-1 (decoder packs), "
-                                                                        "routed by cached prefix then load; --device is ignored")
+                                                                        "routed by cached prefix, up to a bound on load, then to the least loaded; --device is ignored")
     ap.add_argument("--device", type=int, default=-1, help="device ordinal (default: the current device)")
     return ap
 
