@@ -70,3 +70,13 @@ def test_fp8_geometry_is_explicit():
     with pytest.raises(ValueError):
         Engine(TorchBackend(m, 8, 2, kv="fp8"), Config())
     assert (TorchBackend(m, 8, 2, kv="fp8").geometry.dtype, TorchBackend(m, 8, 2).geometry.dtype) == ("fp8", "f16")
+
+
+def test_forks_of_a_recurrent_model_each_run_as_it_alone():
+    """Recurrent state is per sequence, outside the KV blocks forks share: output i of n equals a lone request with its seed."""
+    from goethe_engine.sampling import mix
+    m, p = RefModel(rec=(0,)), [1, 7, 3, 9, 4, 2, 8]
+    new = lambda: Engine(TorchBackend(m), Config(max_model_len=60, prefix_cache=False))
+    got = new().generate([(p, P(n=3, temperature=1.0, seed=4, max_tokens=8))])[0]
+    alone = new().generate([(p, P(temperature=1.0, seed=mix(4, i) if i else 4, max_tokens=8)) for i in range(3)])
+    assert got == [a[0] for a in alone] and len({tuple(t) for t in got}) > 1

@@ -106,6 +106,16 @@ def test_on_the_mock_runtime_a_plain_row_beside_rounds_equals_alone_and_the_orac
     assert mixed == ref
 
 
+@pytest.mark.parametrize("cache", [True, False])
+def test_forks_on_a_pair_rebuild_their_stream(mockpair, cache):
+    """n>1 on a pair: the prompt's last row goes to host logits, not a round, and each other output rebuilds the stream its lane lacks."""
+    sp = P(n=3, temperature=1.0, seed=4, max_tokens=12)
+    want = Engine(FakeBackend(64, 4), Config(max_model_len=150)).generate([(PLAIN[0][0], sp)])
+    e = Engine(mockpair(), Config(max_model_len=150, prefix_cache=cache))
+    assert e.generate([(PLAIN[0][0], sp)]) == want and len(want[0]) == 3
+    assert e.metrics()["errors"] == 0 and e.metrics()["spec_rounds"] > 0
+
+
 def test_the_mock_refuses_masked_rounds_and_host_rounds_like_the_runtime(mockpair):
     import numpy as np
     from dataclasses import replace

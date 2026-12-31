@@ -120,6 +120,30 @@ def test_forks_get_their_own_page_on_first_write():
     assert len({tuple(v) for v in got.values()}) > 1 and len(got) == 3
 
 
+@pytest.mark.parametrize("cache", [True, False])
+@pytest.mark.parametrize("k", [1, 7])
+def test_forks_of_a_bounded_pack_rebuild_their_state(cache, k):
+    """A slot's state is not in the KV blocks forks share: each other output recomputes it (its last prompt row only, from the prompt's
+    snapshot) and samples what a lone request with its seed does; the request beside it is untouched."""
+    from conftest import FakeBounded
+    from goethe_engine.sampling import mix
+
+    sp = P(n=3, temperature=0.9, seed=4, max_tokens=k)
+    be = FakeBounded(64, 4)
+    e = Engine(be, Config(max_model_len=60, prefix_cache=cache))
+    e.add_request(0, prompt(9), sp)
+    e.add_request("other", [5, 6], P(max_tokens=k))
+    outs = []
+    while e.has_work():
+        outs += e.step()
+        e.check()
+        assert len(e.sched.running) <= 4
+    assert not [o.error for o in outs if o.error]
+    alone = go(FakeBounded(64, 4), [(prompt(9), replace(sp, n=1, seed=mix(4, i) if i else 4)) for i in range(3)], prefix_cache=False)[1]
+    assert toks(outs) == {("other", 0): fake_greedy_b([5, 6], k), **{(0, i): alone[(i, 0)] for i in range(3)}}
+    assert not be.state and sum(op[0] == "restore" for op in be.log) == (2 if cache and k > 1 else 0)
+
+
 def test_snapshot_pages_are_evicted_least_recently_used_and_never_leak():
     be = FakePages(seqs=2, spare=1)
     reqs = [(prompt(14, b), P(max_tokens=5)) for b in range(1, 9)]
