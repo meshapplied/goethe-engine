@@ -463,8 +463,8 @@ class Engine:
             if copies:
                 self._copy(copies)
             if self.sched.waiting and not self.sched.running:
-                for s in list(self.sched.waiting):
-                    self._finish(s, "error", "cannot be scheduled")
+                # Nothing runs and the first in line does not fit: it fails, and the requests behind it get their turn.
+                self._finish(self.sched.blocked(), "error", "cannot be scheduled")
             return self._flush()
         work, total_want = self._build_work(items)
         try:

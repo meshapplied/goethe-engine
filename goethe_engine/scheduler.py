@@ -162,6 +162,10 @@ class Scheduler:
         hit = {s.sid: self.kv.probe(s) for s in self.waiting}
         return sorted(self.waiting, key=lambda s: (s.params.priority, -hit[s.sid], s.arrival))
 
+    def blocked(self):
+        """The waiting sequence the last schedule had no blocks for, when it ran nothing: the one it preempted, else the first in line."""
+        return next((s for s in self.waiting if s.sid in self.preempted), None) or self._order()[0]
+
     def _chain(self, tokens, npages):
         bs, h, out = self.kv.bs, 0, []
         for i in range(npages):

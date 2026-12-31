@@ -245,13 +245,13 @@ class StateCache:
         self.ver += 1
         return entry[0]
 
-    def _evict(self, blocks=False):
-        """Pop the unit with the most bytes freed x staleness (blocks: only one that frees a block), then drop a dead leaf and merge at
-        most one unary edge, moving the shorter edge. O(units + their blocks): units <= state pages, a handful."""
+    def _evict(self, blocks=False, share=None):
+        """Pop the unit with the most bytes freed x staleness (blocks: only one that frees a block; share: only one that
+        holds one of these), then drop a dead leaf and merge at most one unary edge, moving the shorter edge. O(units + their blocks): units <= state pages, a handful."""
         ref, best, top = self.pool.ref if self.pool else (), None, 0
         for node, e in self.keys.items():
             n = sum(ref[b] == 1 for b in e[1])
-            if blocks and not n:
+            if blocks and not n or share and share.isdisjoint(e[1]):
                 continue
             score = (self.slot_b + self.blk_b * n) * (self.tick - e[2] + 1)
             if score > top:
@@ -280,9 +280,9 @@ class StateCache:
             self.pool.decref(*entry[1])
         self.free.append(entry[0])
 
-    def evict_one(self, blocks=False):
+    def evict_one(self, blocks=False, share=None):
         """Evict the best unit; False when none qualifies."""
-        entry = self._evict(blocks)
+        entry = self._evict(blocks, share)
         if entry is None:
             return False
         self.ver += 1
@@ -370,6 +370,15 @@ class KVManager:
             self.cache.evict(short)
         while self.snaps and len(cow) + fresh > len(pool.free) and self.snaps.evict_one(blocks=True):
             pass
+        short = len(cow) + fresh - len(pool.free)
+        if short > 0 and self.snaps and upto > seq.computed:
+            # The last blocks to give are the copies only a snapshot asks for: it holds the sequence's partly filled block. Drop it and write in
+            # place. (A state still to restore from its slot is read before this step saves another there: these rows run in it.)
+            own = {b for b in (blocks[i] for i in cow) if pool.ref[b] == 1 + sum(b in e[1] for e in self.snaps.keys.values())}
+            if short <= len(own):
+                while self.snaps.evict_one(share=own):
+                    pass
+                cow = [i for i in cow if pool.ref[blocks[i]] > 1]
         if len(cow) + fresh > len(pool.free):
             return None
         pairs = []
