@@ -4,7 +4,7 @@ from dataclasses import replace
 
 import pytest
 
-from conftest import FakePages, fake_greedy, run, toks
+from conftest import FakeBounded, FakePages, fake_greedy, run, toks
 from goethe_engine import Config, Engine, SamplingParams as P
 
 
@@ -154,8 +154,6 @@ def test_paged_bounded_pack_runs_many_sequences_without_block_sharing():
 
 
 def test_bounded_prefix_cache_restores_state_and_shares_blocks():
-    from conftest import FakeBounded
-
     def gen(be, reqs, **cfg):
         e = Engine(be, Config(max_model_len=60, **cfg))
         outs = []
@@ -179,8 +177,6 @@ def test_bounded_prefix_cache_restores_state_and_shares_blocks():
 
 
 def test_bounded_cache_evicts_snapshots_and_never_leaks_blocks():
-    from conftest import FakeBounded
-
     be = FakeBounded(40, 4, seqs=2, spare=1)
     e = Engine(be, Config(max_model_len=60, max_num_seqs=2))
     for b in range(1, 9):
@@ -195,8 +191,6 @@ def test_bounded_cache_evicts_snapshots_and_never_leaks_blocks():
 
 
 def test_bounded_pool_pressure_preempts_by_recompute_and_equals_alone():
-    from conftest import FakeBounded
-
     reqs = [(prompt(n, b), P(max_tokens=9)) for n, b in ((13, 1), (9, 2), (17, 3), (13, 1), (11, 4))]
     be = FakeBounded(14, 4, seqs=4, spare=2)
     e = Engine(be, Config(max_model_len=40, max_num_seqs=4))
@@ -224,8 +218,6 @@ def fake_greedy_b(tokens, k):
 
 @pytest.mark.parametrize("kind", ["pages", "bounded"])
 def test_async_chaining_with_snapshots(kind):
-    from conftest import FakeBounded
-
     class AsyncSnap(FakePages if kind == "pages" else FakeBounded):
         async_step = True
 
@@ -327,3 +319,43 @@ def test_a_turn_that_replaces_its_last_message_resumes_from_the_checkpoint_as_co
         e.check()
     with pytest.raises(ValueError, match="checkpoint"):
         e.add_request("x", t1, P(checkpoint=len(t1) - 1))
+
+
+@pytest.mark.parametrize("cap", [1000, 5])   # the prompt in one step; in chunks
+@pytest.mark.parametrize("n", range(27, 32))
+def test_a_prompt_reaching_the_pools_last_block_runs_beside_its_own_snapshot(n, cap):
+    """The prompt's snapshot shares its partly filled last block. With no block left to copy it to, the snapshot goes, not the request."""
+    e = Engine(FakeBounded(8, 4), Config(max_model_len=32, long_prefill_token_threshold=cap))   # 32 tokens
+    big = prompt(n)
+    e.add_request("big", big, P(max_tokens=32 - n))
+    e.add_request("tiny", [5, 6], P(max_tokens=2))
+    outs = []
+    while e.has_work():
+        outs += e.step()
+        e.check()
+    assert not [o.error for o in outs if o.error]
+    assert toks(outs) == {("big", 0): fake_greedy_b(big, 32 - n), ("tiny", 0): fake_greedy_b([5, 6], 2)}
+
+
+def test_a_next_turn_in_a_full_pool_takes_over_its_snapshots_last_block():
+    """Turn 2 resumes from turn 1's snapshot and needs every other block: it takes the snapshot's partial block instead of copying it."""
+    e = Engine(FakeBounded(8, 4), Config(max_model_len=32))
+    e.add_request("t1", prompt(26), P(max_tokens=4))
+    turn = prompt(26) + toks(run(e))[("t1", 0)]
+    e.add_request("t2", turn, P(max_tokens=2))
+    outs = run(e)
+    e.check()
+    assert toks(outs)[("t2", 0)] == fake_greedy_b(turn, 2)
+    assert next(o for o in outs if o.finished).stats["cached_tokens"] == 29
+
+
+def test_a_request_that_cannot_be_scheduled_fails_alone():
+    e = Engine(FakeBounded(8, 4), Config(max_model_len=32))
+    reserve = e.kv.reserve
+    e.kv.reserve = e.sched.kv.reserve = lambda s, upto: None if s.rid == "bad" else reserve(s, upto)
+    e.add_request("bad", prompt(6), P(max_tokens=2))
+    e.add_request("ok", [5, 6], P(max_tokens=2))
+    outs = run(e)
+    e.check()
+    assert {o.rid: o.error for o in outs if o.finished} == {"bad": "cannot be scheduled", "ok": None}
+    assert toks(outs)[("ok", 0)] == fake_greedy_b([5, 6], 2)
