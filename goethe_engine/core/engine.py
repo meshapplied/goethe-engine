@@ -675,13 +675,6 @@ class Engine:
                     if s.params.logprobs is not None:   # the device's (gc.h 1.5 GC_W_LOGPROBS)
                         o.logprobs = (o.logprobs or []) + [self.backend.logprobs_out[s.sid]]
                     m["generation_tokens"] += 1
-                    s.computed = len(s.tokens) - 1
-                    if r != "error":
-                        c = kv.commit(s)
-                        if c:
-                            self._copy(c)
-                    if r:
-                        self._finish(s, r, "no valid token" if r == "error" else None)
                 else:
                     d = self.width - 1
                     m["spec_drafted"] += d
@@ -713,13 +706,13 @@ class Engine:
                             w[1] += acc
                             w[2] += d
                         m["spec_rounds"] += 1
-                    s.computed = len(s.tokens) - 1
-                    if r != "error":
-                        c = kv.commit(s)
-                        if c:
-                            self._copy(c)
-                    if r:
-                        self._finish(s, r, "no valid token" if r == "error" else None)
+                s.computed = len(s.tokens) - 1
+                if r != "error":
+                    c = kv.commit(s)
+                    if c:
+                        self._copy(c)
+                if r:
+                    self._finish(s, r, "no valid token" if r == "error" else None)
             return
         samp, off, fo = [], 0, 0
         for ri, it in enumerate(items):

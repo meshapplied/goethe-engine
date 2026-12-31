@@ -22,8 +22,8 @@ EXTRAS = {"goethe_engine.backends.ref": {"torch"}, "goethe_engine.backends.ref_s
           "goethe_engine.text.tokenizer": {"transformers", "tokenizers", "jinja2"}}   # module -> the optional extras it imports lazily
 DYNAMIC = {"goethe_engine": "its lazy names (_LAZY, checked to be core's)", "goethe_engine.conformance": "the factory its command line names"}
 LAYERS = set(ALLOWED) | APP
-CAP, BUDGET = 500, 11343
-WAIVED = {"check.py": 1012, "backends/gc/backend.py": 837, "core/engine.py": 863, "serve/handler.py": 541}   # file -> lines, only down
+CAP, BUDGET = 500, 11330
+WAIVED = {"check.py": 1012, "backends/gc/backend.py": 837, "core/engine.py": 856, "serve/handler.py": 541}   # file -> lines, only down
 
 
 def modules():
