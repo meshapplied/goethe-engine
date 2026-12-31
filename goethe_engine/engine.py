@@ -97,6 +97,9 @@ class Engine:
         self.stepped, self.step_s = time.monotonic(), None   # when the last step finished (serve's watchdog); the smoothed device step time
         self._sp, self.spec_window = {}, deque(maxlen=64)    # per live sequence [rounds, accepted, drafted]; the last 64 finished requests
         self._async = bool(getattr(backend, "async_step", False))
+        # State a backend keeps per sequence, outside its KV blocks (a slot's ring or recurrent state, a pair's stream): sharing blocks does not
+        # give it to a fork, so a fork rebuilds it.
+        self._seq_state = bounded or spec or bool(self.caps["recurrent"])
         self._spec_chain = bool(getattr(backend, "spec_prev_token", False))   # a spec round with GC_W_PREV_TOKEN takes its token and position from the device
         self._dev_sample = bool(getattr(backend, "device_sample", False))
         self._dev_bitmask = bool(getattr(backend, "device_bitmask", False))
@@ -526,14 +529,20 @@ class Engine:
         return [([it for it, h in zip(items, host) if h == k], [w for w, h in zip(work, host) if h == k]) for k in (False, True)]
 
     def _fork(self, s):
+        """The n - 1 other outputs of a prompt just prefilled. They share its KV blocks and run on; where the backend keeps state per sequence
+        they take only its logits, for their first token, and wait to recompute (as a preempted sequence) from the prompt's snapshot, if any."""
         out = []
         for i in range(1, s.params.n):
             sid = next(self.ids)
-            c = Sequence(sid, s.rid, i, s.tokens, s.params, sid, mix(s.seed, i),
+            c = Sequence(sid, s.rid, i, s.tokens, s.params, s.arrival if self._seq_state else sid, mix(s.seed, i),
                          s.compiled.new_matcher() if s.compiled else None, s.limit)
             c.compiled, c.hit, c.prefilled = s.compiled, s.hit, s.prefilled
-            self.kv.fork(s, c)
-            self.sched.start(c)
+            if self._seq_state:
+                c.plp = None   # the first output scored the prompt
+                self.sched.add(c)
+            else:
+                self.kv.fork(s, c)
+                self.sched.start(c)
             self.live[s.rid].append(c)
             out.append(c)
         s.forks = 0
@@ -723,9 +732,10 @@ class Engine:
             self.m["spec_accepted"] += len(pth) - 1
             if len(it.tree) and not it.spec and commit:
                 commit(s.sid, base, pth)
-            s.computed = len(s.tokens) - 1
             r = reason.get(s.sid)
-            if r != "error":
+            if s.blocks:   # none: a fork that waits to recompute
+                s.computed = len(s.tokens) - 1
+            if r != "error" and s.blocks:
                 c = self.kv.commit(s)
                 if c:
                     self._copy(c)

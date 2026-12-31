@@ -100,9 +100,9 @@ def strict(s):
 
 
 def plain(s):
-    """A row the runtime cannot run as a speculative round (rt.cu: a round is device picks, no bitmask): a grammar, or a parameter only the
-    host sampler or a device row applies. It runs as a plain row beside the rounds."""
-    return s.grammar is not None or bool(s.params.host_params)
+    """A row the runtime cannot run as a speculative round (rt.cu: a round is device picks, no bitmask): a grammar, a parameter only the
+    host sampler or a device row applies, or a prompt whose n outputs each sample its logits. It runs as a plain row beside the rounds."""
+    return s.grammar is not None or bool(s.params.host_params) or s.forks > 0
 
 
 PLP_BYTES = 64 << 20   # host bytes of prompt_logprobs rows (float32 x vocab) one sequence brings back per step
