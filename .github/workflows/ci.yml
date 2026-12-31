@@ -51,8 +51,8 @@ jobs:
         with:
           version: "0.12.19"
           enable-cache: false
-      - run: uv export --frozen --all-extras --no-emit-project -o "$RUNNER_TEMP/req.txt"   # every locked dependency, all extras
-      - run: uvx pip-audit@2.10.0 -r "$RUNNER_TEMP/req.txt" --disable-pip --no-deps --progress-spinner off   # the nightly run catches new advisories
+      - run: uv lock --check
+      - run: uv run --no-project --python 3.11 .github/audit_lock.py
 
   import-clean:
     runs-on: ubuntu-latest

@@ -9,12 +9,12 @@ description = "Token-level LLM serving core: scheduling, KV blocks, prefix cache
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = ["numpy"]
 
 [project.optional-dependencies]
 ref = ["torch"]            # the CPU / torch reference backends and host drafters; gc-c packs run on numpy buffers
-serve = ["transformers", "jinja2>=3.1"]   # jinja2: chat templates (transformers leaves it optional)
+serve = ["transformers>=5.25.0", "jinja2>=3.1"]   # jinja2: chat templates (transformers leaves it optional)
 grammar = ["xgrammar"]
 test = ["pytest", "pytest-timeout", "pytest-xdist", "jsonschema", "torch"]
 
