@@ -191,7 +191,8 @@ class Scheduler:
         # Decode first: every decode owns a row before any draft or prefill chunk; a prefill that got no row last step
         # (its debt) is owed one now, so under any load it waits one step and a decode misses one step in a row, at most.
         decs = [s for s in running if len(s.tokens) - s.computed == 1 and s.nout]   # a prompt's last row is prefill
-        pdemand = len(decs) < len(running) or bool(self.waiting and len(running) < cfg.max_num_seqs)
+        seats = sum(1 + s.forks for s in running)   # an n>1 prompt holds the seats of the forks it has yet to make
+        pdemand = len(decs) < len(running) or bool(self.waiting and seats < cfg.max_num_seqs)
         mode = None   # mixed; isolated: "p" one prefill chunk alone, "d" decodes alone
         if self.isolate:
             mode = "d" if decode_only or not pdemand or (decs and not self.debt) else "p"
@@ -292,9 +293,9 @@ class Scheduler:
             return items, copies
         seen = set()
         for s in self._order():
-            if budget <= 0 or len(running) >= cfg.max_num_seqs:
+            if budget <= 0 or seats >= cfg.max_num_seqs:
                 break
-            if len(running) + s.params.n > cfg.max_num_seqs:
+            if seats + 1 + s.forks > cfg.max_num_seqs:
                 continue
             if cfg.policy == "lpm" and kv.cache and kv.hit(s.tokens) < 32:
                 lead = 0
@@ -321,6 +322,7 @@ class Scheduler:
             seen.update(self._chain(s.tokens, (s.computed + n) // kv.bs))
             self.waiting.remove(s)
             self.start(s)
+            seats += 1 + s.forks
             if n:
                 items.append(Item(s, n, empty))
             budget -= n

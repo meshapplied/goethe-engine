@@ -139,6 +139,36 @@ def test_forks_join_by_priority_on_the_next_step():
     eng.check()
 
 
+@pytest.mark.parametrize("plen", [3, 20])   # the prompt in one step; in three chunks
+def test_pending_forks_hold_their_seats(plen):
+    """An n>1 request takes n seats from its admission, not from its forks: nothing admitted while its prompt prefills passes max_num_seqs."""
+    eng, be = make(blocks=64, bs=4, max_num_seqs=4, max_num_batched_tokens=8)
+    p = P(temperature=1.0, seed=3, max_tokens=4, n=4)
+    eng.add_request("forks", prompt(plen), p)
+    for i in range(3):
+        eng.add_request(i, prompt(2, 10 + i), P(max_tokens=4))
+    outs = []
+    while eng.has_work():
+        outs += eng.step()
+        assert len(eng.sched.running) <= 4
+        eng.check()
+    got, ref = toks(outs), alone(prompt(plen), p)
+    assert [got[("forks", i)] for i in range(4)] == [ref[("r", i)] for i in range(4)]
+    assert all(got[(i, 0)] == alone(prompt(2, 10 + i), P(max_tokens=4))[("r", 0)] for i in range(3))
+
+
+def test_a_preempted_fork_takes_one_seat_back():
+    eng, be = make(blocks=64, bs=4, max_num_seqs=3)
+    eng.add_request("a", prompt(6), P(temperature=1.0, seed=3, max_tokens=6, n=3))
+    eng.step()
+    assert len(eng.sched.running) == 3
+    eng.sched._preempt(eng.sched.running[-1])
+    eng.step()
+    assert len(eng.sched.running) == 3 and not eng.sched.waiting
+    run(eng)
+    eng.check()
+
+
 def test_abort_mid_prefill_waiting_and_unknown_frees_everything():
     eng, be = make(blocks=32, bs=4, max_num_batched_tokens=4)
     eng.add_request("a", prompt(30), P(max_tokens=4))
