@@ -59,6 +59,48 @@ def test_prefix_affinity_and_least_loaded_fallback():
     r.check()
 
 
+def test_a_shared_prefix_does_not_pile_onto_one_replica():
+    """Every request starts with one system prompt that a single replica holds: past its share of the load, the others take the rest."""
+    r, sys_ = rs(4), prompt(16, 3)
+    r.add_request("warm", sys_ + [40], P(max_tokens=2))
+    drain(r)
+    g = threading.Event()
+    Gated.gate = g
+    try:
+        for e in r.engines:
+            e.backend.__class__ = Gated
+        before = [next(e.ids) for e in r.engines]
+        for i in range(20):
+            r.add_request(i, sys_ + [1 + i], P(max_tokens=3))
+        got = [next(e.ids) - b - 1 for e, b in zip(r.engines, before)]
+        assert sum(got) == 20 and min(got) >= 2 and max(got) <= 8, got
+        g.set()
+        out = toks(drain(r))
+    finally:
+        Gated.gate = None
+        g.set()
+    one = rs(1).generate([(sys_ + [1 + i], P(max_tokens=3)) for i in range(20)])
+    assert [[out[(i, 0)]] for i in range(20)] == one
+    r.check()
+
+
+@pytest.mark.parametrize("hits,loads,lanes,want", [
+    ([0, 90, 0], [0, 3, 0], 64, 1),       # a little busier than idle ones: the cached prefix wins
+    ([0, 90, 0], [0, 4, 0], 64, 0),       # past the slack and its share: the least loaded
+    ([0, 90, 0], [20, 22, 20], 64, 1),    # busy but even: the prefix wins
+    ([0, 90, 0], [20, 40, 20], 64, 0),    # busy and far above the others
+    ([0, 90, 30], [20, 60, 21], 64, 2),   # the next best prefix with room
+    ([90, 90, 0], [2, 1, 0], 64, 1),      # equal prefixes: the least loaded of them
+    ([0, 90, 0], [0, 1, 0], 1, 0),        # one lane, taken: do not queue behind it while others idle
+])
+def test_affinity_is_bounded_by_load(monkeypatch, hits, loads, lanes, want):
+    r = ReplicaSet([Engine(FakeBackend(64, 4), Config(max_num_seqs=lanes)) for _ in hits])
+    at = {id(e): i for i, e in enumerate(r.engines)}
+    monkeypatch.setattr(r, "_hit", lambda e, p: hits[at[id(e)]])
+    monkeypatch.setattr(r, "_load", lambda e: loads[at[id(e)]])
+    assert r.route(prompt(100)) == want
+
+
 def test_abort_goes_to_the_holder_and_unknown_is_ignored():
     g = threading.Event()
     Gated.gate = g

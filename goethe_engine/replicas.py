@@ -1,13 +1,16 @@
 """Data parallel: N Engines (one per device, each a whole copy of the pack) behind the Engine surface.
 
 Each replica steps on its own thread (the only thread that calls its backend: GcBackend.bind_thread asserts it; gc_step releases the
-GIL, so the replicas overlap). add_request routes by the longest cached prefix (KVManager.hit, no LRU touch), then by least
-running+waiting; abort goes to the replica that holds the request. step() hands back what the replicas produced."""
+GIL, so the replicas overlap). add_request routes by the longest cached prefix (KVManager.hit, no LRU touch) among the
+replicas not over their share of the load (ReplicaSet.route), then by least running+waiting; abort goes to the replica that holds the
+request. step() hands back what the replicas produced."""
 import queue
 import threading
 
 
 MEANS = ("spec_acceptance", "step_seconds")   # Engine.metrics keys that are levels of one replica, not counts
+
+SLACK, SHARE = 4, 1.25   # a replica takes requests for its cached prefixes up to SLACK of them, or SHARE times the average load if that is more
 
 
 class ReplicaSet:
@@ -49,8 +52,12 @@ class ReplicaSet:
             return 0
 
     def route(self, prompt):
-        """The replica index for prompt: most cached prompt tokens, then least loaded, then lowest index."""
-        return min(range(len(self.engines)), key=lambda i: (-self._hit(self.engines[i], prompt), self._load(self.engines[i]), i))
+        """The replica index for prompt: most cached prompt tokens, then least loaded, then lowest index, of the replicas with room. Without
+        the bound a prefix every request shares (a system prompt) sends them all to the first replica that cached it. A replica below the
+        average always has room."""
+        es, loads = self.engines, [self._load(e) for e in self.engines]
+        room = max(min(SLACK, es[0].cfg.max_num_seqs), SHARE * (sum(loads) + 1) / len(es))
+        return min((i for i, n in enumerate(loads) if n < room), key=lambda i: (-self._hit(es[i], prompt), loads[i], i))
 
     def add_request(self, rid, prompt, params=None, **kw):
         if any(rid in e.live for e in self.engines):
