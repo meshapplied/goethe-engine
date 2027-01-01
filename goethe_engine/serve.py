@@ -365,7 +365,9 @@ def sampling(body, srv, chat=False):
     elif top is not None:
         raise ApiError(400, "top_logprobs is a chat parameter (completions: logprobs is the top count)", code="unsupported_parameter",
                        param="top_logprobs")
-    mt = body.get("max_completion_tokens", body.get("max_tokens"))
+    mt = body.get("max_completion_tokens")
+    if mt is None:   # absent or null
+        mt = body.get("max_tokens")
     req = dict(temperature=body.get("temperature", 1.0), top_p=body.get("top_p"), top_k=body.get("top_k"), seed=body.get("seed"),
                max_tokens=srv.ctx if mt is None else mt, n=body.get("n"), logprobs=lp,
                structured=structured, **{k: body.get(k) for k in ("min_p", "repetition_penalty", "presence_penalty", "frequency_penalty", "logit_bias",
