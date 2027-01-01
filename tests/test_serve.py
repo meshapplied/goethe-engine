@@ -63,6 +63,25 @@ def test_completion_and_chat_shape(srv):
     assert st == 200 and j["choices"][0]["message"]["role"] == "assistant" and j["usage"]["completion_tokens"] == 4
 
 
+@pytest.mark.parametrize("limits,want", [
+    (dict(max_tokens=5, max_completion_tokens=None), 5),   # a client that serializes its unset fields
+    (dict(max_tokens=None, max_completion_tokens=5), 5),
+    (dict(max_tokens=9, max_completion_tokens=5), 5),      # both set: the newer name
+    (dict(max_tokens=None, max_completion_tokens=None), None),
+])
+def test_a_null_token_limit_is_an_unset_one(srv, limits, want):
+    base, _ = srv
+    for path, req in (("/v1/completions", dict(prompt="a")), ("/v1/chat/completions", dict(messages=[{"role": "user", "content": "hi"}]))):
+        st, j = call(base, path, dict(req, temperature=0, **limits))
+        u = j["usage"]
+        assert st == 200 and u["completion_tokens"] == (want or 128 - u["prompt_tokens"]), (path, u)
+
+
+def test_a_zero_max_completion_tokens_is_refused_not_unset(srv):
+    st, j = call(srv[0], "/v1/completions", dict(prompt="a", max_tokens=5, max_completion_tokens=0))
+    assert st == 400 and "max_tokens" in j["error"]["message"]
+
+
 def test_usage_reports_the_prompt_tokens_the_prefix_cache_served(srv):
     base, _ = srv
     body = dict(prompt="the cached-prefix usage prompt, long enough for whole blocks", max_tokens=2, temperature=0)
