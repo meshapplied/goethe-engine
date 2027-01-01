@@ -52,6 +52,41 @@ def test_health_models_and_auth(srv):
     assert call(base, "/nope")[0] == 404
 
 
+def raw_post(base, *headers, body=b""):
+    """(status, error message) of one POST without a key, its headers sent as given, and whether the server then closed the connection."""
+    import http.client
+    import socket
+    host, port = base[7:].split(":")
+    with socket.create_connection((host, int(port)), timeout=5) as c:   # a server that waits for more body times out here
+        c.sendall(b"\r\n".join([b"POST /v1/completions HTTP/1.1", b"Host: x", *headers, b"", body]))
+        r = http.client.HTTPResponse(c, method="POST")
+        r.begin()
+        msg = json.loads(r.read())["error"]["message"]
+        c.settimeout(0.3)
+        try:
+            closed = c.recv(1) == b""
+        except ConnectionResetError:
+            closed = True
+        except TimeoutError:
+            closed = False
+    return r.status, msg, closed
+
+
+@pytest.mark.parametrize("value", [b"-1", b"-9000000", b"abc", b"", b"+2", b"1_0", b"2, 2", b"1.5", "\u0662".encode(), b"9" * 5000])
+def test_a_content_length_that_is_no_length_is_refused_unread(srv, value):
+    """A negative length used to read until the client closed, past the body limit and before the key was checked; text dropped the connection."""
+    st, msg, closed = raw_post(srv[0], b"Content-Length: " + value, body=b"{}")
+    assert (st, closed) == (400, True) and "Content-Length" in msg
+
+
+def test_content_length_bounds_and_repeats(srv):
+    base, _ = srv
+    assert raw_post(base, b"Content-Length: 2", b"Content-Length: 3", body=b"{}")[::2] == (400, True)   # which one frames the body is a guess
+    assert raw_post(base, b"Content-Length: %d" % (serve.MAX_BODY + 1))[::2] == (413, True)
+    assert raw_post(base, b"Content-Length: 2", body=b"{}")[::2] == (401, False)   # read whole: the connection carries on
+    assert raw_post(base)[::2] == (401, False)   # no body
+
+
 def test_completion_and_chat_shape(srv):
     base, _ = srv
     st, j = call(base, "/v1/completions", dict(prompt="hello", max_tokens=5, temperature=0))

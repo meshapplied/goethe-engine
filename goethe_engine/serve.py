@@ -495,14 +495,21 @@ class Handler(BaseHTTPRequestHandler):
             with self.srv.lock:
                 self.srv.active -= 1
 
+    def _length(self):
+        """Bytes of the request body. A refusal leaves them unread, so the connection cannot carry another request and closes."""
+        got = self.headers.get_all("Content-Length") or ["0"]
+        if len(got) > 1 or not re.fullmatch("[0-9]{1,18}", got[0]):   # digits only: int() also takes a sign, and read(-1) reads without end
+            self.close_connection = True
+            raise ApiError(400, "Content-Length must be one non-negative integer", code="invalid_request")
+        if int(got[0]) > MAX_BODY:
+            self.close_connection = True
+            raise ApiError(413, "body too large", code="invalid_request")
+        return int(got[0])
+
     def _post(self):
         path = self.path.split("?")[0]
         try:
-            n = int(self.headers.get("Content-Length") or 0)
-            if n > MAX_BODY:
-                self.close_connection = True     # the body stays unread: the connection cannot carry another request
-                raise ApiError(413, "body too large", code="invalid_request")
-            raw = self.rfile.read(n)             # read before any refusal, else a kept-alive connection parses it as the next request
+            raw = self.rfile.read(self._length())   # read before any refusal, else a kept-alive connection parses it as the next request
             if not self._authed():
                 raise ApiError(401, "invalid api key", "authentication_error")
             if path not in ("/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/audio/transcriptions", "/v1/messages",
